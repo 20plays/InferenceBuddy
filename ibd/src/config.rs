@@ -22,6 +22,64 @@ pub struct Config {
     pub client: ClientConfig,
     #[serde(default)]
     pub runtime: BTreeMap<String, RuntimeProfile>,
+    #[serde(default)]
+    pub energy: EnergyConfig,
+}
+
+/// Electricity limits for sharing this machine.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct EnergyConfig {
+    /// Your electricity price, to show what sharing costs.
+    pub price_per_kwh: Option<f64>,
+    pub currency: String,
+    /// Estimate for the rest of the system (CPU, RAM) while requests run; only the GPU
+    /// is measured.
+    pub extra_watts: f64,
+    /// Stop sharing for the day/week once the model has used this much (requests + standby).
+    pub daily_budget_kwh: Option<f64>,
+    pub weekly_budget_kwh: Option<f64>,
+    /// Only share during these windows (e.g. off-peak). Empty = any time you're idle.
+    pub hours: Vec<crate::schedule::Window>,
+    /// Default daily allowance for each friend.
+    pub friend_daily_kwh: Option<f64>,
+    pub friend_daily_tokens: Option<u64>,
+    /// Per-friend overrides.
+    #[serde(rename = "friend")]
+    pub friends: Vec<FriendCap>,
+}
+
+impl Default for EnergyConfig {
+    fn default() -> Self {
+        Self {
+            price_per_kwh: None,
+            currency: "$".into(),
+            extra_watts: 0.0,
+            daily_budget_kwh: None,
+            weekly_budget_kwh: None,
+            hours: Vec::new(),
+            friend_daily_kwh: None,
+            friend_daily_tokens: None,
+            friends: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FriendCap {
+    pub name: String,
+    pub daily_kwh: Option<f64>,
+    pub daily_tokens: Option<u64>,
+}
+
+impl EnergyConfig {
+    /// (kWh, tokens) a friend may use per day.
+    pub fn caps_for(&self, name: &str) -> (Option<f64>, Option<u64>) {
+        match self.friends.iter().find(|f| f.name == name) {
+            Some(f) => (f.daily_kwh.or(self.friend_daily_kwh), f.daily_tokens.or(self.friend_daily_tokens)),
+            None => (self.friend_daily_kwh, self.friend_daily_tokens),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -184,6 +242,19 @@ finish_running_s = 10    # then let running requests continue this long before c
 # days = "weekdays"    # "daily", "weekdays", "weekends", or "mon,wed,fri"
 # from = "23:00"
 # to = "08:00"         # earlier than `from` = past midnight
+
+[energy]
+# price_per_kwh = 0.30          # shows what sharing costs you
+# currency = "$"
+# extra_watts = 40              # rough CPU/RAM draw while requests run (only the GPU is measured)
+# daily_budget_kwh = 1.0        # stop sharing for the day after this much
+# weekly_budget_kwh = 5.0
+# friend_daily_kwh = 0.3        # each friend's daily allowance (energy and/or tokens)
+# friend_daily_tokens = 200000
+# hours = [{ days = "daily", from = "00:00", to = "07:00" }]   # only share in these windows
+# [[energy.friend]]             # per-friend override
+# name = "sam"
+# daily_kwh = 1.0
 
 [client]
 listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1

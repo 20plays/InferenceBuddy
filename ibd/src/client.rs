@@ -195,10 +195,34 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
             .map(|(id, t)| serde_json::json!({"name": name(&id), "id": id, "totals": t}))
             .collect::<Vec<_>>()
     };
+    // Energy we used on a friend's machine is measured there; they report it to us.
+    let mut used = s.owner.ledger.used();
+    let mut used_wh = 0.0;
+    for (id, t) in used.iter_mut() {
+        if let Ok(eid) = id.parse::<EndpointId>()
+            && let Some(theirs) = s.presence.get(&eid).and_then(|x| x.info.your_usage)
+        {
+            t.energy_wh = theirs.energy_wh;
+        }
+        used_wh += t.energy_wh;
+    }
+    let mut summary = s.owner.ledger.summary();
+    summary.used.energy_wh = used_wh;
+    let e = &s.owner.energy;
+    let today = s.owner.meter.today();
     Json(serde_json::json!({
         "served": rows(s.owner.ledger.served()),
-        "used": rows(s.owner.ledger.used()),
-        "summary": s.owner.ledger.summary(),
+        "used": rows(used),
+        "summary": summary,
+        "energy": {
+            "price_per_kwh": e.price_per_kwh,
+            "currency": e.currency,
+            "today_wh": today.total_wh,
+            "today_standby_wh": today.standby_wh,
+            "week_wh": s.owner.meter.last_days_wh(7),
+            "daily_budget_kwh": e.daily_budget_kwh,
+            "weekly_budget_kwh": e.weekly_budget_kwh,
+        },
     }))
     .into_response()
 }
@@ -243,12 +267,17 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         return err(StatusCode::SERVICE_UNAVAILABLE, &msg);
     }
 
+    let mut capped = Vec::new();
     for (friend, id, _) in candidates {
         let head = ReqHead { method: method.to_string(), path: path.clone(), content_type: content_type.clone() };
         match open_request(&s, *id, &head, &body).await {
             Ok((rh, _)) if rh.ib_error.as_deref() == Some("not_available") => {
                 info!(friend = %friend.name, "no longer available, trying next");
                 s.presence.expire(id);
+            }
+            Ok((rh, _)) if rh.ib_error.as_deref() == Some("friend_cap") => {
+                info!(friend = %friend.name, "daily allowance on their machine used up, trying next");
+                capped.push(friend.name.clone());
             }
             Ok((rh, _)) if rh.ib_error.is_some() => {
                 let reason = rh.ib_error.unwrap_or_default();
@@ -295,6 +324,10 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 s.presence.expire(id);
             }
         }
+    }
+    if !capped.is_empty() {
+        let msg = format!("you've used today's allowance on {}'s machine", capped.join(", "));
+        return err(StatusCode::TOO_MANY_REQUESTS, &msg);
     }
     err(StatusCode::SERVICE_UNAVAILABLE, "no friend's machine is available right now")
 }

@@ -84,6 +84,10 @@ pub struct Info {
     /// ran on friends' machines.
     #[serde(default)]
     pub usage: Option<crate::usage::Summary>,
+    /// Only in a reply to a friend's presence: what that friend has used on this machine,
+    /// including the energy measured here.
+    #[serde(default)]
+    pub your_usage: Option<crate::usage::Totals>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

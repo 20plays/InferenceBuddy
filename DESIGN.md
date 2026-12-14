@@ -69,13 +69,15 @@ People with expensive electricity get to say exactly how much their machine give
 - **Per-friend caps**: different limits for different friends or pools.
 - **Power measurement**: read GPU power from `hwmon` (`power1_average` on amdgpu) while serving. Combined with the owner's price per kWh, this gives a real figure for "this session cost about $0.04".
 
+Built so far: GPU power from amdgpu `hwmon`, measured above the idle-desktop baseline taken just before loading; energy while requests run is split between them and charged to those friends, the rest is standby. Daily and weekly budgets, sharing hours, per-friend daily allowances (kWh or tokens), price and cost. Only the GPU is measured; `extra_watts` is a manual estimate for the rest of the system.
+
 ### Credits, reframed
 
 Credits start as an **energy ledger**, not a currency:
 
 - Each pair of friends keeps a running record of how much energy each side used on the other's machine, signed by both sides. No global ledger is needed.
 - The app shows it plainly, e.g. "Sam has used 1.2 kWh of yours; you've used 0.3 kWh of Sam's".
-- Owners can make this a rule, e.g. "pause a friend once they're more than X kWh ahead".
+- Owners can make this a rule, e.g. "pause a friend once they're more than X kWh ahead". (Not built yet: each side already knows both numbers, since owners report energy back to the friend who used it.)
 
 A global credit system only matters for a public network, and it brings back the question of who runs the ledger. That's deferred.
 

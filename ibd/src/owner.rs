@@ -38,6 +38,12 @@ pub struct OwnerShared {
     pub history: Arc<crate::history::History>,
     pub schedule: crate::schedule::Schedule,
     pub ledger: Arc<crate::usage::Ledger>,
+    pub meter: Arc<crate::energy::Meter>,
+    pub energy: crate::config::EnergyConfig,
+    /// When sharing is allowed (energy.hours); empty = any time.
+    pub hours: crate::schedule::Schedule,
+    /// The model is loaded (energy is being counted).
+    pub loaded: AtomicBool,
     /// Bumped whenever the status changes, so presence can be pushed to friends.
     pub changes: watch::Sender<u64>,
 }
@@ -47,8 +53,11 @@ impl OwnerShared {
         history: Arc<crate::history::History>,
         schedule: crate::schedule::Schedule,
         ledger: Arc<crate::usage::Ledger>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+        meter: Arc<crate::energy::Meter>,
+        energy: crate::config::EnergyConfig,
+    ) -> anyhow::Result<Arc<Self>> {
+        let hours = crate::schedule::Schedule::new(&energy.hours)?;
+        Ok(Arc::new(Self {
             available: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             cancel: Mutex::new(CancellationToken::new()),
@@ -60,8 +69,32 @@ impl OwnerShared {
             history,
             schedule,
             ledger,
+            meter,
+            energy,
+            hours,
+            loaded: AtomicBool::new(false),
             changes: watch::channel(0).0,
-        })
+        }))
+    }
+
+    /// Why the owner's energy rules don't allow sharing right now, if they don't.
+    pub fn policy_block(&self) -> Option<String> {
+        let e = &self.energy;
+        let t = crate::history::now();
+        if !self.hours.is_empty() && self.hours.spans(t, t + 1).is_empty() {
+            return Some("outside sharing hours".into());
+        }
+        if let Some(b) = e.daily_budget_kwh
+            && self.meter.today().total_wh >= b * 1000.0
+        {
+            return Some("today's energy budget is used up".into());
+        }
+        if let Some(b) = e.weekly_budget_kwh
+            && self.meter.last_days_wh(7) >= b * 1000.0
+        {
+            return Some("this week's energy budget is used up".into());
+        }
+        None
     }
     pub fn available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
@@ -98,6 +131,7 @@ impl OwnerShared {
                 history_days: (t - first) as f32 / 86400.0,
             }),
             usage: Some(self.ledger.summary()),
+            your_usage: None,
         }
     }
 
@@ -111,7 +145,13 @@ impl OwnerShared {
     }
 
     pub fn set_status(&self, s: impl Into<String>) {
-        *self.status.lock().unwrap() = s.into();
+        let s = s.into();
+        let mut cur = self.status.lock().unwrap();
+        if *cur == s {
+            return;
+        }
+        *cur = s;
+        drop(cur);
         self.changes.send_modify(|v| *v += 1);
     }
 }
@@ -131,66 +171,72 @@ enum WindDown {
 }
 
 impl Controller {
-    /// Follow the idle signal: idle -> start runtime and accept requests;
-    /// owner back -> optionally keep serving a while, stop taking new requests, let running
-    /// ones finish for a while, then unload the model.
+    /// Follow the idle signal and the owner's energy rules: idle and allowed -> load the
+    /// model and serve; owner back -> optionally keep serving a while, stop taking new
+    /// requests, let running ones finish for a while, then unload; budget used up or
+    /// outside sharing hours -> finish running requests and unload.
     pub async fn run(mut self, mut idle: watch::Receiver<bool>, shutdown: CancellationToken) {
         let mut serving = false;
         loop {
             let is_idle = *idle.borrow_and_update();
             self.shared.idle.store(is_idle, Ordering::SeqCst);
-            if is_idle && !serving {
-                // Someone else (a game, the owner's own model) is using the GPU: wait.
-                if let Some(max) = self.gpu_busy_max
+            let blocked = self.shared.policy_block();
+            if serving {
+                if !is_idle {
+                    match self.wind_down(Some(&mut idle), self.keep_serving, self.finish_running).await {
+                        WindDown::Resumed => continue,
+                        WindDown::Stopped => {
+                            serving = false;
+                            self.shared.set_status("waiting for idle");
+                        }
+                    }
+                } else if let Some(reason) = blocked {
+                    info!(%reason, "stopping sharing");
+                    self.wind_down(None, Duration::ZERO, self.finish_running).await;
+                    serving = false;
+                    self.shared.set_status(reason);
+                }
+            } else if is_idle {
+                if let Some(reason) = blocked {
+                    self.shared.set_status(reason);
+                } else if let Some(max) = self.gpu_busy_max
                     && let Some(busy) = crate::idle::gpu_busy_percent()
                     && busy > max
                 {
+                    // Someone else (a game, the owner's own model) is using the GPU: wait.
                     self.shared.set_status(format!("GPU busy ({busy}%), waiting"));
-                    tokio::select! {
-                        _ = idle.changed() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                        _ = shutdown.cancelled() => break,
-                    }
-                    continue;
-                }
-                self.shared.set_status("loading model");
-                match self.runtime.start().await {
-                    Ok(()) => {
-                        *self.shared.models.lock().unwrap() = self.runtime.models().await;
-                        *self.shared.cancel.lock().unwrap() = CancellationToken::new();
-                        self.set_available(true);
-                        self.shared.set_status("serving");
-                        serving = true;
-                        info!("available to friends");
-                    }
-                    Err(e) => {
-                        warn!("could not start runtime: {e:#}");
-                        self.shared.set_status(format!("runtime error: {e:#}"));
-                        // Retry on the next idle change, or after a minute.
-                        tokio::select! {
-                            _ = idle.changed() => {}
-                            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                            _ = shutdown.cancelled() => break,
+                } else {
+                    self.shared.set_status("loading model");
+                    self.shared.meter.set_baseline(crate::energy::baseline_watts().await);
+                    match self.runtime.start().await {
+                        Ok(()) => {
+                            *self.shared.models.lock().unwrap() = self.runtime.models().await;
+                            *self.shared.cancel.lock().unwrap() = CancellationToken::new();
+                            self.shared.loaded.store(true, Ordering::SeqCst);
+                            self.set_available(true);
+                            self.shared.set_status("serving");
+                            serving = true;
+                            info!("available to friends");
+                            continue;
                         }
-                        continue;
+                        Err(e) => {
+                            warn!("could not start runtime: {e:#}");
+                            self.shared.set_status(format!("runtime error: {e:#}"));
+                        }
                     }
                 }
-            } else if !is_idle && serving {
-                match self.wind_down(Some(&mut idle)).await {
-                    WindDown::Resumed => continue,
-                    WindDown::Stopped => {
-                        serving = false;
-                        self.shared.set_status("waiting for idle");
-                    }
-                }
+            } else {
+                self.shared.set_status("waiting for idle");
             }
+            // Re-check every 30 s: budgets fill up, sharing hours begin and end.
             tokio::select! {
                 r = idle.changed() => if r.is_err() { break },
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                 _ = shutdown.cancelled() => break,
             }
         }
         if serving {
-            self.wind_down(None).await;
+            self.wind_down(None, Duration::ZERO, Duration::from_secs(3)).await;
         }
     }
 
@@ -199,16 +245,22 @@ impl Controller {
         self.shared.history.set_available(on);
     }
 
-    /// The owner came back (`idle` is Some) or the daemon is shutting down (None).
-    async fn wind_down(&mut self, mut idle: Option<&mut watch::Receiver<bool>>) -> WindDown {
+    /// Stop serving. With `idle` (the owner came back), going idle again resumes.
+    async fn wind_down(
+        &mut self,
+        mut idle: Option<&mut watch::Receiver<bool>>,
+        keep: Duration,
+        finish: Duration,
+    ) -> WindDown {
         let went_idle = |rx: &mut watch::Receiver<bool>| *rx.borrow_and_update();
+        let who = if idle.is_some() { "owner back" } else { "stopping" };
 
         // Phase 1: keep taking new requests for a while, if the owner allows it.
         if let Some(rx) = idle.as_deref_mut()
-            && !self.keep_serving.is_zero()
+            && !keep.is_zero()
         {
-            self.shared.set_status(format!("owner back, still serving for {}s", self.keep_serving.as_secs()));
-            let deadline = tokio::time::sleep(self.keep_serving);
+            self.shared.set_status(format!("owner back, still serving for {}s", keep.as_secs()));
+            let deadline = tokio::time::sleep(keep);
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
@@ -224,15 +276,15 @@ impl Controller {
             }
         }
 
-        // Phase 2: no new requests; running ones get finish_running to complete.
+        // Phase 2: no new requests; running ones get `finish` to complete.
         self.set_available(false);
-        let deadline = Instant::now() + if idle.is_some() { self.finish_running } else { Duration::from_secs(3) };
+        let deadline = Instant::now() + finish;
         while self.shared.inflight() > 0 && Instant::now() < deadline {
-            self.shared.set_status(format!("owner back, finishing {} request(s)", self.shared.inflight()));
+            self.shared.set_status(format!("{who}, finishing {} request(s)", self.shared.inflight()));
             if let Some(rx) = idle.as_deref_mut() {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                    r = rx.changed() => if r.is_ok() && went_idle(rx) {
+                    r = rx.changed() => if r.is_ok() && went_idle(rx) && self.shared.policy_block().is_none() {
                         self.set_available(true);
                         self.shared.set_status("serving");
                         info!("idle again, still available");
@@ -252,6 +304,8 @@ impl Controller {
         self.shared.cancel.lock().unwrap().cancel();
         self.shared.set_status("unloading model");
         self.runtime.stop().await;
+        self.shared.loaded.store(false, Ordering::SeqCst);
+        self.shared.meter.save();
         info!("no longer available");
         WindDown::Stopped
     }
@@ -329,7 +383,9 @@ impl Handler {
             }
         }
         if head.path == proto::INFO_PATH || head.path == proto::PRESENCE_PATH {
-            let json = serde_json::to_vec(&self.shared.info())?;
+            let mut info = self.shared.info();
+            info.your_usage = self.shared.ledger.served_to(&peer);
+            let json = serde_json::to_vec(&info)?;
             let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None };
             proto::write_head(&mut send, &rh).await?;
             send.write_all(&json).await?;
@@ -348,6 +404,17 @@ impl Handler {
         if !self.shared.available() {
             return reply(&mut send, 503, "not_available").await;
         }
+        // The owner's daily allowance for this friend.
+        let name = self.friends.name_of(&peer).unwrap_or_default();
+        let (cap_kwh, cap_tokens) = self.shared.energy.caps_for(&name);
+        let today = self.shared.meter.today();
+        let id = peer.to_string();
+        if cap_kwh.is_some_and(|c| today.friends_wh.get(&id).copied().unwrap_or(0.0) >= c * 1000.0)
+            || cap_tokens.is_some_and(|c| today.friends_tokens.get(&id).copied().unwrap_or(0) >= c)
+        {
+            return reply(&mut send, 429, "friend_cap").await;
+        }
+        let energy_start = self.shared.meter.share_index();
         let cancel = self.shared.cancel.lock().unwrap().clone();
         let started = Instant::now();
         // Only metadata is logged, never request or response text.
@@ -414,7 +481,8 @@ impl Handler {
         // Dropping the stream closes the HTTP connection to the runtime.
         drop(stream);
         let tokens = counter.finish();
-        self.shared.ledger.add_served(&peer, tokens);
+        let wh = self.shared.meter.charge(&peer, energy_start, tokens.prompt + tokens.completion);
+        self.shared.ledger.add_served(&peer, tokens, wh);
         self.shared.changes.send_modify(|v| *v += 1);
         match outcome {
             None => send.finish()?,
@@ -435,6 +503,7 @@ impl Handler {
             tokens_in = tokens.prompt,
             tokens_out = tokens.completion,
             estimated = tokens.estimated,
+            wh = format!("{wh:.3}"),
             "{outcome}"
         );
         Ok(())

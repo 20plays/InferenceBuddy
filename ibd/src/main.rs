@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod energy;
 mod friends;
 mod history;
 mod schedule;
@@ -177,18 +178,36 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     info!(id = %endpoint.id(), "this machine's id");
 
     let history = Arc::new(history::History::open(home));
+    let meter = Arc::new(energy::Meter::open(home, cfg.energy.extra_watts));
     {
         let h = history.clone();
+        let meter_save = meter.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(history::HEARTBEAT_SECS)).await;
                 h.heartbeat();
+                meter_save.save();
             }
         });
     }
     let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
     let ledger = Arc::new(usage::Ledger::open(home));
-    let shared = owner::OwnerShared::new(history.clone(), sched, ledger);
+    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone())?;
+    {
+        // Sample GPU power while the model is loaded.
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let dt = last.elapsed().as_secs_f64();
+                last = std::time::Instant::now();
+                if shared.loaded.load(std::sync::atomic::Ordering::SeqCst) {
+                    shared.meter.tick(dt, shared.inflight());
+                }
+            }
+        });
+    }
     let shutdown = CancellationToken::new();
     let router = Router::builder(endpoint.clone());
     let mut controller_task = None;
@@ -288,7 +307,20 @@ fn totals_line(t: &serde_json::Value) -> (String, String, String, String) {
     )
 }
 
+fn kwh(wh: f64) -> String {
+    if wh < 1000.0 { format!("{wh:.0} Wh") } else { format!("{:.2} kWh", wh / 1000.0) }
+}
+
 fn print_usage(v: &serde_json::Value) {
+    let e = &v["energy"];
+    let price = e["price_per_kwh"].as_f64();
+    let cur = e["currency"].as_str().unwrap_or("$");
+    let cost = |wh: f64| {
+        price.map_or(String::new(), |p| {
+            let c = wh / 1000.0 * p;
+            if c < 0.01 && c > 0.0 { format!("{cur}{c:.4}") } else { format!("{cur}{c:.2}") }
+        })
+    };
     for (key, title) in [
         ("served", "Friends using your machine"),
         ("used", "You, on friends' machines"),
@@ -299,10 +331,20 @@ fn print_usage(v: &serde_json::Value) {
             println!("  nothing yet\n");
             continue;
         }
-        println!("  {:<20} {:>9} {:>9} {:>9} {:>10}", "FRIEND", "REQUESTS", "INPUT", "OUTPUT", "TOTAL");
+        println!(
+            "  {:<18} {:>8} {:>8} {:>8} {:>10} {:>9} {:>8}",
+            "FRIEND", "REQUESTS", "INPUT", "OUTPUT", "TOKENS", "ENERGY", if key == "served" { "COST" } else { "" }
+        );
         for r in rows {
-            let (n, i, o, t) = totals_line(&r["totals"]);
-            println!("  {:<20} {n:>9} {i:>9} {o:>9} {t:>10}", r["name"].as_str().unwrap_or("?"));
+            let t = &r["totals"];
+            let (n, i, o, tot) = totals_line(t);
+            let wh = t["energy_wh"].as_f64().unwrap_or(0.0);
+            println!(
+                "  {:<18} {n:>8} {i:>8} {o:>8} {tot:>10} {:>9} {:>8}",
+                r["name"].as_str().unwrap_or("?"),
+                kwh(wh),
+                if key == "served" { cost(wh) } else { String::new() }
+            );
         }
         println!();
     }
@@ -312,7 +354,16 @@ fn print_usage(v: &serde_json::Value) {
         totals_line(&s["used"]).3,
         totals_line(&s["served"]).3
     );
-    println!("(~ = some requests were estimated because the model didn't report usage)");
+    let today = e["today_wh"].as_f64().unwrap_or(0.0);
+    let budget = e["daily_budget_kwh"].as_f64().map_or(String::new(), |b| format!(" of your {b} kWh daily budget"));
+    println!(
+        "Sharing used {}{budget} today ({} of it standby), {} this week{}.",
+        kwh(today),
+        kwh(e["today_standby_wh"].as_f64().unwrap_or(0.0)),
+        kwh(e["week_wh"].as_f64().unwrap_or(0.0)),
+        price.map_or(String::new(), |_| format!(", costing about {} this week", cost(e["week_wh"].as_f64().unwrap_or(0.0)))),
+    );
+    println!("(~ = some token counts were estimated because the model didn't report usage)");
 }
 
 fn print_friends(rows: &serde_json::Value) {
@@ -325,12 +376,12 @@ fn print_friends(rows: &serde_json::Value) {
     let when = |ts: i64| {
         Local.timestamp_opt(ts, 0).single().map_or("?".into(), |d| d.format("%a %H:%M").to_string())
     };
-    println!("{:<14} {:<26} {:>9} {:>11}  MODELS", "FRIEND", "NOW", "AVAIL 7D", "RELIABLE");
+    println!("{:<14} {:<34} {:>9} {:>9}  MODELS", "FRIEND", "NOW", "AVAIL 7D", "RELIABLE");
     for r in rows {
         let name = r["name"].as_str().unwrap_or("?");
         let info = &r["info"];
         if info.is_null() {
-            println!("{name:<14} {:<26} {:>9} {:>11}  -", "never seen online", "-", "-");
+            println!("{name:<14} {:<34} {:>9} {:>9}  -", "never seen online", "-", "-");
             continue;
         }
         let now = if r["online"].as_bool() != Some(true) {
@@ -343,8 +394,8 @@ fn print_friends(rows: &serde_json::Value) {
         let stats = &info["stats"];
         let models: Vec<&str> = info["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect();
         println!(
-            "{name:<14} {:<26} {:>9} {:>11}  {}",
-            now.chars().take(26).collect::<String>(),
+            "{name:<14} {:<34} {:>9} {:>9}  {}",
+            now.chars().take(34).collect::<String>(),
             pct(stats["available_7d"].as_f64()),
             pct(stats["reliability_14d"].as_f64()),
             if models.is_empty() { "-".into() } else { models.join(", ") }

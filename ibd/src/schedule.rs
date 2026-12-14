@@ -71,6 +71,10 @@ impl Schedule {
         Ok(Self { windows: out })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
     /// Human-readable lines, e.g. "weekdays 23:00-08:00 (UTC-05:00)".
     pub fn describe(&self) -> Vec<String> {
         let offset = Local::now().offset().to_string();

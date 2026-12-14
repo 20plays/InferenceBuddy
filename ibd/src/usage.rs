@@ -31,11 +31,16 @@ pub struct Totals {
     pub completion_tokens: u64,
     /// Requests whose counts were estimated.
     pub estimated_requests: u64,
+    /// Energy measured on the serving machine (only known on the owner's side, and to the
+    /// requester through the owner's report).
+    #[serde(default)]
+    pub energy_wh: f64,
 }
 
 impl Totals {
-    fn add(&mut self, t: Tokens) {
+    fn add(&mut self, t: Tokens, wh: f64) {
         self.requests += 1;
+        self.energy_wh += wh;
         self.prompt_tokens += t.prompt;
         self.completion_tokens += t.completion;
         if t.estimated {
@@ -47,6 +52,7 @@ impl Totals {
         self.prompt_tokens += o.prompt_tokens;
         self.completion_tokens += o.completion_tokens;
         self.estimated_requests += o.estimated_requests;
+        self.energy_wh += o.energy_wh;
     }
     #[allow(dead_code)]
     pub fn total(&self) -> u64 {
@@ -163,13 +169,13 @@ impl Ledger {
         Self { path, data: Mutex::new(data) }
     }
 
-    pub fn add_served(&self, friend: &EndpointId, t: Tokens) {
-        self.data.lock().unwrap().served.entry(friend.to_string()).or_default().add(t);
+    pub fn add_served(&self, friend: &EndpointId, t: Tokens, wh: f64) {
+        self.data.lock().unwrap().served.entry(friend.to_string()).or_default().add(t, wh);
         self.save();
     }
 
     pub fn add_used(&self, friend: &EndpointId, t: Tokens) {
-        self.data.lock().unwrap().used.entry(friend.to_string()).or_default().add(t);
+        self.data.lock().unwrap().used.entry(friend.to_string()).or_default().add(t, 0.0);
         self.save();
     }
 
@@ -179,6 +185,10 @@ impl Ledger {
 
     pub fn used(&self) -> BTreeMap<String, Totals> {
         self.data.lock().unwrap().used.clone()
+    }
+
+    pub fn served_to(&self, friend: &EndpointId) -> Option<Totals> {
+        self.data.lock().unwrap().served.get(&friend.to_string()).copied()
     }
 
     pub fn summary(&self) -> Summary {

@@ -34,6 +34,7 @@ Edit `~/.local/share/inferencebuddy/config.toml` (created on first run). To shar
 - `session_max_s`: the longest one request may run.
 - When you come back: `keep_serving_s` keeps taking new requests for a while (0 = stop right away), then `finish_running_s` lets running requests continue before they're cut and the model is unloaded. Going idle again in the meantime carries on without reloading.
 - `[[owner.schedule]]`: when you expect to be free; friends see it next to your real availability.
+- `[energy]`: your electricity price, a daily or weekly budget (sharing stops for the day once it's used), sharing hours (e.g. off-peak only), and daily allowances per friend in kWh or tokens. Energy is the GPU's draw above your idle desktop, measured while the model is loaded, plus an optional `extra_watts` estimate for the CPU and RAM.
 
 Run it in the background (starts with your desktop session):
 
@@ -48,6 +49,6 @@ Each daemon tells its friends when its availability changes (and every minute), 
 
 - `ibd status`: what your daemon is doing.
 - `ibd friends`: who's available now, how often they're available, how reliable their schedule is, and their token totals.
-- `ibd usage`: tokens each friend used on your machine, tokens you used on theirs, and your totals. Counts come from the model's own usage report when it gives one; otherwise they're estimated and marked `~`.
+- `ibd usage`: tokens and energy each friend used on your machine (with cost), what you used on theirs, today's energy against your budget, and your totals. Counts come from the model's own usage report when it gives one; otherwise they're estimated and marked `~`.
 
 `scripts/mock-openai.py` is a fake model server for testing without loading a real model.
