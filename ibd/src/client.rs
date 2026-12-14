@@ -43,6 +43,8 @@ pub struct ClientState {
     pub owner: Arc<OwnerShared>,
     /// Only with --force-idle: lets tests flip the idle signal.
     pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
+    /// Privacy checks a friend's machine must pass (client.require).
+    pub require: Arc<Vec<String>>,
 }
 
 pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
@@ -68,6 +70,7 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
             "inflight": s.owner.inflight(),
             "gpu_watts": crate::energy::gpu_watts(),
             "info": s.owner.info(),
+            "privacy": s.owner.privacy.lock().unwrap().as_ref().map(|p| p.summary()),
         },
         "friends": s.friends.snapshot().into_iter().map(|(f, _)| f.name).collect::<Vec<_>>(),
     }))
@@ -103,6 +106,30 @@ fn available_now(s: &ClientState) -> Vec<(Friend, EndpointId, Info)> {
         .into_iter()
         .filter_map(|(f, id, seen)| seen.filter(|x| x.fresh() && x.info.available).map(|x| (f, id, x.info)))
         .collect()
+}
+
+/// The privacy checks in `require` this friend's machine doesn't pass.
+fn privacy_missing(require: &[String], info: &Info) -> Vec<String> {
+    match &info.privacy {
+        Some(p) => p.missing(require).into_iter().map(String::from).collect(),
+        None => require.to_vec(),
+    }
+}
+
+/// Fields that identify the requester or ask the server to keep the request. The owner
+/// has no use for them, so they never leave this machine.
+const IDENTIFYING_FIELDS: &[&str] = &["user", "metadata", "store", "safety_identifier", "prompt_cache_key"];
+
+fn scrub(body: bytes::Bytes) -> bytes::Bytes {
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let before = map.len();
+    map.retain(|k, _| !IDENTIFYING_FIELDS.contains(&k.as_str()));
+    if map.len() == before {
+        return body;
+    }
+    serde_json::to_vec(&map).map(bytes::Bytes::from).unwrap_or(body)
 }
 
 /// Send our presence to every friend; their replies carry their presence back.
@@ -156,7 +183,7 @@ pub async fn push_all(s: &ClientState) -> tokio::task::JoinSet<()> {
 /// GET /v1/models: every model some friend can serve right now.
 async fn models(State(s): State<ClientState>) -> Response {
     let mut data: Vec<serde_json::Value> = Vec::new();
-    for (friend, _, info) in available_now(&s) {
+    for (friend, _, info) in available_now(&s).into_iter().filter(|(_, _, i)| privacy_missing(&s.require, i).is_empty()) {
         for m in info.models {
             if !data.iter().any(|d| d["id"] == m) {
                 data.push(serde_json::json!({"id": m, "object": "model", "owned_by": friend.name}));
@@ -250,16 +277,29 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     if !proto::path_allowed(&path) {
         return err(StatusCode::NOT_FOUND, "not an allowed /v1 path");
     }
+    let body = scrub(body);
     let model = if method == Method::POST { requested_model(&body) } else { None };
 
     if s.friends.snapshot().is_empty() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no friends added yet");
     }
     let available = available_now(&s);
-    let candidates: Vec<_> = available
+    let serving_model: Vec<_> = available
         .iter()
         .filter(|(_, _, i)| model.as_ref().is_none_or(|m| i.models.iter().any(|x| x == m)))
         .collect();
+    let candidates: Vec<_> =
+        serving_model.iter().copied().filter(|(_, _, i)| privacy_missing(&s.require, i).is_empty()).collect();
+    if candidates.is_empty() && !serving_model.is_empty() {
+        let why: Vec<String> = serving_model
+            .iter()
+            .map(|(f, _, i)| format!("{} lacks {}", f.name, privacy_missing(&s.require, i).join(", ")))
+            .collect();
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("no available friend passes your privacy requirements (client.require): {}", why.join("; ")),
+        );
+    }
     if candidates.is_empty() {
         let msg = match &model {
             Some(m) => format!("no available friend is serving model \"{m}\" right now (see GET /v1/models)"),

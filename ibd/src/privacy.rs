@@ -1,0 +1,187 @@
+//! What a friend can know about how private their prompts are on this machine.
+//!
+//! Everything here is reported by the owner's own copy of ibd. It describes how the
+//! machine is set up and catches accidents and other software; it can't prove anything
+//! against an owner who modifies ibd or reads memory as root.
+
+use std::{
+    path::PathBuf,
+    sync::Mutex,
+};
+
+use serde::{Deserialize, Serialize};
+
+/// Requirement names a requester can list in `client.require`.
+pub const CHECKS: &[(&str, &str)] = &[
+    ("managed", "ibd starts the model itself: its output is discarded and core dumps are off"),
+    ("sandboxed", "the model can't write files or use the network (Landlock)"),
+    ("no_swap", "prompts can't be swapped to disk"),
+    ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1)"),
+    ("api_key", "other programs on the machine can't use the model's API"),
+    ("no_debugger", "no debugger has attached to the model in the last 30 days"),
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Posture {
+    /// ibd starts and stops the model (and discards its output).
+    pub managed: bool,
+    /// Landlock enforcement for the model: "full", "partial", or None (not sandboxed).
+    pub sandbox: Option<String>,
+    /// Swap is turned off for the model's memory.
+    pub model_swap_off: bool,
+    /// Swap is turned off for ibd's own memory.
+    pub ibd_swap_off: bool,
+    /// Some swap space is on a disk (not zram).
+    pub disk_swap: bool,
+    /// kernel.yama.ptrace_scope (0 = any program of the owner can read others' memory).
+    pub ptrace_scope: u8,
+    /// The model's API needs a key that only ibd knows.
+    pub api_key: bool,
+    /// Hash of the runtime's start program, so friends can see when it changes.
+    pub runtime_hash: Option<String>,
+    /// Unix times a debugger was found attached to the model (last 30 days).
+    #[serde(default)]
+    pub debugger_seen: Vec<i64>,
+}
+
+impl Posture {
+    pub fn check(&self, name: &str) -> bool {
+        match name {
+            "managed" => self.managed,
+            "sandboxed" => self.sandbox.as_deref() == Some("full"),
+            "no_swap" => !self.disk_swap || (self.model_swap_off && self.ibd_swap_off),
+            "ptrace_restricted" => self.ptrace_scope >= 1,
+            "api_key" => self.api_key,
+            "no_debugger" => self.debugger_seen.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Requirements this posture doesn't meet.
+    pub fn missing<'a>(&self, require: &'a [String]) -> Vec<&'a str> {
+        require.iter().map(String::as_str).filter(|r| !self.check(r)).collect()
+    }
+
+    /// One line, e.g. "sandboxed, no swap, ptrace restricted; missing: api key".
+    pub fn summary(&self) -> String {
+        let (ok, no): (Vec<_>, Vec<_>) = CHECKS.iter().map(|(n, _)| *n).partition(|n| self.check(n));
+        let fmt = |v: Vec<&str>| v.iter().map(|n| n.replace('_', " ")).collect::<Vec<_>>().join(", ");
+        match (ok.is_empty(), no.is_empty()) {
+            (_, true) => fmt(ok),
+            (true, _) => format!("missing: {}", fmt(no)),
+            _ => format!("{}; missing: {}", fmt(ok), fmt(no)),
+        }
+    }
+}
+
+pub fn validate_requirements(require: &[String]) -> anyhow::Result<()> {
+    for r in require {
+        if !CHECKS.iter().any(|(n, _)| n == r) {
+            let names: Vec<_> = CHECKS.iter().map(|(n, _)| *n).collect();
+            anyhow::bail!("unknown privacy requirement {r:?} in client.require (known: {})", names.join(", "));
+        }
+    }
+    Ok(())
+}
+
+pub fn ptrace_scope() -> u8 {
+    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Is any swap device on a disk rather than zram?
+pub fn disk_swap() -> bool {
+    std::fs::read_to_string("/proc/swaps")
+        .map(|s| s.lines().skip(1).any(|l| !l.starts_with("/dev/zram")))
+        .unwrap_or(false)
+}
+
+/// Processes in the process group `pgid` that have a tracer (debugger, strace) attached:
+/// (pid, tracer pid).
+pub fn traced_in_group(pgid: i32) -> Vec<(i32, i32)> {
+    let mut found = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else { return found };
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        // Fields after the ")" that ends the command name: state ppid pgrp ...
+        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else { continue };
+        if rest.split_whitespace().nth(2).and_then(|g| g.parse::<i32>().ok()) != Some(pgid) {
+            continue;
+        }
+        let tracer = std::fs::read_to_string(e.path().join("status"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("TracerPid:"))
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+            })
+            .unwrap_or(0);
+        if tracer != 0 {
+            found.push((pid, tracer));
+        }
+    }
+    found
+}
+
+/// Times a debugger was seen attached to the model, kept for 30 days in privacy.json.
+#[derive(Debug)]
+pub struct DebuggerLog {
+    path: PathBuf,
+    seen: Mutex<Vec<i64>>,
+}
+
+const KEEP_SECS: i64 = 30 * 86400;
+
+impl DebuggerLog {
+    pub fn load(home: &std::path::Path) -> Self {
+        let path = home.join("privacy.json");
+        #[derive(Deserialize)]
+        struct File {
+            debugger_seen: Vec<i64>,
+        }
+        let seen = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<File>(&b).ok())
+            .map(|f| f.debugger_seen)
+            .unwrap_or_default();
+        Self { path, seen: Mutex::new(seen) }
+    }
+
+    pub fn recent(&self) -> Vec<i64> {
+        let cutoff = crate::history::now() - KEEP_SECS;
+        self.seen.lock().unwrap().iter().copied().filter(|t| *t > cutoff).collect()
+    }
+
+    pub fn record(&self) {
+        let mut seen = self.recent();
+        seen.push(crate::history::now());
+        *self.seen.lock().unwrap() = seen.clone();
+        let json = serde_json::json!({ "debugger_seen": seen });
+        if let Err(e) = std::fs::write(&self.path, json.to_string()) {
+            tracing::warn!("saving privacy.json: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks() {
+        let mut p = Posture { managed: true, sandbox: Some("full".into()), ptrace_scope: 1, ..Default::default() };
+        p.disk_swap = true;
+        assert!(!p.check("no_swap"));
+        p.model_swap_off = true;
+        p.ibd_swap_off = true;
+        assert!(p.check("no_swap"));
+        let req = vec!["sandboxed".to_string(), "api_key".to_string()];
+        assert_eq!(p.missing(&req), vec!["api_key"]);
+        assert!(validate_requirements(&req).is_ok());
+        assert!(validate_requirements(&["nope".into()]).is_err());
+        assert!(p.summary().contains("missing: api key"));
+    }
+}

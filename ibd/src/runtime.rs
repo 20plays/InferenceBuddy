@@ -1,7 +1,9 @@
 //! Starting and stopping a runtime described by a profile.
 
 use std::{
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -15,24 +17,61 @@ use tracing::{info, warn};
 
 use crate::config::{RuntimeProfile, expand_tilde};
 
+/// How ibd reaches the runtime's HTTP API: base URL, client, and the API key of the
+/// current run (if the profile uses one). Shared with the request handler.
+#[derive(Debug, Clone)]
+pub struct Link {
+    pub endpoint: String,
+    pub http: reqwest::Client,
+    key: Arc<RwLock<Option<String>>>,
+}
+
+impl Link {
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.request(method, format!("{}{}", self.endpoint, path));
+        match self.key.read().unwrap().as_deref() {
+            Some(k) => req.bearer_auth(k),
+            None => req,
+        }
+    }
+}
+
+/// How the current run is locked down, for the privacy report.
+#[derive(Debug, Clone, Default)]
+pub struct RunPrivacy {
+    /// Landlock enforcement: "full", "partial", "none"; None = not sandboxed.
+    pub sandbox: Option<String>,
+    pub swap_off: bool,
+    pub api_key: bool,
+}
+
 pub struct Runtime {
     pub key: String,
     pub profile: RuntimeProfile,
-    http: reqwest::Client,
+    link: Link,
     child: Option<Child>,
+    /// Private folder in RAM for this run; deleted at unload.
+    private: Option<PathBuf>,
+    pub privacy: RunPrivacy,
 }
 
 impl Runtime {
     pub fn new(key: String, profile: RuntimeProfile) -> Self {
-        Self { key, profile, http: reqwest::Client::new(), child: None }
+        let link = Link {
+            endpoint: profile.endpoint.trim_end_matches('/').to_string(),
+            http: reqwest::Client::new(),
+            key: Arc::new(RwLock::new(None)),
+        };
+        Self { key, profile, link, child: None, private: None, privacy: RunPrivacy::default() }
     }
 
-    pub fn endpoint(&self) -> &str {
-        self.profile.endpoint.trim_end_matches('/')
+    pub fn link(&self) -> Link {
+        self.link.clone()
     }
 
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
+    /// The process group of the running runtime (its pid).
+    pub fn pgid(&self) -> Option<i32> {
+        self.child.as_ref().and_then(|c| c.id()).map(|p| p as i32)
     }
 
     async fn probe(&self) -> bool {
@@ -42,11 +81,15 @@ impl Runtime {
             .split_once(' ')
             .unwrap_or(("GET", self.profile.ready_probe.as_str()));
         let Ok(method) = method.parse::<reqwest::Method>() else { return false };
-        let url = format!("{}{}", self.endpoint(), path);
         matches!(
-            self.http.request(method, url).timeout(Duration::from_secs(3)).send().await,
+            self.link.request(method, path).timeout(Duration::from_secs(3)).send().await,
             Ok(r) if r.status().is_success()
         )
+    }
+
+    /// Does anything answer on the endpoint at all (any HTTP status, e.g. 401)?
+    async fn answers(&self) -> bool {
+        self.link.http.get(&self.link.endpoint).timeout(Duration::from_secs(3)).send().await.is_ok()
     }
 
     /// Model ids the runtime reports at GET /v1/models.
@@ -59,11 +102,17 @@ impl Runtime {
         struct Item {
             id: String,
         }
-        let url = format!("{}/v1/models", self.endpoint());
-        match self.http.get(url).timeout(Duration::from_secs(5)).send().await {
+        match self.link.request(reqwest::Method::GET, "/v1/models").timeout(Duration::from_secs(5)).send().await {
             Ok(r) => r.json::<List>().await.map(|l| l.data.into_iter().map(|i| i.id).collect()).unwrap_or_default(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Hash of the start program, so friends can see when it changes.
+    pub fn start_hash(&self) -> Option<String> {
+        let prog = self.profile.start.first()?;
+        let bytes = std::fs::read(expand_tilde(prog)).ok()?;
+        Some(blake3::hash(&bytes).to_hex()[..16].to_string())
     }
 
     /// Start (or, for unmanaged profiles, check) the runtime and wait until it is ready.
@@ -72,17 +121,17 @@ impl Runtime {
             if self.probe().await {
                 return Ok(());
             }
-            bail!("unmanaged runtime at {} is not answering", self.endpoint());
+            bail!("unmanaged runtime at {} is not answering", self.link.endpoint);
         }
         if self.child.is_some() {
             return Ok(());
         }
         // Something already answers on this endpoint: don't start a second model on top of it.
-        if self.probe().await {
+        if self.answers().await {
             bail!(
                 "{} already answers but was not started by ibd; refusing to start another copy \
                  (use manage = false to share a server you run yourself)",
-                self.endpoint()
+                self.link.endpoint
             );
         }
         for name in &self.profile.refuse_if_running {
@@ -96,11 +145,24 @@ impl Runtime {
         {
             bail!("only {free} MiB VRAM free, profile needs {need} MiB");
         }
-        let Some((prog, args)) = self.profile.start.split_first() else {
+        if self.profile.start.is_empty() {
             bail!("runtime {} has no start command", self.key);
+        }
+        let start: Vec<String> = self.profile.start.iter().map(|a| expand_tilde(a)).collect();
+        let mut privacy = RunPrivacy::default();
+        let mut status_file = None;
+        let (prog, args) = if self.profile.sandbox {
+            let private = crate::sandbox::private_dir("model")?;
+            self.private = Some(private.clone());
+            let spec = self.sandbox_spec(&start, &private)?;
+            status_file = Some(spec.status_file.clone());
+            let (p, a) = crate::sandbox::wrap(&start, &spec, self.profile.no_swap)?;
+            (p.into_os_string(), a)
+        } else {
+            (start[0].clone().into(), start[1..].iter().map(Into::into).collect())
         };
-        let mut cmd = Command::new(expand_tilde(prog));
-        cmd.args(args.iter().map(|a| expand_tilde(a)))
+        let mut cmd = Command::new(&prog);
+        cmd.args(&args)
             .envs(&self.profile.env)
             .stdin(Stdio::null())
             // Runtime output is discarded: it could contain request text.
@@ -108,6 +170,15 @@ impl Runtime {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
+        if let Some(private) = &self.private {
+            cmd.env("TMPDIR", private);
+        }
+        if let Some(var) = &self.profile.api_key_env {
+            let key = crate::sandbox::random_hex(32);
+            cmd.env(var, &key);
+            *self.link.key.write().unwrap() = Some(key);
+            privacy.api_key = true;
+        }
         // No core dumps from the process that holds prompts. (PR_SET_DUMPABLE resets on
         // exec, but RLIMIT_CORE is inherited.)
         // SAFETY: setrlimit is async-signal-safe and touches no shared state.
@@ -120,7 +191,13 @@ impl Runtime {
         if let Some(cwd) = &self.profile.cwd {
             cmd.current_dir(expand_tilde(cwd));
         }
-        let child = cmd.spawn().with_context(|| format!("spawn {prog}"))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.cleanup();
+                return Err(e).with_context(|| format!("spawn {prog:?}"));
+            }
+        };
         info!(runtime = %self.key, pid = child.id(), "runtime started, waiting until ready");
         self.child = Some(child);
 
@@ -130,6 +207,7 @@ impl Runtime {
                 && let Some(status) = child.try_wait()?
             {
                 self.child = None;
+                self.cleanup();
                 bail!("runtime exited during startup: {status}");
             }
             if self.probe().await {
@@ -141,9 +219,17 @@ impl Runtime {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        if let Some(f) = status_file {
+            privacy.sandbox = Some(std::fs::read_to_string(f).unwrap_or_else(|_| "none".into()));
+        }
+        privacy.swap_off = self.pgid().is_some_and(|p| crate::sandbox::swap_off_for(p as u32));
+        if self.profile.sandbox && privacy.sandbox.as_deref() != Some("full") {
+            warn!(landlock = ?privacy.sandbox, "the model's sandbox is not fully enforced on this kernel");
+        }
+        self.privacy = privacy;
         for hook in &self.profile.post_start {
             let method: reqwest::Method = hook.method.parse().map_err(|_| anyhow!("bad method"))?;
-            let mut req = self.http.request(method, format!("{}{}", self.endpoint(), hook.path));
+            let mut req = self.link.request(method, &hook.path);
             if let Some(body) = &hook.body {
                 req = req.header("content-type", "application/json").body(body.clone());
             }
@@ -159,8 +245,8 @@ impl Runtime {
 
     /// Stop the runtime's whole process group: SIGTERM, then SIGKILL after the timeout.
     pub async fn stop(&mut self) {
-        let Some(mut child) = self.child.take() else { return };
-        let Some(pid) = child.id() else { return };
+        let Some(mut child) = self.child.take() else { return self.cleanup() };
+        let Some(pid) = child.id() else { return self.cleanup() };
         let pgid = Pid::from_raw(pid as i32);
         let _ = killpg(pgid, Signal::SIGTERM);
         let timeout = Duration::from_secs(self.profile.stop_timeout_s);
@@ -172,6 +258,37 @@ impl Runtime {
                 let _ = child.wait().await;
             }
         }
+        // Children that left the group or outlived the leader.
+        let _ = killpg(pgid, Signal::SIGKILL);
+        self.cleanup();
+    }
+
+    /// Forget the run's API key and delete its private folder.
+    fn cleanup(&mut self) {
+        *self.link.key.write().unwrap() = None;
+        if let Some(dir) = self.private.take()
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            warn!("removing {}: {e}", dir.display());
+        }
+        self.privacy = RunPrivacy::default();
+    }
+
+    fn sandbox_spec(&self, start: &[String], private: &Path) -> Result<crate::sandbox::Spec> {
+        let port = reqwest::Url::parse(&self.link.endpoint)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .context("endpoint has no port")?;
+        let mut read: Vec<PathBuf> = self.profile.read.iter().map(|p| expand_tilde(p).into()).collect();
+        if let Some(dir) = Path::new(&start[0]).parent() {
+            read.push(dir.to_path_buf());
+        }
+        if let Some(cwd) = &self.profile.cwd {
+            read.push(expand_tilde(cwd).into());
+        }
+        let mut write = vec![private.to_path_buf()];
+        write.extend(self.profile.write.iter().map(|p| PathBuf::from(expand_tilde(p))));
+        Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".landlock") })
     }
 }
 

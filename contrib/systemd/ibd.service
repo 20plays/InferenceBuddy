@@ -20,6 +20,8 @@ KillMode=mixed
 TimeoutStopSec=60
 # No core dumps: they could contain prompts.
 LimitCORE=0
+# ibd holds prompts while forwarding them: never swap its memory to disk.
+MemorySwapMax=0
 NoNewPrivileges=true
 
 [Install]

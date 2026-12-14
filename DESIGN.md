@@ -85,18 +85,47 @@ A global credit system only matters for a public network, and it brings back the
 
 Be honest about the limit: **software can't fully hide prompts from someone who has root on the machine doing the work.** Without confidential-computing hardware (CPU and GPU TEEs, which consumer GPUs don't have), the owner can always read memory. So the goal is (a) nobody else can snoop, (b) an honest owner's machine doesn't keep or leak anything by accident, and (c) requesters can see the setup and choose whom to trust.
 
-What the daemon does:
+### Built (2026-12-13)
 
-- **End-to-end encrypted transport.** iroh QUIC goes straight to the owner's daemon. Relays only ever see ciphertext.
-- **Never stores prompts.** No prompt or response text is written to disk, logs or history. History keeps only metadata: when, who, token counts, energy.
-- **Locks down the runtime.** The runtime runs in a sandbox (bubblewrap or systemd-run with private /tmp, no outbound network except its own loopback port, read-only home apart from its model folder). The daemon process sets `PR_SET_DUMPABLE=0` and rejects core dumps.
-- **Checks the environment before serving, and reports the results:**
-  - Who else can reach the runtime's port (it should listen only on loopback, or better, a Unix socket inside the sandbox).
-  - The ptrace policy (`kernel.yama.ptrace_scope`), and whether any other process is attached to the runtime.
-  - Whether core dumps are enabled. (A 9 GB `gpucore.*` file in `~/AI/qwen4-gsq-rco/` shows this machine does write them.)
-  - Whether the runtime logs prompt text. The current RustingStrata log records only token counts, which is fine.
-  - A hash of the runtime binary and the profile, so friends can see when they change.
-- **Privacy posture report.** The results above go into a signed summary that requesters can see before they send anything, for example "sandboxed, no logs, ptrace restricted, core dumps off". Requesters can set a minimum posture they'll accept.
+**Transport.** iroh QUIC is end-to-end encrypted straight to the owner's daemon. Relays only ever see ciphertext.
+
+**ibd (both sides):**
+- Never logs or stores prompt or reply text. Logs and history keep only metadata: who, when, token counts, energy.
+- Is non-dumpable (`PR_SET_DUMPABLE=0`), so only root can read its memory.
+- Runs with `MemorySwapMax=0`: set in the systemd unit, or by re-running itself in a `systemd-run --scope` when started by hand.
+- Zeroes its copy of each request body after sending it. Buffers inside hyper and serde aren't covered.
+
+**Requester side.** Before a request leaves, ibd strips `user`, `metadata`, `store`, `safety_identifier` and `prompt_cache_key`.
+
+**The model process (managed profiles).** ibd starts it as `systemd-run --user --scope -p MemorySwapMax=0 -- ibd __sandbox-exec SPEC -- <start command>`. `__sandbox-exec` sets `RLIMIT_CORE=0` and applies a Landlock ruleset (ABI 10, best effort) to the whole process tree:
+- Reads: system folders, the start program's folder, `cwd`, and the profile's `read` list.
+- Writes: only a private folder in `$XDG_RUNTIME_DIR` (RAM). It's set as `TMPDIR` and deleted at unload. Also `/dev`, for GPU ioctls.
+- Network: no TCP connect, no UDP, no connecting to pathname unix sockets (D-Bus, X11, Wayland), no signals or abstract sockets outside the sandbox. TCP bind is allowed only on the endpoint's port.
+- Output is discarded.
+- `api_key_env` gives the runtime a fresh random API key at every start, and ibd sends it as a bearer token.
+- Unload kills the whole process group and deletes the private folder.
+
+**Why Landlock and not bubblewrap.** A process in a user namespace can be read by any of the owner's programs: the owner holds CAP_SYS_PTRACE in that namespace. We tested this; `/proc/<pid>/mem` of a process inside bwrap was readable from an unrelated shell. A plain child process stays covered by Yama (`ptrace_scope=1`, ancestors only). Landlock needs no namespace, so it keeps that protection.
+
+**Debugger check.** While the model is loaded, ibd checks `TracerPid` for every process in its group every 2 s. If anything is attached:
+- all requests are cut and the model is unloaded;
+- sharing stays off until ibd restarts;
+- the time is kept in `privacy.json` for 30 days and shown to friends.
+
+**Privacy report.** The report (`Info.privacy`, `privacy::Posture`) is sent with presence. `client.require` lists the checks that must pass before prompts go to a friend: `managed`, `sandboxed`, `no_swap`, `ptrace_restricted`, `api_key`, `no_debugger`. No extra signature is needed: iroh already authenticates the sender, and the owner holds the key anyway.
+
+### What this doesn't cover
+
+- **An owner who means to read prompts.** Everything above runs as the owner's uid and is reported by the owner's own ibd. Root, a modified ibd, an edited start script or `LD_PRELOAD` can all get around it. The debugger check misses `/proc/<pid>/mem` reads by root, because those don't set `TracerPid`. Only confidential-computing hardware would fix this. A partial step up would be running ibd and the runtime as a dedicated system user, which needs sudo to set up.
+- **The API key is readable** in `/proc/<pid>/environ` by the owner's own programs. It stops web pages and other users, not the owner.
+- **Cache timing between friends.** RustingStrata reuses the KV cache when a request extends the previous one. A friend could time their own requests to guess whether another friend's prompt started the same way. RustingStrata's `--api-keys` (per-key cache) would separate friends; the owner's launch script would have to pass it.
+- **Unmanaged runtimes** (`manage = false`) get none of the model protections, and their report says so: `managed` and `sandboxed` fail.
+
+### Still to do
+
+- Show the report in the GUI.
+- Hash the runtime binary itself. Today only the start program is hashed.
+- An optional dedicated-user install.
 
 ## Presence
 

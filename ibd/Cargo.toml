@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1"] }
+blake3 = "1.8.9"
 bytes = "1.12.2"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive"] }
@@ -15,6 +16,7 @@ hex = "0.4.3"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false }
 iroh = "1.7"
+landlock = "0.4.8"
 nix = { version = "0.32.0", features = ["signal", "process", "user", "resource", "poll"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["stream", "json"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
@@ -27,3 +29,4 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["staging", "client"] }
+zeroize = "1.9.2"

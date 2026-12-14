@@ -3,6 +3,8 @@
 
 Usage: mock-openai.py [port]   (or PORT env). Streams one word every DELAY seconds (default 0.2),
 WORDS words in total (default 10). Also accepts POST /v1/vram like RustingStrata.
+With MOCK_API_KEY set, every request needs `Authorization: Bearer <key>`.
+Non-streaming replies say which top-level request fields arrived ("fields: ...").
 """
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = int(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PORT", "18080"))
 DELAY = float(os.environ.get("DELAY", "0.2"))
 WORDS = int(os.environ.get("WORDS", "10"))
+KEY = os.environ.get("MOCK_API_KEY")
 
 
 class H(BaseHTTPRequestHandler):
@@ -24,12 +27,22 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _authorized(self):
+        if KEY and self.headers.get("authorization") != f"Bearer {KEY}":
+            self._json(401, {"error": "bad key"})
+            return False
+        return True
+
     def do_GET(self):
+        if not self._authorized():
+            return
         if self.path == "/v1/models":
             return self._json(200, {"object": "list", "data": [{"id": "mock", "object": "model"}]})
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._authorized():
+            return
         n = int(self.headers.get("content-length", 0))
         req = json.loads(self.rfile.read(n) or b"{}")
         if self.path == "/v1/vram":
@@ -39,7 +52,8 @@ class H(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not found"})
         if not req.get("stream"):
             time.sleep(DELAY * WORDS)
-            return self._json(200, {"choices": [{"message": {"role": "assistant", "content": "hello " * WORDS}}]})
+            fields = "fields: " + ",".join(sorted(req))
+            return self._json(200, {"choices": [{"message": {"role": "assistant", "content": fields}}]})
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()

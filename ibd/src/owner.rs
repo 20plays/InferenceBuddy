@@ -46,6 +46,9 @@ pub struct OwnerShared {
     pub loaded: AtomicBool,
     /// Bumped whenever the status changes, so presence can be pushed to friends.
     pub changes: watch::Sender<u64>,
+    /// How private prompts are here; None when this machine isn't shared.
+    pub privacy: Mutex<Option<crate::privacy::Posture>>,
+    pub debugger: crate::privacy::DebuggerLog,
 }
 
 impl OwnerShared {
@@ -55,6 +58,7 @@ impl OwnerShared {
         ledger: Arc<crate::usage::Ledger>,
         meter: Arc<crate::energy::Meter>,
         energy: crate::config::EnergyConfig,
+        debugger: crate::privacy::DebuggerLog,
     ) -> anyhow::Result<Arc<Self>> {
         let hours = crate::schedule::Schedule::new(&energy.hours)?;
         Ok(Arc::new(Self {
@@ -74,6 +78,8 @@ impl OwnerShared {
             hours,
             loaded: AtomicBool::new(false),
             changes: watch::channel(0).0,
+            privacy: Mutex::new(None),
+            debugger,
         }))
     }
 
@@ -132,6 +138,10 @@ impl OwnerShared {
             }),
             usage: Some(self.ledger.summary()),
             your_usage: None,
+            privacy: self.privacy.lock().unwrap().clone().map(|mut p| {
+                p.debugger_seen = self.debugger.recent();
+                p
+            }),
         }
     }
 
@@ -177,7 +187,16 @@ impl Controller {
     /// outside sharing hours -> finish running requests and unload.
     pub async fn run(mut self, mut idle: watch::Receiver<bool>, shutdown: CancellationToken) {
         let mut serving = false;
-        loop {
+        let mut tampered = false;
+        self.update_privacy();
+        'outer: loop {
+            if tampered {
+                // Stay off until ibd is restarted.
+                tokio::select! {
+                    _ = shutdown.cancelled() => break 'outer,
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => continue,
+                }
+            }
             let is_idle = *idle.borrow_and_update();
             self.shared.idle.store(is_idle, Ordering::SeqCst);
             let blocked = self.shared.policy_block();
@@ -210,6 +229,7 @@ impl Controller {
                     self.shared.meter.set_baseline(crate::energy::baseline_watts().await);
                     match self.runtime.start().await {
                         Ok(()) => {
+                            self.update_privacy();
                             *self.shared.models.lock().unwrap() = self.runtime.models().await;
                             *self.shared.cancel.lock().unwrap() = CancellationToken::new();
                             self.shared.loaded.store(true, Ordering::SeqCst);
@@ -228,16 +248,60 @@ impl Controller {
             } else {
                 self.shared.set_status("waiting for idle");
             }
-            // Re-check every 30 s: budgets fill up, sharing hours begin and end.
-            tokio::select! {
-                r = idle.changed() => if r.is_err() { break },
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                _ = shutdown.cancelled() => break,
+            // Re-check every 30 s: budgets fill up, sharing hours begin and end. While the
+            // model is loaded, check every 2 s that no debugger is attached to it.
+            let wait = if serving { Duration::from_secs(2) } else { Duration::from_secs(30) };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                tokio::select! {
+                    r = idle.changed() => { if r.is_err() { break 'outer } break }
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shutdown.cancelled() => break 'outer,
+                }
+                if serving && self.debugger_attached() {
+                    // Cut everything at once: someone may be reading prompts.
+                    self.set_available(false);
+                    self.shared.cancel.lock().unwrap().cancel();
+                    self.runtime.stop().await;
+                    self.shared.loaded.store(false, Ordering::SeqCst);
+                    self.shared.debugger.record();
+                    self.shared.set_status("stopped: a debugger attached to the model (restart ibd to share again)");
+                    serving = false;
+                    tampered = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
             }
         }
         if serving {
             self.wind_down(None, Duration::ZERO, Duration::from_secs(3)).await;
         }
+    }
+
+    fn debugger_attached(&self) -> bool {
+        let Some(pgid) = self.runtime.pgid() else { return false };
+        let traced = crate::privacy::traced_in_group(pgid);
+        for (pid, tracer) in &traced {
+            warn!(pid, tracer, "a debugger is attached to the model; stopping");
+        }
+        !traced.is_empty()
+    }
+
+    /// Record how this run of the model is locked down, for friends to see.
+    fn update_privacy(&self) {
+        let run = &self.runtime.privacy;
+        let mut p = self.shared.privacy.lock().unwrap();
+        let p = p.get_or_insert_with(Default::default);
+        p.managed = self.runtime.profile.manage;
+        p.sandbox = run.sandbox.clone();
+        p.model_swap_off = run.swap_off;
+        p.api_key = run.api_key;
+        p.runtime_hash = self.runtime.start_hash();
+        p.ptrace_scope = crate::privacy::ptrace_scope();
+        p.disk_swap = crate::privacy::disk_swap();
+        p.ibd_swap_off = crate::sandbox::swap_off_for(std::process::id());
     }
 
     fn set_available(&self, on: bool) {
@@ -316,8 +380,8 @@ impl Controller {
 pub struct Handler {
     pub shared: Arc<OwnerShared>,
     pub friends: crate::friends::FriendBook,
-    /// Runtime base URL and client; None when this machine isn't shared.
-    pub runtime: Option<(String, reqwest::Client)>,
+    /// How to reach the runtime; None when this machine isn't shared.
+    pub runtime: Option<crate::runtime::Link>,
     pub session_max: Duration,
     pub presence: crate::presence::PresenceBook,
     /// The requester side's dial backoff; a friend who contacts us is clearly online.
@@ -395,7 +459,7 @@ impl Handler {
         if !proto::path_allowed(&head.path) {
             return reply(&mut send, 403, "path_not_allowed").await;
         }
-        let Some((endpoint, http)) = &self.runtime else {
+        let Some(link) = &self.runtime else {
             return reply(&mut send, 503, "not_available").await;
         };
         self.shared.inflight.fetch_add(1, Ordering::SeqCst);
@@ -419,7 +483,7 @@ impl Handler {
         let started = Instant::now();
         // Only metadata is logged, never request or response text.
         let who = self.friends.name_of(&peer).unwrap_or_else(|| peer.fmt_short().to_string());
-        info!(friend = %who, path = %head.path, bytes = body.len(), "request");
+        info!(friend = %who, path = %head.path, "request");
 
         // A request for one of our aliases is rewritten to the runtime's real model id.
         if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body)
@@ -431,7 +495,8 @@ impl Handler {
         }
         let req_len = body.len();
         let method: reqwest::Method = head.method.parse()?;
-        let mut req = http.request(method, format!("{endpoint}{}", head.path)).body(body);
+        let body = bytes::Bytes::from_owner(zeroize::Zeroizing::new(body));
+        let mut req = link.request(method, &head.path).body(body);
         if let Some(ct) = &head.content_type {
             req = req.header("content-type", ct);
         }

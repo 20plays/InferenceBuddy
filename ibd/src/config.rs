@@ -140,11 +140,15 @@ impl Default for OwnerConfig {
 pub struct ClientConfig {
     /// Local OpenAI-compatible endpoint that forwards to friends' machines.
     pub listen: String,
+    /// Privacy checks a friend's machine must pass before your requests go to it
+    /// (see `ibd friends` for each friend's results). Names: managed, sandboxed,
+    /// no_swap, ptrace_restricted, api_key, no_debugger.
+    pub require: Vec<String>,
 }
 
 impl Default for ClientConfig {
     fn default() -> Self {
-        Self { listen: "127.0.0.1:11500".into() }
+        Self { listen: "127.0.0.1:11500".into(), require: Vec::new() }
     }
 }
 
@@ -182,6 +186,24 @@ pub struct RuntimeProfile {
     pub refuse_if_running: Vec<String>,
     /// Managed profiles only: don't start unless this much VRAM is free (amdgpu).
     pub vram_needed_mib: Option<u64>,
+    /// Managed profiles only: lock the runtime down with Landlock (no writing files, no
+    /// network except listening on its own port). Default true.
+    #[serde(default = "default_true")]
+    pub sandbox: bool,
+    /// Extra read-only paths the sandboxed runtime needs (the start program's folder and
+    /// `cwd` are included automatically).
+    #[serde(default)]
+    pub read: Vec<String>,
+    /// Extra writable paths. Avoid: anything the runtime writes there could include prompts.
+    #[serde(default)]
+    pub write: Vec<String>,
+    /// Keep the runtime's memory (prompts, KV cache) out of swap. Default true.
+    #[serde(default = "default_true")]
+    pub no_swap: bool,
+    /// Environment variable through which the runtime takes an API key (e.g.
+    /// STRATA_API_KEY, LLAMA_API_KEY). ibd sets a fresh random key at every start, so
+    /// other programs on this machine can't use the model's API.
+    pub api_key_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,6 +280,15 @@ finish_running_s = 10    # then let running requests continue this long before c
 
 [client]
 listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
+# Only send prompts to friends whose machines pass these privacy checks
+# (`ibd friends` shows each friend's results). Any of:
+#   managed            ibd starts the model: its output is discarded, core dumps off
+#   sandboxed          the model can't write files or use the network
+#   no_swap            prompts can't be swapped to disk
+#   ptrace_restricted  other programs can't read the model's memory
+#   api_key            other programs can't use the model's API
+#   no_debugger        no debugger attached to the model in the last 30 days
+# require = ["managed", "sandboxed", "no_swap", "ptrace_restricted", "no_debugger"]
 
 # Example profile wrapping an existing launch script:
 # [runtime.rusting]
@@ -273,6 +304,14 @@ listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
 # manage = true   # false = attach to a server you start yourself
 # refuse_if_running = ["rustingstrata"]   # don't load a second copy
 # vram_needed_mib = 12000                 # don't start without this much free VRAM
+# Privacy (managed profiles). The model runs locked down: it can't write files except
+# a private folder in RAM that is deleted at unload, can't use the network apart from
+# listening on its own port, and its memory is kept out of swap.
+# sandbox = true                          # default
+# no_swap = true                          # default
+# read = ["~/AI/rustingstrata", "~/.cache/rusting_strata"]   # extra read-only paths
+# write = []                              # extra writable paths (avoid: prompts could land there)
+# api_key_env = "STRATA_API_KEY"          # ibd sets a fresh random key at every start
 "#;
 
 pub fn home_dir(arg: Option<PathBuf>) -> Result<PathBuf> {
@@ -290,7 +329,9 @@ pub fn load_config(home: &Path) -> Result<Config> {
         std::fs::write(&path, DEFAULT_CONFIG)?;
     }
     let text = std::fs::read_to_string(&path)?;
-    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    let cfg: Config = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    crate::privacy::validate_requirements(&cfg.client.require)?;
+    Ok(cfg)
 }
 
 pub fn load_friends(home: &Path) -> Result<Friends> {

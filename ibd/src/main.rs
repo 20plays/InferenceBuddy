@@ -10,7 +10,9 @@ mod idle;
 mod owner;
 mod presence;
 mod proto;
+mod privacy;
 mod runtime;
+mod sandbox;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -73,8 +75,15 @@ enum FriendCmd {
     List,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // The runtime's launcher: apply the sandbox and exec, before any threads start.
+    if std::env::args_os().nth(1).is_some_and(|a| a == sandbox::EXEC_ARG) {
+        return sandbox::exec_main();
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -114,7 +123,7 @@ async fn main() -> Result<()> {
             let cfg = config::load_config(&home)?;
             let url = format!("http://{}/ib/friends", cfg.client.listen);
             let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
-            print_friends(&resp.json().await?);
+            print_friends(&resp.json().await?, &cfg.client.require);
         }
         Cmd::Usage => {
             let cfg = config::load_config(&home)?;
@@ -164,6 +173,22 @@ fn friend_cmd(home: &std::path::Path, cmd: FriendCmd) -> Result<()> {
 }
 
 async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
+    // ibd holds prompts while forwarding them: keep its memory out of swap on disk.
+    // (The systemd unit sets MemorySwapMax=0; started by hand, re-run inside a scope.)
+    if privacy::disk_swap()
+        && !sandbox::swap_off_for(std::process::id())
+        && std::env::var_os("IBD_SWAP_SCOPED").is_none()
+        && sandbox::swap_scope_works()
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0", "--"])
+            .arg(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .env("IBD_SWAP_SCOPED", "1")
+            .exec();
+        warn!("could not re-run ibd with swap turned off: {err}");
+    }
     // Keep prompts out of core dumps and away from same-user ptrace.
     if let Err(e) = nix::sys::prctl::set_dumpable(false) {
         warn!("could not disable core dumps: {e}");
@@ -192,7 +217,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     }
     let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
     let ledger = Arc::new(usage::Ledger::open(home));
-    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone())?;
+    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home))?;
     {
         // Sample GPU power while the model is loaded.
         let shared = shared.clone();
@@ -222,7 +247,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         *shared.runtime_name.lock().unwrap() = Some(profile.name.clone().unwrap_or_else(|| rk.clone()));
         *shared.aliases.lock().unwrap() = profile.aliases.clone();
         let rt = runtime::Runtime::new(rk, profile);
-        handler_runtime = Some((rt.endpoint().to_string(), rt.http().clone()));
+        handler_runtime = Some(rt.link());
         let (idle_rx, tx) = idle::spawn(if force_idle {
             idle::IdleSource::Forced
         } else {
@@ -261,6 +286,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         backoff: backoff.clone(),
         owner: shared,
         idle_test: idle_test_tx.map(Arc::new),
+        require: Arc::new(cfg.client.require.clone()),
     };
     client::spawn_presence(state.clone());
     let goodbye = state.clone();
@@ -366,7 +392,7 @@ fn print_usage(v: &serde_json::Value) {
     println!("(~ = some token counts were estimated because the model didn't report usage)");
 }
 
-fn print_friends(rows: &serde_json::Value) {
+fn print_friends(rows: &serde_json::Value, require: &[String]) {
     use chrono::{Local, TimeZone};
     let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else {
         println!("No friends yet. Add one with: ibd friend add <name> <id>");
@@ -414,6 +440,22 @@ fn print_friends(rows: &serde_json::Value) {
                 totals_line(&info["usage"]["used"]).3,
                 totals_line(&info["usage"]["served"]).3
             );
+        }
+        match serde_json::from_value::<privacy::Posture>(info["privacy"].clone()) {
+            Ok(p) => {
+                println!("{:<14} privacy: {}", "", p.summary());
+                for t in &p.debugger_seen {
+                    println!("{:<14} WARNING: a debugger attached to their model on {}", "", when(*t));
+                }
+                let missing = p.missing(require);
+                if !missing.is_empty() {
+                    println!("{:<14} won't get your prompts: lacks {} (client.require)", "", missing.join(", "));
+                }
+            }
+            Err(_) if !require.is_empty() => {
+                println!("{:<14} won't get your prompts: no privacy report (client.require)", "")
+            }
+            Err(_) => {}
         }
         if let Some(days) = stats["history_days"].as_f64().filter(|d| *d < 7.0) {
             let span = if days < 1.0 { format!("{:.0} hours", days * 24.0) } else { format!("{days:.1} days") };

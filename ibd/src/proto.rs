@@ -88,6 +88,9 @@ pub struct Info {
     /// including the energy measured here.
     #[serde(default)]
     pub your_usage: Option<crate::usage::Totals>,
+    /// How private prompts are on this machine (reported by the owner's ibd).
+    #[serde(default)]
+    pub privacy: Option<crate::privacy::Posture>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
