@@ -18,7 +18,7 @@ export struct MachineStat { name: string, state: int, state-text: string, models
 export struct GMember { person: string, name: string, initials: string, hue: int, you: bool, online: bool, served: string, machines: [MachineStat] }
 // A day of availability: 24 cells, -1 later today, 0 none, 1 expected only, 2 available, 3 available as expected.
 export struct HourRow { label: string, cells: [int] }
-export struct MachineRow { id: string, name: string, state: int, state-text: string, this-machine: bool, specs: string, online: bool }
+export struct MachineRow { id: string, name: string, state: int, state-text: string, this-machine: bool, specs: string, online: bool, version: string, can-update: bool }
 export struct UsageRow { name: string, initials: string, hue: int, requests: string, tokens: string, speed: string, first: string, energy: string }
 export struct DayBar { label: string, frac: float, value: string, today: bool }
 export struct WinRow { days: int, from: string, to: string }
@@ -235,6 +235,22 @@ export component AppWindow inherits Window {
     in property <int> me-hue;
     in property <string> endpoint;
     in property <string> restart-needed;
+    // ---- updates
+    // The banner: its text, and its button (0 none, 1 Update now, 2 Restart the app, 3 Your machines, 4 Settings).
+    in property <string> up-banner;
+    in property <int> up-action;
+    in property <string> up-latest;
+    in-out property <string> up-dismissed;
+    // Settings → Updates (for the machine being changed).
+    in property <string> up-line;
+    in property <string> up-why;
+    in property <bool> up-available;
+    in property <bool> up-can;
+    in property <bool> up-busy;
+    in-out property <bool> up-check;
+    in-out property <bool> up-auto;
+    // Your machines that run an older release.
+    in property <int> machines-behind;
     in property <string> toast;
     in property <int> toast-tone;
 
@@ -422,6 +438,11 @@ export component AppWindow inherits Window {
     callback save-settings();
     callback set-autostart(bool);
     callback restart-ibd();
+    callback update-now();
+    callback update-machine(string);
+    callback check-updates();
+    callback set-update-prefs(bool, bool);
+    callback restart-app();
     callback stop-ibd();
     callback retry-start();
     callback refresh-log();
@@ -455,7 +476,7 @@ export component AppWindow inherits Window {
                 NavItem { text: "Home"; icon: @image-url("assets/icons/house.svg"); active: page == 0; clicked => { navigate(0); } }
                 NavItem { text: "Chat"; icon: @image-url("assets/icons/message-circle.svg"); active: page == 1; clicked => { navigate(1); } }
                 NavItem { text: "People"; icon: @image-url("assets/icons/users.svg"); active: page == 2 || page == 7 || page == 8; clicked => { navigate(2); } }
-                NavItem { text: "Your machines"; icon: @image-url("assets/icons/server.svg"); active: page == 3 || page == 10; clicked => { navigate(3); } }
+                NavItem { text: "Your machines"; icon: @image-url("assets/icons/server.svg"); active: page == 3 || page == 10; badge: machines-behind > 0 ? machines-behind + " to update" : ""; clicked => { navigate(3); } }
                 NavItem { text: "Usage"; icon: @image-url("assets/icons/chart-column.svg"); active: page == 4; clicked => { navigate(4); } }
                 Rectangle { height: 14px; }
                 Text { text: "Sharing"; color: Theme.text-3; font-size: Theme.t-xs; font-weight: 600; height: 24px; x: 10px; vertical-alignment: center; }
@@ -511,6 +532,22 @@ export component AppWindow inherits Window {
                     VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/refresh-cw.svg"); tint: Theme.warn; } }
                     Text { text: "Changes to " + restart-needed + " apply after a restart. Requests already running finish first."; color: Theme.text; vertical-alignment: center; overflow: elide; }
                     VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Restart now"; small: true; clicked => { restart-ibd(); } } }
+                }
+            }
+            if conn == 1 && up-banner != "" && up-dismissed != up-latest: Rectangle {
+                height: 44px;
+                background: up-action == 2 ? Theme.good-soft : Theme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 32px;
+                    padding-right: 24px;
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: up-action == 2 ? @image-url("assets/icons/check.svg") : @image-url("assets/icons/download.svg"); tint: up-action == 2 ? Theme.good : Theme.accent; } }
+                    Text { text: up-banner; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    if up-action == 1: VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Update now"; small: true; kind: 1; clicked => { update-now(); } } }
+                    if up-action == 2: VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Restart the app"; small: true; kind: 1; clicked => { restart-app(); } } }
+                    if up-action == 3: VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Your machines"; small: true; clicked => { navigate(3); } } }
+                    if up-action == 4: VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "How to update"; small: true; clicked => { navigate(6); } } }
+                    if up-action != 2: VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Later"; small: true; kind: 2; clicked => { up-dismissed = up-latest; } } }
                 }
             }
             if toast != "": Rectangle {
@@ -1183,13 +1220,23 @@ export component AppWindow inherits Window {
                                             if m.this-machine: VerticalLayout { alignment: center; Badge { text: "This machine"; tone: 0; } }
                                             Rectangle { }
                                         }
-                                        Faint { text: m.specs; overflow: elide; }
+                                        Faint { text: (m.version != "" ? "InferenceBuddy " + m.version + (m.specs != "" ? " · " : "") : "") + m.specs; overflow: elide; }
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         horizontal-stretch: 1;
                                         VerticalLayout { alignment: center; Dot { state: m.state; } }
                                         Muted { text: m.state-text; wrap: no-wrap; overflow: elide; }
+                                    }
+                                    if m.can-update: VerticalLayout {
+                                        alignment: center;
+                                        Button {
+                                            text: "Update to " + up-latest;
+                                            small: true; kind: 1;
+                                            has-icon: true; icon: @image-url("assets/icons/download.svg");
+                                            enabled: m.this-machine || m.online;
+                                            clicked => { update-machine(m.this-machine ? "" : m.id); }
+                                        }
                                     }
                                     VerticalLayout {
                                         alignment: center;
@@ -1672,6 +1719,34 @@ export component AppWindow inherits Window {
                         }
                     }
                     HorizontalLayout { alignment: end; Button { text: "Save"; kind: 1; clicked => { save-settings(); } } }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Updates"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow {
+                                    label: up-line;
+                                    help: up-why != "" ? up-why : up-available ? "Friends' requests that are running finish first, then the service restarts into the new version." : "InferenceBuddy only installs releases signed with its release key.";
+                                    control-width: 360px;
+                                    if up-available && up-can: Button { text: up-busy ? "Updating…" : "Update now"; small: true; kind: 1; enabled: !up-busy; has-icon: true; icon: @image-url("assets/icons/download.svg"); clicked => { update-now(); } }
+                                    Button { text: "Check now"; small: true; enabled: !up-busy; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { check-updates(); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Look for new versions";
+                                    help: "About once a day. The release host (GitHub) sees this machine's address when it asks.";
+                                    Toggle { checked <=> up-check; toggled(v) => { set-update-prefs(v, up-auto); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Install updates by themselves";
+                                    help: up-can || up-why == "" ? "When no friend's request is running. The service restarts for a moment." : "Not on this machine: " + up-why;
+                                    Toggle { checked <=> up-auto; enabled: up-can; toggled(v) => { set-update-prefs(up-check, v); } }
+                                }
+                            }
+                        }
+                    }
                     VerticalLayout {
                         spacing: 10px;
                         SectionTitle { text: "Background service"; }

@@ -1,6 +1,6 @@
 # Installing
 
-InferenceBuddy has two parts:
+InferenceBuddy runs on Linux, on x86_64 and ARM64 (for example a DGX Spark). It has two parts:
 
 - **`inferencebuddy`**: the app window. This is how you use InferenceBuddy on a desktop.
 - **`ibd`**: the background service that does the sharing. The app starts and manages it for you.
@@ -8,38 +8,80 @@ InferenceBuddy has two parts:
 ## On a desktop
 
 ```bash
+curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh
+```
+
+Then open **InferenceBuddy** from your app menu. It walks you through the rest, and you never need to edit files or run ibd commands.
+
+What the installer does, without root:
+
+- It downloads the newest release for your processor and checks it against the release's checksums.
+- It puts both programs in `~/.local/lib/inferencebuddy`, linked from `~/.local/bin`, and adds InferenceBuddy to your app menu.
+- It writes `install.json` beside them, which lets InferenceBuddy update itself (see [Updates](#updates)).
+
+When the app opens, it starts ibd if it isn't running, as a systemd user service. Under Settings it can also start ibd when you log in. If you installed an ibd unit by hand, the app uses it and leaves it as it is. Closing the window doesn't stop ibd, so sharing carries on.
+
+The app needs fontconfig, which every desktop has. See [the app guide](app.md) for what each page does.
+
+## On a headless server
+
+```bash
+curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh -s -- --server
+loginctl enable-linger         # once, so it runs without anyone logged in
+```
+
+This installs only ibd, with no GUI libraries, and starts it as a systemd user service.
+
+Then make the server one of your machines. In the app on your desktop, go to **Your machines → Add a machine**, and run `ibd join <code>` on the server. After that you set it up from the desktop with **Set up**, including its updates.
+
+Without a systemd user session, ibd can't keep the model out of swap and won't share (its status says so).
+
+## Updates
+
+ibd looks for a new release about once a day, and the app shows a banner when one is out.
+
+- **Update now** downloads the release, waits for friends' requests on that machine to finish, and restarts ibd into it. On a desktop, the app then asks you to restart it too.
+- **Your machines** shows which version each machine runs. An **Update** button appears next to any machine behind the newest release, so you update your server from your desktop.
+- **Settings → Updates** can install updates by themselves (off by default), or stop looking for them. While you're changing another machine, these settings are for that machine.
+- From a terminal: `ibd update` checks, and `ibd update --install` installs.
+
+ibd only installs a release whose `latest.json` is signed with the InferenceBuddy release key, which is built into ibd, and only files whose checksums that signed file lists. Nobody can point it at other files, including your own machines when they ask for an update. It keeps the previous programs beside the new ones as `*.previous`.
+
+The first time, machines installed before updates existed (0.1.0 or earlier, or built from source) have to be updated where they run. Run the installer again there.
+
+Only copies installed by the installer update themselves. A copy built from source shows the banner, with a note that you update it the way you installed it.
+
+## Removing it
+
+```bash
+curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh -s -- --uninstall
+```
+
+This removes the programs and the service, and keeps your data (friends, settings, history) in `~/.local/share/inferencebuddy`.
+
+## Building from source
+
+You need a recent Rust toolchain and the fontconfig development files (`libfontconfig1-dev` on Debian and Ubuntu).
+
+```bash
 cargo install --path ibapp     # installs `inferencebuddy`
 cargo install --path ibd       # installs `ibd`, which the app runs
 cp contrib/inferencebuddy.desktop ~/.local/share/applications/
 ```
 
-Open InferenceBuddy from your app menu. You never need to edit files or run ibd commands:
-
-- When the app opens, it starts ibd if it isn't running, as a systemd user service. Under Settings it can also start ibd when you log in.
-- If you installed an ibd unit by hand, the app uses it and leaves it as it is.
-- Closing the window doesn't stop ibd, so sharing carries on.
-
-See [the app guide](app.md) for what each page does.
-
-## On a headless server
-
-Servers don't need the app. A plain `cargo build` builds only ibd, so servers never pull in the GUI toolkit.
-
-```bash
-cargo install --path ibd
-mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now ibd
-loginctl enable-linger         # once, so it runs without anyone logged in
-```
-
-Then make the server one of your machines: in the app on your desktop, go to **Your machines → Make a machine code**, and run `ibd join <code>` on the server. Manage it over SSH with the [command line](command-line.md). Managing your other machines from the app is planned next.
-
-Without a systemd user session, ibd can't keep the model out of swap and won't share (its status says so).
+On a server, `cargo install --path ibd` alone is enough. A plain `cargo build` builds only ibd, so servers never pull in the GUI toolkit. The [systemd unit](../contrib/systemd/ibd.service) shows how to run it. A source build doesn't update itself. Update it with `git pull` and the same commands.
 
 ## Without the app on a desktop
 
-Install ibd and the systemd unit as above (skip `enable-linger`), so it starts with your desktop session. Then follow the [command line guide](command-line.md).
+Install with `--server`, or build ibd as above. Then follow the [command line guide](command-line.md).
 
 ## Testing without a real model
 
 `scripts/mock-openai.py` is a fake model server, for trying things out without loading a real model.
+
+## Publishing a release (maintainers)
+
+1. Bump `version` under `[workspace.package]` in `Cargo.toml` and commit.
+2. Run `git tag -a v0.2.0 -m "One line on what changed"` and `git push origin v0.2.0`.
+3. The [release workflow](../.github/workflows/release.yml) builds both programs for x86_64 and aarch64 on Ubuntu 22.04, so they run on older distributions. It signs `latest.json` with the `IBD_RELEASE_KEY` secret and publishes the release together with `install.sh`.
+4. The key's public half is `ibd/release-key.pub`. Keep the private key backed up: without it, installed copies can't be told about new releases.

@@ -11,6 +11,7 @@ Early development. The daemon (`ibd/`) has been tested as several instances on o
 - a debugger on one of someone's machines blocks all their machines, even after they remove that machine;
 - groups, with four daemons (three people, one with two machines): joining by code, everyone becoming friends, the group reaching the second machine, removal reaching the removed person, and the old code refused afterwards;
 - the app window, in a virtual display: it starts ibd itself and ibd keeps running when it closes; every page in dark and light against running daemons, chat streaming, the model editor and model test, pause/resume, invite and machine codes, Copy, saving settings (a bad number is refused), and removing a machine with a confirm step; friend removal reaches your other machines and the friend is refused;
+- installing and updating, against a local release server with a test key: the installer for a desktop and a server; an update from the CLI (both programs swapped, old ones kept, ibd restarted in place); one machine updating another through the app's route; auto-update; a manifest signed with another key refused; a tampered download refused and cleaned up; a URL slipped into the request ignored; a source build refusing to replace itself; the app's update banner, version and Update buttons, and its "restart the app" banner;
 - RustingStrata with the real model inside the sandbox: loads, answers through a friend at the same speed as without ibd, saves its expert profile, and unloads cleanly.
 
-Not yet tested: real KDE idle detection and two separate PCs. See [DESIGN.md](../DESIGN.md).
+Not yet tested: real KDE idle detection, two separate PCs, and the release workflow on GitHub. See [DESIGN.md](../DESIGN.md).

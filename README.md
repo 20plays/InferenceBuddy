@@ -36,7 +36,7 @@ Set a daily or weekly energy budget, sharing hours for when power is cheap, and 
 Start a group for your Discord server or LAN crew. One code joins everyone, anyone can share it, and removing someone makes a new code. Each group has its own page: everyone's machines, models and speed, and what the group has served together in tokens and kWh.
 
 **All your machines.**
-Add your home server or second PC with a step-by-step guide. Your own machines use each other freely, before anyone else's, and you set up a server from your desktop: no files to edit.
+Add your home server or second PC with a step-by-step guide. Your own machines use each other freely, before anyone else's, and you set up and update a server from your desktop: no files to edit.
 
 **Know who's using what.**
 See who's on your machine right now, how much each friend used this week, and how fast each machine in your pool answers. Click anyone for their tokens and energy served and used, their machines' specs, and an hour-by-hour availability history.
@@ -49,12 +49,10 @@ Your pool is an OpenAI-compatible API on your own computer, so the apps you alre
 InferenceBuddy is in early development and runs on Linux (KDE first).
 
 ```bash
-cargo install --path ibapp
-cargo install --path ibd
-cp contrib/inferencebuddy.desktop ~/.local/share/applications/
+curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh
 ```
 
-Open **InferenceBuddy** from your app menu, and it walks you through the rest. Running a headless server? See [installing on a server](docs/install.md#on-a-headless-server).
+Open **InferenceBuddy** from your app menu, and it walks you through the rest. It runs on x86_64 and ARM64 Linux, needs no root, and updates itself. Running a headless server? Add `-s -- --server` ([details](docs/install.md#on-a-headless-server)). Prefer building it yourself? [From source →](docs/install.md#building-from-source)
 
 ## Docs
 

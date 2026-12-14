@@ -169,6 +169,18 @@ A desktop can set up any of our machines, so a server never needs its files edit
 - Only an allow-list is forwarded: settings (read and write), status, runtime profiles (list, save, delete, test) and restart. Invites, groups, rosters and the friend list can't be changed this way, so a stolen machine still on the roster could change our other machines' settings but can't add people; removing it from the roster cuts it off.
 - The receiver replays the call on its own loopback API with its own token; the token never leaves the machine.
 - Restart re-executes ibd in place (same pid), so it works without systemd.
+- Update (`/ib/update`, `/ib/update/check`, `/ib/update/apply`) is on the list. It takes no arguments that matter: what gets installed is decided by the signed release manifest alone (see Updates), so a stolen machine on the roster can make our machines update, but only to a genuine release.
+
+### Updates (built 2026-12-14)
+
+Releases are built by CI (`.github/workflows/release.yml`) on Ubuntu 22.04 for x86_64 and aarch64 Linux, as plain binaries `<program>-<arch>-linux`, with `SHA256SUMS`, `install.sh` and `latest.json`.
+
+- **Trust.** `latest.json` is `{manifest, sig}`: the manifest (version, notes, and per target each program's URL and sha256) is signed with an ed25519 release key. Its public half is compiled in (`ibd/release-key.pub`), and the private half is the `IBD_RELEASE_KEY` CI secret, kept offline otherwise. ibd only installs a manifest that verifies, a version newer than its own, and files whose sha256 matches. Every install re-fetches the manifest, and no caller (app, CLI, admin protocol) can pass a URL, file or version. Debug builds accept `IBD_UPDATE_URL`/`IBD_UPDATE_KEY` for tests; release builds ignore them.
+- **Who may self-update.** Only a copy with `install.json` beside it (written by `install.sh`), in a folder it can write. Builds from source (`target/`, `~/.cargo`) and package-managed copies get the banner with the reason. That also keeps a test daemon from replacing a developer's binary.
+- **Install.** Download each program the receipt lists into its folder (`.<name>.new`), check its sha256, run it with `--version` (this catches a wrong architecture or a glibc that's too old), then wait up to 10 minutes (6 hours for auto-update) for friends' requests to finish. Rename the app first and ibd last, keeping hard links as `*.previous`, then restart in place. The app notices that its own binary was replaced (`/proc/self/exe` is "(deleted)") and offers to restart.
+- **Checking.** 2–12 minutes after start, then every 22–26 hours, if `[update] check` (default on) or `auto` (default off). The check is a plain GET to GitHub, which reveals the IP address and version (docs/privacy.md).
+- **Versions.** One workspace version for both programs; the release tag must match it. Presence carries `version`, so Your machines shows each machine's version and offers Update on those behind.
+- **The first time.** Machines from before this (0.1.0, or source builds) lack the routes and the receipt, so they're updated by running the installer once.
 
 ### Servers
 
@@ -196,6 +208,7 @@ Live watts per friend: the GPU's draw above the baseline plus `extra_watts`, spl
 
 - **GUI toolkit: Slint** (2026-12-13). The owner preferred how it looks over Kirigami.
 - **Headless machines** (2026-12-14): no GUI on them. The app runs on desktops; servers are set up from the desktop app over the admin protocol (or with the CLI). No web UI (a second interface and a listening port to protect).
+- **Distribution and updates** (2026-12-14): public GitHub releases with a one-line installer into the home folder (no root, no distro packages yet), Linux x86_64 and aarch64. Update alerts are on by default; auto-update is opt-in. Windows is a separate, later port.
 - **App settings apply live** except the mode (it decides how idleness is watched), which applies at restart; the app says so. Pausing is its own flag (`owner.paused`), separate from the debugger lockout, which only a restart clears.
 
 ## Open questions

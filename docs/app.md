@@ -39,12 +39,17 @@ On **People → Create group**, then open the group and click **Invite people** 
 - The code works until someone makes a new one.
 - The group page's totals cover everything current members ran on each other's machines, including from before the group existed. Members share these totals only with each other.
 
+## Updates
+
+When a new release is out, a banner says so, with **Update now**. Friends' running requests finish first, then the service restarts into the new version for a moment. If the app itself was updated, the banner then offers **Restart the app**. **Settings → Updates** shows your version, checks now, and has two switches: look for new versions (on by default) and install updates by themselves (off by default). [How updates are checked →](install.md#updates)
+
 ## Several machines
 
 Friends are people: someone with a gaming PC and a home server is one friend with two machines.
 
 - To add a machine, click **Your machines → Add a machine** and follow the steps. Pick a desktop or a server, install InferenceBuddy on it, and enter the code: on a desktop, choose **This is another of my machines** when the app first opens; on a server, run `ibd join <code>`. The guide notices when the machine joins and offers to set it up. Do this before adding any friends on the new machine. The new machine takes your name.
 - **Set up** on any of your machines opens Model & schedule and Settings for it, with a banner saying which machine you're changing, so a server without a screen is managed from your desktop. **Restart** there restarts that machine's ibd. Only your own machines can do this, and only for the model, schedule, settings and restart: invites, groups and machine lists can't be changed remotely.
+- **Your machines** shows which InferenceBuddy version each machine runs. When a newer release is out, **Update to …** updates that machine from here, and the sidebar counts the machines that are behind. See [Updates](install.md#updates).
 - Your friends learn about the new machine by themselves, and the new machine gets your friend list.
 - Your machines use each other with no limits or budgets, before friends' machines, and that use isn't counted as sharing.
 - Your first machine holds the key that signs your list of machines, so add and remove machines there. If you lose the first machine itself, you start over as a new person and invite your friends again.

@@ -26,6 +26,24 @@ pub struct Config {
     pub runtime: BTreeMap<String, RuntimeProfile>,
     #[serde(default)]
     pub energy: EnergyConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+/// New releases: look for them, and install them by themselves.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Look for a new release about once a day (asks the release host; see docs/privacy.md).
+    pub check: bool,
+    /// Install new releases without asking, when no friend's request is running.
+    pub auto: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { check: true, auto: false }
+    }
 }
 
 /// Who you are to friends.
@@ -576,6 +594,17 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
     opt(e, "friend_daily_tokens", s.friend_daily_tokens.map(|t| t as i64));
     set_array(e, "hours", &s.hours)?;
     set_array(e, "friend", &s.friend_caps)?;
+    write_doc(home, &doc)
+}
+
+/// Save the update choices ([update]), keeping the rest of the file.
+pub fn save_update(home: &Path, u: &UpdateConfig) -> Result<Config> {
+    let mut doc = read_doc(home)?;
+    if doc.get("update").is_none() {
+        doc.insert("update", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    doc["update"]["check"] = toml_edit::value(u.check);
+    doc["update"]["auto"] = toml_edit::value(u.auto);
     write_doc(home, &doc)
 }
 

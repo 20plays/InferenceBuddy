@@ -45,6 +45,11 @@ enum Cmd {
     TestProfile(editor::Form),
     SetAutostart(bool),
     Restart,
+    UpdateNow,
+    UpdateMachine(String),
+    CheckUpdates,
+    SetUpdatePrefs(bool, bool),
+    RestartApp,
     Stop,
     Retry,
     RefreshLog,
@@ -196,7 +201,16 @@ fn set_editor(w: &AppWindow, f: &editor::Form) {
     w.set_ed_timeout(f.timeout.clone().into());
 }
 
+/// This app's program on disk was replaced (by an update) since it started.
+fn app_replaced() -> bool {
+    std::fs::read_link("/proc/self/exe").is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
+        println!("inferencebuddy {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let (home, default_home) = api::home();
     let api = Api::new(home.clone());
     let ui = AppWindow::new()?;
@@ -299,6 +313,11 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_use_profile, |k| Cmd::UseProfile(k.into()));
     on!(on_set_autostart, |v| Cmd::SetAutostart(v));
     on!(on_restart_ibd, | | Cmd::Restart);
+    on!(on_update_now, | | Cmd::UpdateNow);
+    on!(on_update_machine, |id| Cmd::UpdateMachine(id.to_string()));
+    on!(on_check_updates, | | Cmd::CheckUpdates);
+    on!(on_set_update_prefs, |check, auto| Cmd::SetUpdatePrefs(check, auto));
+    on!(on_restart_app, | | Cmd::RestartApp);
     on!(on_stop_ibd, | | Cmd::Stop);
     on!(on_retry_start, | | Cmd::Retry);
     on!(on_refresh_log, | | Cmd::RefreshLog);
@@ -663,7 +682,8 @@ impl Worker {
         if joined.is_some() {
             self.wz_before = None;
         }
-        let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person };
+        let update = if self.page == 6 { self.tget("/ib/update").unwrap_or(Value::Null) } else { status["update"].clone() };
+        let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person, update, app_replaced: app_replaced() };
         let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
         let test = if self.page == 5 { self.tget("/ib/runtime/test").ok() } else { None };
         // Changing another machine: its own restart banner.
@@ -972,6 +992,50 @@ impl Worker {
                         self.ui(|w| w.set_conn(0));
                     }
                     Err(e) => self.toast(e, 4),
+                }
+            }
+            Cmd::UpdateNow => {
+                // From Settings, while changing another machine: that machine.
+                let r = self.tpost("/ib/update/apply", json!({}));
+                self.result(r, |v| v["message"].as_str().unwrap_or("updating").to_string());
+            }
+            Cmd::UpdateMachine(id) => {
+                let r = if id.is_empty() {
+                    self.api.post("/ib/update/apply", json!({}))
+                } else {
+                    self.api.post("/ib/remote", json!({"device": id, "method": "POST", "path": "/ib/update/apply", "body": {}})).map_err(|e| {
+                        if e.contains("can't be changed from another machine") {
+                            "that machine runs an InferenceBuddy from before remote updates: update it there once".to_string()
+                        } else {
+                            e
+                        }
+                    })
+                };
+                self.result(r, |v| v["message"].as_str().unwrap_or("updating").to_string());
+            }
+            Cmd::CheckUpdates => {
+                let r = self.tpost("/ib/update/check", json!({}));
+                self.result(r, |v| {
+                    if let Some(e) = v["error"].as_str() {
+                        format!("couldn't check: {e}")
+                    } else if v["available"] == true {
+                        format!("{} is out", v["latest"].as_str().unwrap_or("a new version"))
+                    } else {
+                        "up to date".into()
+                    }
+                });
+            }
+            Cmd::SetUpdatePrefs(check, auto) => {
+                let r = self.tpost("/ib/update", json!({"check": check, "auto": auto}));
+                self.result(r, |_| String::new());
+            }
+            Cmd::RestartApp => {
+                // The program on disk is the new one: start it, then leave.
+                let exe = std::fs::read_link("/proc/self/exe").map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")));
+                match exe.map(|p| std::process::Command::new(p).args(std::env::args_os().skip(1)).spawn()) {
+                    Ok(Ok(_)) => std::process::exit(0),
+                    Ok(Err(e)) => self.toast(format!("Couldn't restart the app: {e}"), 4),
+                    Err(e) => self.toast(format!("Couldn't restart the app: {e}"), 4),
                 }
             }
             Cmd::Stop => match self.svc.stop() {

@@ -21,6 +21,8 @@ ibd keeps prompts as private as software on someone else's computer can.
 - A machine that doesn't pass them all won't share. Its status says what's missing, e.g. `not sharing: lacks api_key`.
 - `ibd friends` shows each friend's report, e.g. `managed, sandboxed, no swap, ptrace restricted, api key, no debugger`, and the files their model may update.
 
+**Update checks:** about once a day, ibd fetches `latest.json` from GitHub, which sees your IP address and InferenceBuddy version, as with any download. Nothing about you, your friends or your prompts is sent. Turn it off in **Settings → Updates**, or with `check = false` under `[update]`. Updates must be signed with the release key built into ibd (see [Updates](install.md#updates)).
+
 **The limit:** the report comes from the owner's own copy of ibd. These protections stop accidents, other software and casual looking. They can't stop an owner who deliberately sets out to read prompts, for example as root or with a modified ibd, because the model has to see the prompt in plain text to answer it. Only share prompts with friends you'd trust with them. [DESIGN.md](../DESIGN.md#prompt-privacy) lists what each check does and doesn't cover.
 
 ## An example sandboxed runtime

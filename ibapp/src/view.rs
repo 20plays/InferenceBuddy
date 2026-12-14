@@ -189,6 +189,80 @@ pub struct Snapshot {
     pub models: Vec<String>,
     /// The person page's data, while it's open.
     pub person: Option<Value>,
+    /// /ib/update of the machine Settings is changing (this one, or another of ours).
+    pub update: Value,
+    /// This app's program was replaced by an update: restart it to finish.
+    pub app_replaced: bool,
+}
+
+/// "0.2.0" newer than "0.1.9" (pre-releases sort before their release).
+pub fn newer(a: &str, than: &str) -> bool {
+    fn parse(v: &str) -> (Vec<u64>, bool) {
+        let v = v.trim().trim_start_matches('v');
+        let (num, pre) = v.split_once('-').map_or((v, false), |(n, _)| (n, true));
+        (num.split('.').map(|p| p.parse().unwrap_or(0)).collect(), !pre)
+    }
+    parse(a) > parse(than)
+}
+
+/// The update banner, the Settings → Updates section, and which machines can update.
+fn show_updates(w: &AppWindow, s: &Snapshot, behind: usize) {
+    let local = &s.status["update"];
+    let latest = local["latest"].as_str().unwrap_or("").to_string();
+    let state = local["state"].as_str().unwrap_or("idle");
+    let (banner, action) = if s.app_replaced {
+        (format!("InferenceBuddy was updated to {}. Restart the app to finish.", s.status["version"].as_str().unwrap_or("a new version")), 2)
+    } else if matches!(state, "downloading" | "waiting" | "restarting") {
+        (
+            match state {
+                "downloading" => format!("Downloading InferenceBuddy {latest}…"),
+                "waiting" => format!("Updating to {latest} once friends' requests here finish…"),
+                _ => format!("Installing {latest}: the service is restarting…"),
+            },
+            0,
+        )
+    } else if local["available"] == true {
+        let cur = local["current"].as_str().unwrap_or("");
+        if local["can_install"] == true {
+            (format!("InferenceBuddy {latest} is out (you have {cur})."), 1)
+        } else {
+            (format!("InferenceBuddy {latest} is out (you have {cur}). This copy can't update itself."), 4)
+        }
+    } else if behind > 0 {
+        (format!("{behind} of your machines run{} an older InferenceBuddy than {latest}.", if behind == 1 { "s" } else { "" }), 3)
+    } else {
+        (String::new(), 0)
+    };
+    w.set_up_banner(banner.into());
+    w.set_up_action(action);
+    w.set_up_latest(latest.into());
+    w.set_machines_behind(behind as i32);
+
+    let u = &s.update;
+    if u.is_object() {
+        let cur = u["current"].as_str().unwrap_or("?");
+        let checked = u["checked_at"].as_i64().map(|t| format!(" · checked {}", ago(t))).unwrap_or_default();
+        let line = match (u["available"] == true, u["latest"].as_str(), u["error"].as_str()) {
+            (_, _, Some(e)) if !e.is_empty() && u["available"] != true => format!("Version {cur} · couldn't check: {e}"),
+            (true, Some(l), _) => format!("Version {cur} · {l} is out{checked}"),
+            (false, Some(_), _) => format!("Version {cur} · up to date{checked}"),
+            _ => format!("Version {cur}"),
+        };
+        w.set_up_line(line.into());
+        w.set_up_why(u["why_not"].as_str().unwrap_or("").into());
+        w.set_up_available(u["available"] == true);
+        w.set_up_can(u["can_install"] == true);
+        w.set_up_busy(matches!(u["state"].as_str(), Some("checking" | "downloading" | "waiting" | "restarting")));
+        w.set_up_check(u["check"] != false);
+        w.set_up_auto(u["auto"] == true);
+    } else {
+        // An ibd from before updates existed.
+        w.set_up_line("This machine runs an older InferenceBuddy".into());
+        w.set_up_why("It can't update from here: update it on that machine once, with the installer or as you installed it.".into());
+        w.set_up_available(false);
+        w.set_up_can(false);
+        w.set_up_busy(false);
+    }
 }
 
 pub fn show(w: &AppWindow, s: &Snapshot) {
@@ -481,22 +555,31 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
 
     // Our machines.
     let me_id = s.status["id"].as_str().unwrap_or("");
+    let latest = s.status["update"]["latest"].as_str().unwrap_or("");
+    let behind_of = |v: &str| !latest.is_empty() && newer(latest, if v.is_empty() { "0" } else { v });
+    let my_version = s.status["version"].as_str().unwrap_or("").to_string();
     let mut machines = Vec::new();
     for d in info["roster"]["devices"].as_array().into_iter().flatten() {
         let n = d["name"].as_str().unwrap_or("?");
         let id = d["id"].as_str().unwrap_or("");
         if id == me_id {
             let txt = if !can_share { "Not shared".into() } else if state == 1 { "Sharing".into() } else if state == 2 { "Paused".into() } else { explain(status).trim_end_matches('.').to_string() };
-            machines.insert(0, MachineRow { id: id.into(), name: n.into(), state: if state == 1 { 3 } else { 1 }, state_text: txt.into(), this_machine: true, specs: specs_line(&info["specs"]).into(), online: true });
+            let can = behind_of(&my_version) && s.status["update"]["can_install"] == true && s.status["update"]["state"] == "idle";
+            machines.insert(0, MachineRow { id: id.into(), name: n.into(), state: if state == 1 { 3 } else { 1 }, state_text: txt.into(), this_machine: true, specs: specs_line(&info["specs"]).into(), online: true, version: my_version.clone().into(), can_update: can });
         } else if let Some(r) = rows.iter().find(|r| r["own"] == true && r["id"] == id) {
             let (st, txt) = machine_state(r);
             let online = r["online"].as_bool() == Some(true);
-            machines.push(MachineRow { id: id.into(), name: n.into(), state: st, state_text: txt.into(), this_machine: false, specs: specs_line(&r["info"]["specs"]).into(), online });
+            let v = r["info"]["version"].as_str().unwrap_or("").to_string();
+            // Machines from before updates existed can't be updated from here.
+            let can = online && !v.is_empty() && behind_of(&v);
+            machines.push(MachineRow { id: id.into(), name: n.into(), state: st, state_text: txt.into(), this_machine: false, specs: specs_line(&r["info"]["specs"]).into(), online, version: v.into(), can_update: can });
         } else {
-            machines.push(MachineRow { id: id.into(), name: n.into(), state: 0, state_text: "Not seen yet".into(), this_machine: false, specs: "".into(), online: false });
+            machines.push(MachineRow { id: id.into(), name: n.into(), state: 0, state_text: "Not seen yet".into(), this_machine: false, specs: "".into(), online: false, version: "".into(), can_update: false });
         }
     }
+    let behind = machines.iter().filter(|m| !m.this_machine && m.online && behind_of(m.version.as_str())).count();
     w.set_machines(model(machines));
+    show_updates(w, s, behind);
     w.set_first_machine(s.status["first_machine"].as_bool() == Some(true));
     w.set_first_machine_name(s.status["first_machine_name"].as_str().unwrap_or("your first machine").into());
     if let Some(p) = &s.person {

@@ -18,6 +18,14 @@ They run `ibd join <code>` and you're friends, both ways. Friends show by the na
 - `ibd friends`: who's available now, how often they're available, how reliable their schedule is, their token totals, and their machine's speed and time to first token.
 - `ibd usage`: tokens and energy each friend used on your machine (with cost), average speed and time to first token per friend, what you used on theirs, today's energy against your budget, and your totals. Counts come from the model's own usage report when it gives one; otherwise they're estimated and marked `~`.
 
+### Updates
+
+- `ibd update`: which version runs here and whether a newer release is out.
+- `ibd update --install`: install it. ibd waits for friends' running requests, swaps in the new programs and restarts in place. This only works for copies the installer put there; see [Updates](install.md#updates).
+- `ibd --version` prints the version.
+
+`[update]` in config.toml holds `check = true` (look about once a day) and `auto = false` (install by itself when no friend's request is running).
+
 ### Several machines
 
 Run `ibd device link` on your first machine and `ibd join <code>` on the new one, before adding any friends there. Once it's joined, set it up from the app on any of your other machines (**Your machines → Set up**); no editing on the server is needed. `ibd device list` shows your machines; `ibd device remove <name>` (on the first machine) drops a lost one, and friends stop accepting it. See [the app guide](app.md#several-machines) for how machines work together.

@@ -1,0 +1,83 @@
+# Publishing a release: bump `version` in Cargo.toml ([workspace.package]), commit, then
+#   git tag -a v0.2.0 -m "What changed, in one line" && git push origin v0.2.0
+# This builds both programs for x86_64 and aarch64 Linux on Ubuntu 22.04 (so they run on
+# older distributions too), signs latest.json with the release key (the IBD_RELEASE_KEY
+# secret, whose public half is ibd/release-key.pub), and publishes a GitHub release with the
+# installer. Installed copies find it within a day.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: x86_64
+          - os: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME doesn't match version $v in Cargo.toml"; exit 1; }
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p ibd
+      - run: cargo build --release --locked --workspace
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/ibd "dist/ibd-${{ matrix.arch }}-linux"
+          cp target/release/inferencebuddy "dist/inferencebuddy-${{ matrix.arch }}-linux"
+          strip dist/*
+          "dist/ibd-${{ matrix.arch }}-linux" --version
+          "dist/inferencebuddy-${{ matrix.arch }}-linux" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Sign latest.json
+        env:
+          RELEASE_KEY: ${{ secrets.IBD_RELEASE_KEY }}
+        run: |
+          [ -n "$RELEASE_KEY" ] || { echo "the IBD_RELEASE_KEY secret is missing"; exit 1; }
+          umask 077
+          printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/key.pem"
+          # The key must be the one ibd trusts.
+          pub=$(openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          [ "$pub" = "$(tr -d ' \n' < ibd/release-key.pub)" ] || { echo "IBD_RELEASE_KEY isn't the key in ibd/release-key.pub"; exit 1; }
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | sed '/^-----BEGIN/,$d' > notes.txt
+          base="https://github.com/${{ github.repository }}/releases/download/$GITHUB_REF_NAME"
+          scripts/make-manifest.sh "${GITHUB_REF_NAME#v}" "$base" dist "$RUNNER_TEMP/key.pem" "$(cat notes.txt)" > latest.json
+          rm -f "$RUNNER_TEMP/key.pem"
+          (cd dist && sha256sum -- * > ../SHA256SUMS)
+          cat latest.json SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp scripts/install.sh install.sh
+          gh release create "$GITHUB_REF_NAME" dist/* SHA256SUMS latest.json install.sh \
+            --verify-tag --title "InferenceBuddy ${GITHUB_REF_NAME#v}" --notes-file notes.txt

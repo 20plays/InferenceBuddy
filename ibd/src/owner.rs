@@ -265,6 +265,7 @@ impl OwnerShared {
             groups: Vec::new(),
             person_name: self.person_name.lock().unwrap().clone(),
             specs: Some(crate::specs::get()),
+            version: crate::update::VERSION.into(),
             group_totals: Vec::new(),
         }
     }

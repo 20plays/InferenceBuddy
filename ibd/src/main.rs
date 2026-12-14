@@ -18,6 +18,7 @@ mod runtime;
 mod sandbox;
 mod snoop;
 mod specs;
+mod update;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -30,7 +31,7 @@ use tracing::{info, warn};
 
 
 #[derive(Parser)]
-#[command(name = "ibd", about = "InferenceBuddy daemon: share idle compute with friends")]
+#[command(name = "ibd", version, about = "InferenceBuddy daemon: share idle compute with friends")]
 struct Cli {
     /// Data directory (config, friends, key). Default ~/.local/share/inferencebuddy, or $IBD_HOME.
     #[arg(long, global = true)]
@@ -89,6 +90,11 @@ enum Cmd {
     Friend {
         #[command(subcommand)]
         cmd: FriendCmd,
+    },
+    /// Look for a new release (needs ibd running); --install installs it and restarts ibd.
+    Update {
+        #[arg(long)]
+        install: bool,
     },
 }
 
@@ -149,6 +155,7 @@ async fn async_main() -> Result<()> {
             println!("machine: {}\nperson:  {}", key.public(), me.person);
         }
         Cmd::Friend { cmd } => friend_cmd(&home, cmd)?,
+        Cmd::Update { install } => update_cmd(&home, install).await?,
         Cmd::Invite { name } => {
             let key = identity::load_or_create(&home)?;
             let me = identity::ensure_person(&home, &key)?;
@@ -204,6 +211,48 @@ async fn daemon(home: &std::path::Path, path: &str, body: Option<serde_json::Val
         bail!("{}", v["error"]["message"].as_str().unwrap_or("ibd refused"));
     }
     Ok(v)
+}
+
+async fn update_cmd(home: &std::path::Path, install: bool) -> Result<()> {
+    let v = daemon(home, "/ib/update/check", Some(serde_json::json!({}))).await?;
+    let latest = v["latest"].as_str().unwrap_or("unknown");
+    println!("This machine runs {}. Newest release: {latest}.", v["current"].as_str().unwrap_or(update::VERSION));
+    if let Some(e) = v["error"].as_str() {
+        bail!("couldn't check: {e}");
+    }
+    if !v["available"].as_bool().unwrap_or(false) {
+        println!("Up to date.");
+        return Ok(());
+    }
+    if let Some(n) = v["notes"].as_str().filter(|n| !n.is_empty()) {
+        println!("\n{n}\n");
+    }
+    if !v["can_install"].as_bool().unwrap_or(false) {
+        bail!("{}", v["why_not"].as_str().unwrap_or("this ibd can't update itself"));
+    }
+    if !install {
+        println!("Run `ibd update --install` to install it (ibd restarts).");
+        return Ok(());
+    }
+    let v = daemon(home, "/ib/update/apply", Some(serde_json::json!({}))).await?;
+    println!("{}", v["message"].as_str().unwrap_or("updating"));
+    // Follow it until ibd restarts (it stops answering) or fails.
+    for _ in 0..900 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Ok(v) = daemon(home, "/ib/update", None).await else {
+            println!("ibd is restarting into {latest}.");
+            return Ok(());
+        };
+        match v["state"].as_str() {
+            Some("restarting") => {
+                println!("Installed; ibd is restarting into {latest}.");
+                return Ok(());
+            }
+            Some("idle") => bail!("{}", v["error"].as_str().unwrap_or("the update stopped")),
+            _ => {}
+        }
+    }
+    bail!("still updating; see `ibd update` later")
 }
 
 async fn device_cmd(home: &std::path::Path, cmd: DeviceCmd) -> Result<()> {
@@ -328,6 +377,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         });
     }
     let shutdown = CancellationToken::new();
+    let restart = Arc::new(tokio::sync::Notify::new());
+    let updater = {
+        let shared = shared.clone();
+        update::Updater::new(home, &cfg.update, restart.clone(), Box::new(move || shared.inflight()))
+    };
+    updater.clone().spawn();
     let token = identity::control_token(home)?;
     let listen: std::net::SocketAddr = cfg.client.listen.parse().context("client.listen")?;
     let router = Router::builder(endpoint.clone())
@@ -389,7 +444,6 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         )
         .spawn();
 
-    let restart = Arc::new(tokio::sync::Notify::new());
     let state = client::ClientState {
         endpoint: endpoint.clone(),
         friends,
@@ -400,6 +454,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         home: home.to_path_buf(),
         token,
         restart: restart.clone(),
+        updater,
         started: Arc::new(config::Settings::of(&cfg)),
         model_test: Default::default(),
         idle_test: idle_test_tx.map(Arc::new),

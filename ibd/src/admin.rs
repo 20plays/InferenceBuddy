@@ -50,6 +50,11 @@ pub fn allowed(method: &str, path: &str) -> bool {
             | ("GET", "/ib/runtime/test")
             | ("POST", "/ib/runtime/test")
             | ("POST", "/ib/restart")
+            // Updates: only ever the newest signed release (see update.rs).
+            | ("GET", "/ib/update")
+            | ("POST", "/ib/update")
+            | ("POST", "/ib/update/check")
+            | ("POST", "/ib/update/apply")
     )
 }
 

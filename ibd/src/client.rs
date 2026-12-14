@@ -39,6 +39,7 @@ pub type Conns = Arc<Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>>
 pub struct ClientState {
     /// Ask ibd to restart itself in place.
     pub restart: Arc<tokio::sync::Notify>,
+    pub updater: Arc<crate::update::Updater>,
     pub endpoint: Endpoint,
     pub friends: crate::friends::FriendBook,
     /// One slot per friend, so dialing an offline friend never blocks the others.
@@ -76,6 +77,9 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/groups", get(groups_view))
         .route("/ib/remote", axum::routing::post(remote))
         .route("/ib/restart", axum::routing::post(restart))
+        .route("/ib/update", get(update_get).post(update_prefs))
+        .route("/ib/update/check", axum::routing::post(update_check))
+        .route("/ib/update/apply", axum::routing::post(update_apply))
         .route("/ib/person/{key}", get(person_view))
         .route("/ib/group/create", axum::routing::post(group_create))
         .route("/ib/group/new-code", axum::routing::post(group_new_code))
@@ -389,6 +393,7 @@ fn machine_json(name: &str, this: bool, online: bool, last_seen: Option<i64>, in
         "used": used,
         "specs": info.and_then(|i| i.specs.clone()),
         "stats": info.and_then(|i| i.stats.clone()),
+        "version": info.map(|i| i.version.clone()).unwrap_or_default(),
     })
 }
 
@@ -548,6 +553,55 @@ async fn remote(State(s): State<ClientState>, Json(b): Json<RemoteBody>) -> Resp
         Ok(r) => (StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY), Json(r.body)).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, &format!("{e:#}")),
     }
+}
+
+/// GET /ib/update: this version, the newest release, whether it can install here.
+async fn update_get(State(s): State<ClientState>) -> Response {
+    Json(s.updater.status()).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct UpdatePrefs {
+    check: bool,
+    auto: bool,
+}
+
+/// POST /ib/update {check, auto}: whether to look for releases, and install them alone.
+async fn update_prefs(State(s): State<ClientState>, Json(b): Json<UpdatePrefs>) -> Response {
+    match s.updater.set_prefs(b.check, b.auto) {
+        Ok(st) => {
+            info!(check = b.check, auto = b.auto, "update choices changed");
+            Json(st).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// POST /ib/update/check: look for a new release now.
+async fn update_check(State(s): State<ClientState>) -> Response {
+    Json(s.updater.check().await).into_response()
+}
+
+/// POST /ib/update/apply: install the newest signed release and restart. Takes nothing:
+/// what gets installed is decided by the release manifest alone.
+async fn update_apply(State(s): State<ClientState>) -> Response {
+    let st = s.updater.check().await;
+    if let Some(e) = st.error {
+        return err(StatusCode::BAD_GATEWAY, &format!("couldn't check for updates: {e}"));
+    }
+    if !st.available {
+        return err(StatusCode::CONFLICT, &format!("already up to date ({})", st.current));
+    }
+    if !st.can_install {
+        return err(StatusCode::CONFLICT, st.why_not.as_deref().unwrap_or("this ibd can't update itself"));
+    }
+    let latest = st.latest.clone().unwrap_or_default();
+    let u = s.updater.clone();
+    tokio::spawn(async move {
+        // Friends' replies get up to 10 minutes to finish.
+        let _ = u.install(std::time::Duration::from_secs(600)).await;
+    });
+    Json(serde_json::json!({"message": format!("updating to {latest}")})).into_response()
 }
 
 /// POST /ib/restart: restart ibd in place (applies the model and mode).
@@ -713,6 +767,8 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
     let served = s.owner.ledger.all_served();
     Json(serde_json::json!({
         "id": s.endpoint.id().to_string(),
+        "version": crate::update::VERSION,
+        "update": s.updater.status(),
         "owner": {
             "desktop_idle": s.owner.idle.load(std::sync::atomic::Ordering::SeqCst),
             "inflight": s.owner.inflight(),

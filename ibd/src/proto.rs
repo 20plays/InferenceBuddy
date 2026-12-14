@@ -114,6 +114,9 @@ pub struct Info {
     /// What this machine is (CPU, memory, GPUs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub specs: Option<crate::specs::Specs>,
+    /// The InferenceBuddy version it runs (empty: from before 0.2.0).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
     /// For each group shared with the receiver: what this machine served to the group's
     /// other members (all time, by people who are members now).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
