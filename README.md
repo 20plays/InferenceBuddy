@@ -17,7 +17,7 @@ Share idle PC compute with friends so you can all run AI models.
 
 ## Status
 
-Idea stage. No code yet.
+Early development: the daemon (`ibd/`) works end to end between two machines. See DESIGN.md.
 
 ## Trying the daemon (milestone 1)
 
