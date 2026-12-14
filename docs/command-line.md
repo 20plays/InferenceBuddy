@@ -1,0 +1,40 @@
+# Command line and config file
+
+On a desktop the [app](app.md) does all of this. This page is for headless servers, and for people who prefer a terminal.
+
+## Commands
+
+```bash
+ibd run                        # start the daemon (or install the systemd unit, see install.md)
+ibd invite sam                 # prints a code; send it to Sam over any chat
+ibd join <code> <name>         # accept a friend's invite, naming them
+ibd join <code>                # accept a group code or a machine code
+```
+
+Sam runs `ibd join <code> <what Sam calls you>` and you're friends, both ways. A code works once, within 24 hours, and only while your ibd is running.
+
+- `ibd status`: what your daemon is doing; your machine's average speed (tok/s) and time to first token; the GPU's power draw now and how many watts each friend's running requests draw above your idle desktop. `--json` prints everything.
+- `ibd friends`: who's available now, how often they're available, how reliable their schedule is, their token totals, and their machine's speed and time to first token.
+- `ibd usage`: tokens and energy each friend used on your machine (with cost), average speed and time to first token per friend, what you used on theirs, today's energy against your budget, and your totals. Counts come from the model's own usage report when it gives one; otherwise they're estimated and marked `~`.
+
+### Several machines
+
+Run `ibd device link` on your first machine and `ibd join <code>` on the new one, before adding any friends there. `ibd device list` shows your machines; `ibd device remove <name>` (on the first machine) drops a lost one, and friends stop accepting it. See [the app guide](app.md#several-machines) for how machines work together.
+
+## config.toml
+
+Settings live in `~/.local/share/inferencebuddy/config.toml` (created on first run). The app edits the same file. To share your machine, add a `[runtime.<name>]` profile and set `owner.runtime` ([example](privacy.md#an-example-sandboxed-runtime)).
+
+- `mode`:
+  - `idle` (default): a desktop, shared while nobody uses it.
+  - `always`: a server. The model is loaded at start and stays loaded.
+  - `on_demand`: a server. The model loads when a request comes in, so the first one waits, and unloads after `unload_after_s` without requests (default 600). An on_demand machine loads once at start, to learn its model names and check its privacy setup, which friends see while it's unloaded.
+
+  Servers don't need a desktop session.
+- Budgets and sharing hours only keep friends out: your own machines can still use the model, and load it if needed.
+- `idle_mode`: `input` (default: idle means no keyboard or mouse input) or `strict` (also wait until no app is keeping the screen awake). Games and video keep the screen awake, but so do some light background apps, so with `strict` sharing may rarely start.
+- `gpu_busy_max`: don't load the model while the GPU is busier than this.
+- `session_max_s`: the longest one request may run.
+- When you come back: `keep_serving_s` keeps taking new requests for a while (0 = stop right away), then `finish_running_s` lets running requests continue before they're cut and the model is unloaded. Going idle again in the meantime carries on without reloading.
+- `[[owner.schedule]]`: when you expect to be free; friends see it next to your real availability.
+- `[energy]`: your electricity price, a daily or weekly budget (sharing stops for the day once it's used), sharing hours (e.g. off-peak only), and daily allowances per friend in kWh or tokens. Energy is the GPU's draw above your idle desktop, measured while the model is loaded, plus an optional `extra_watts` estimate for the CPU and RAM.
