@@ -19,15 +19,27 @@ Share idle PC compute with friends so you can all run AI models.
 
 Early development. The daemon (`ibd/`) has been tested as two instances on one PC with a fake model server: requests stream over iroh, strangers are refused, and the session limit and "owner came back" stop work. Not yet tested: real KDE idle detection, a real model, and two separate PCs. See DESIGN.md.
 
-## Trying the daemon (milestone 1)
+## Using the daemon
 
 ```bash
-cargo build
-./target/debug/ibd id                       # your id: send it to a friend
-./target/debug/ibd friend add sam <sams-id>
-./target/debug/ibd run                      # edit ~/.local/share/inferencebuddy/config.toml first
-./target/debug/ibd status
+cargo install --path ibd
+ibd id                         # your id: send it to a friend
+ibd friend add sam <sams-id>   # applies immediately, no restart needed
 ```
 
-Point any OpenAI client at `http://127.0.0.1:11500/v1`. Requests go to the first friend whose machine is idle and serving.
+Edit `~/.local/share/inferencebuddy/config.toml` (created on first run). To share your machine, add a `[runtime.<name>]` profile and set `owner.runtime`. Settings worth knowing:
+
+- `idle_mode`: `strict` (games, video and other apps keeping the screen awake block sharing) or `input` (only keyboard and mouse count).
+- `gpu_busy_max`: don't load the model while the GPU is busier than this.
+- `session_max_s` and `grace_s`: per-request limit, and how long running requests get when you come back.
+
+Run it in the background (starts with your desktop session):
+
+```bash
+mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now ibd
+```
+
+Point any OpenAI client at `http://127.0.0.1:11500/v1`. `GET /v1/models` lists models your available friends serve, and a request goes to a friend serving the model it names. `ibd status` shows what your daemon is doing.
+
 `scripts/mock-openai.py` is a fake model server for testing without loading a real model.

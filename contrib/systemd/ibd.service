@@ -1,0 +1,26 @@
+# InferenceBuddy daemon as a systemd user service.
+# Install:
+#   cargo install --path ibd
+#   mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now ibd
+# Logs: journalctl --user -u ibd -f
+
+[Unit]
+Description=InferenceBuddy daemon (share idle compute with friends)
+# Needs the desktop session for idle detection (WAYLAND_DISPLAY).
+PartOf=graphical-session.target
+After=graphical-session.target network-online.target
+
+[Service]
+ExecStart=%h/.cargo/bin/ibd run
+Restart=on-failure
+RestartSec=10
+# Stop the runtime cleanly: ibd unloads the model on SIGTERM.
+KillMode=mixed
+TimeoutStopSec=60
+# No core dumps: they could contain prompts.
+LimitCORE=0
+NoNewPrivileges=true
+
+[Install]
+WantedBy=graphical-session.target
