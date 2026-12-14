@@ -29,9 +29,11 @@ ibd friend add sam <sams-id>   # applies immediately, no restart needed
 
 Edit `~/.local/share/inferencebuddy/config.toml` (created on first run). To share your machine, add a `[runtime.<name>]` profile and set `owner.runtime`. Settings worth knowing:
 
-- `idle_mode`: `strict` (games, video and other apps keeping the screen awake block sharing) or `input` (only keyboard and mouse count).
+- `idle_mode`: `input` (default: idle means no keyboard or mouse input) or `strict` (also wait until no app is keeping the screen awake; games and video do that, but so do some light background apps, so sharing may rarely start).
 - `gpu_busy_max`: don't load the model while the GPU is busier than this.
-- `session_max_s` and `grace_s`: per-request limit, and how long running requests get when you come back.
+- `session_max_s`: the longest one request may run.
+- When you come back: `keep_serving_s` keeps taking new requests for a while (0 = stop right away), then `finish_running_s` lets running requests continue before they're cut and the model is unloaded. Going idle again in the meantime carries on without reloading.
+- `[[owner.schedule]]`: when you expect to be free; friends see it next to your real availability.
 
 Run it in the background (starts with your desktop session):
 
@@ -40,6 +42,12 @@ mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/syst
 systemctl --user daemon-reload && systemctl --user enable --now ibd
 ```
 
-Point any OpenAI client at `http://127.0.0.1:11500/v1`. `GET /v1/models` lists models your available friends serve, and a request goes to a friend serving the model it names. `ibd status` shows what your daemon is doing.
+Point any OpenAI client at `http://127.0.0.1:11500/v1`. `GET /v1/models` lists models your available friends serve, and a request goes to a friend serving the model it names.
+
+Each daemon tells its friends when its availability changes (and every minute), so requests only go to friends who said they're available.
+
+- `ibd status`: what your daemon is doing.
+- `ibd friends`: who's available now, how often they're available, how reliable their schedule is, and their token totals.
+- `ibd usage`: tokens each friend used on your machine, tokens you used on theirs, and your totals. Counts come from the model's own usage report when it gives one; otherwise they're estimated and marked `~`.
 
 `scripts/mock-openai.py` is a fake model server for testing without loading a real model.

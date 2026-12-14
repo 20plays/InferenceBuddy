@@ -96,6 +96,14 @@ What the daemon does:
   - A hash of the runtime binary and the profile, so friends can see when they change.
 - **Privacy posture report.** The results above go into a signed summary that requesters can see before they send anything, for example "sandboxed, no logs, ptrace restricted, core dumps off". Requesters can set a minimum posture they'll accept.
 
+## Presence
+
+Each daemon pushes a short status to every friend whenever it changes (loaded, serving, owner back, offline) and every minute; the reply carries the friend's status back. Requests go only to friends whose last report (under 150 s old) says they're available, so an offline friend never delays anything. A daemon sends "offline" as it shuts down.
+
+## Token usage
+
+Both sides count tokens for every request as the response streams past, keeping only the numbers. The owner records what each friend used on their machine; the requester records what it used on each friend's. Each person's totals (used and served) are part of their presence, so friends can see them. When the runtime doesn't report usage, counts are estimated and marked.
+
 ## Availability and schedules
 
 - Every daemon records its own availability (online, and actually serving) as time spans. Friends fetch it straight from the owner over iroh, which already proves who sent it; signing the records only becomes necessary once coordinators relay them.
