@@ -205,6 +205,11 @@ impl Default for ClientConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RuntimeProfile {
     pub name: Option<String>,
+    /// The model id the runtime expects in requests (e.g. "qwen3-35b"). When set, this
+    /// machine offers exactly this model and every request to it uses this id; when not,
+    /// the ids the runtime lists at GET /v1/models are used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Extra model names friends may ask for (e.g. "qwen4-35b"); requests using one are
     /// rewritten to the runtime's own model id.
     #[serde(default)]
@@ -385,6 +390,7 @@ listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
 # Example profile wrapping an existing launch script:
 # [runtime.rusting]
 # name = "Qwen4-35B-A3B (RustingStrata)"
+# model = "qwen4-35b"      # the model id your server expects (default: what it lists at /v1/models)
 # aliases = ["qwen4-35b"]
 # start = ["~/AI/qwen4-gsq-rco/run-rusting.sh"]
 # env = { PORT = "18080" }

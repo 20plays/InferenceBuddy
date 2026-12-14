@@ -47,6 +47,7 @@ A runtime is described by a profile, not by code. The first profile wraps an exi
 [runtime.rusting]
 name        = "Qwen4-35B-A3B (RustingStrata)"
 start       = ["~/AI/qwen4-gsq-rco/run-rusting.sh"]
+model       = "qwen4-35b"               # the id the server expects; default: what it lists at /v1/models
 env         = { PORT = "18080" }
 api         = "openai"                  # OpenAI-compatible HTTP
 endpoint    = "http://127.0.0.1:18080"
@@ -184,7 +185,7 @@ Releases are built by CI (`.github/workflows/release.yml`) on Ubuntu 22.04 for x
 
 ### Servers
 
-`owner.mode`: `idle` (desktop), `always`, or `on_demand`. Servers skip idle detection (no Wayland needed). The controller keeps the model loaded while the machine is free and the model is wanted. It is wanted when friends are allowed in (budgets, hours) and the mode isn't on_demand, or when a request came in within `unload_after_s`. Requests from our own machines count even while friends are kept out. A request for an unloaded model wakes the controller and waits for the load (up to `ready_timeout_s` + 30 s). Presence says `loaded` and `on_demand` (will load for you), so requesters route there too, preferring loaded machines and their own. Model ids are remembered between runs (`models-<runtime>.json`).
+`owner.mode`: `idle` (desktop), `always`, or `on_demand`. Servers skip idle detection (no Wayland needed). The controller keeps the model loaded while the machine is free and the model is wanted. It is wanted when friends are allowed in (budgets, hours) and the mode isn't on_demand, or when a request came in within `unload_after_s`. Requests from our own machines count even while friends are kept out. A request for an unloaded model wakes the controller and waits for the load (up to `ready_timeout_s` + 30 s). Presence says `loaded` and `on_demand` (will load for you), so requesters route there too, preferring loaded machines and their own. Model ids are remembered between runs (`models-<runtime>.json`). A profile's `model` overrides discovery: the machine offers exactly that id (plus aliases), and a request for an alias is rewritten to it, so a script whose server lists no models, or the wrong one, still works.
 
 ## Presence
 

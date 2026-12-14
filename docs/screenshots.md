@@ -33,9 +33,9 @@ A step-by-step guide: pick a desktop or a server, install, connect with a code.
 ![Add a machine](screenshots/add-machine.png)
 
 ### Model & schedule
-Set up the model a machine shares, test it, and choose when to share. Here the desktop is setting up the home server.
+Set up the model a machine shares: how it starts, where it answers and the model ID. Test it, and choose when to share. The rest is under More options.
 
-![Model & schedule, for another machine](screenshots/model.png)
+![Model & schedule](screenshots/model.png)
 
 ### Chat
 Ask any model in your pool. Nothing is saved.

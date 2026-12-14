@@ -339,10 +339,19 @@ async fn runtime_test(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
         let secs = t0.elapsed().as_secs_f64();
         let v = match r {
             Ok(()) => {
-                let models = rt.models().await;
+                // What the server itself lists, so the app can fill in the model id.
+                let reported = rt.reported_models().await;
                 rt.stop().await;
-                serde_json::json!({"running": false, "ok": true, "key": b.key, "secs": secs, "models": models,
-                    "message": format!("Loaded in {secs:.0} s and answered. It was stopped again.")})
+                let mut message = format!("Loaded in {secs:.0} s and answered. It was stopped again.");
+                match rt.configured_model() {
+                    Some(m) if !reported.is_empty() && !reported.contains(&m) => message.push_str(&format!(
+                        " But it says its model is called {}, not {m}: check the model ID.",
+                        reported.join(", ")
+                    )),
+                    None if reported.is_empty() => message.push_str(" It didn't say what its model is called: type the model ID your server expects."),
+                    _ => {}
+                }
+                serde_json::json!({"running": false, "ok": true, "key": b.key, "secs": secs, "models": reported, "message": message})
             }
             Err(e) => {
                 rt.stop().await;

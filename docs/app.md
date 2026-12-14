@@ -11,12 +11,14 @@ The app is how you use InferenceBuddy on a desktop: everything ibd can do is in 
 - **Person page** (a friend, or yourself): tokens and energy they served to friends and used on friends' machines, what they used on yours and you on theirs, how much of the last week they were available and how well they kept to their schedule, an hour-by-hour availability grid for the last 7 days with their expected free times outlined, and each machine's specs. For a friend you also set a nickname, a daily limit, or remove them.
 - **Your machines**: every machine of yours with its specs and status. **Set up** opens Model & schedule and Settings for that machine, **Add a machine** walks you through adding one, and you can remove one.
 - **Usage**: energy over the last week, and who used how much on whose machine.
-- **Model & schedule**: set up the model this machine shares. There are three ways:
-  - pick a GGUF file for llama.cpp's `llama-server`;
-  - give your own start command;
-  - point at a server that's already running.
+- **Model & schedule**: set up the model this machine shares. Say how it starts:
+  - **A model file**: pick a GGUF file, and llama.cpp's `llama-server` runs it.
+  - **My own script**: the command that starts your model server, the address it answers on, and the **Model ID**: the model name your server expects in requests (for example `qwen3-35b`). Leave the ID empty and press **Test it**: it fills itself in if your server lists its models at `/v1/models`. If the server lists a different name than the one you typed, Test it says so.
+  - **Already running**: a server you started yourself, with its address and model ID.
 
-  Test it before sharing. Then choose when to share (while you're away, always, or when asked) and when you expect to be free.
+  Everything else (the name friends see, other model names, context length, port, environment, sandbox folders) is under **More options**. Test it before sharing.
+
+  Then choose when to share: while you're away (after how many minutes), always, or when asked. **More options** there has the rest: waiting for games and videos, how long to keep serving after you come back, the longest request, the GPU-busy check, and when you expect to be free.
 - **Settings**: your name, electricity price and budgets, sharing hours, and the background service (log, restart, stop, start at login).
 
 Settings are saved into `config.toml`, keeping its comments. Budgets, hours, pause and your name apply at once. The model and mode apply when ibd restarts, which the app offers to do.

@@ -7,6 +7,7 @@ pub struct Form {
     pub kind: i32, // 0 llama.cpp model file, 1 own command, 2 already running
     pub key: String,
     pub name: String,
+    pub model_id: String,
     pub server: String,
     pub model_file: String,
     pub ctx: String,
@@ -77,6 +78,7 @@ pub fn from_profile(key: &str, p: &Value) -> (Form, Vec<String>) {
     let mut f = Form {
         key: key.into(),
         name: p["name"].as_str().unwrap_or(key).to_string(),
+        model_id: p["model"].as_str().unwrap_or("").to_string(),
         endpoint: p["endpoint"].as_str().unwrap_or("").to_string(),
         aliases: list(&p["aliases"]).join(", "),
         env: p["env"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
@@ -133,11 +135,15 @@ pub fn slug(name: &str) -> String {
 /// The form as a profile, on top of the original (fields the form doesn't show are kept).
 pub fn to_profile(f: &Form, original: &Value, extra: &[String]) -> Result<Value, String> {
     let mut p = if original.is_object() { original.clone() } else { json!({}) };
-    let name = f.name.trim();
-    if name.is_empty() {
-        return Err("Give the model a name.".into());
-    }
+    // The name friends see; without one, the model id or the file's name.
+    let file_name = std::path::Path::new(f.model_file.trim()).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let name = [f.name.trim(), f.model_id.trim(), file_name.as_str()].into_iter().find(|n| !n.is_empty()).unwrap_or("My model");
     p["name"] = json!(name);
+    if f.model_id.trim().is_empty() {
+        p.as_object_mut().unwrap().remove("model");
+    } else {
+        p["model"] = json!(f.model_id.trim());
+    }
     p["aliases"] = json!(split_list(&f.aliases));
     let timeout: u64 = f.timeout.trim().parse().unwrap_or(300);
     p["ready_timeout_s"] = json!(timeout);
@@ -262,5 +268,14 @@ mod tests {
         let back = to_profile(&f, &l, &extra).unwrap();
         assert!(back["start"].as_array().unwrap().iter().any(|a| a == "--flash-attn"));
         assert_eq!(shell_split("a 'b c' \"d\""), ["a", "b c", "d"]);
+        // The model id round-trips; without a name, the profile is named after it.
+        let m = json!({"start": ["~/run.sh"], "endpoint": "http://127.0.0.1:1", "model": "qwen3-35b"});
+        let (mut f, extra) = from_profile("k", &m);
+        assert_eq!(f.model_id, "qwen3-35b");
+        f.name = String::new();
+        let back = to_profile(&f, &m, &extra).unwrap();
+        assert_eq!((back["model"].as_str(), back["name"].as_str()), (Some("qwen3-35b"), Some("qwen3-35b")));
+        f.model_id = " ".into();
+        assert!(to_profile(&f, &m, &extra).unwrap().get("model").is_none());
     }
 }

@@ -416,7 +416,9 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         })?;
         idle_test_tx = tx;
         let models_file = home.join(format!("models-{}.json", rt.key));
-        if let Some(m) = std::fs::read(&models_file).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()) {
+        if let Some(m) = rt.configured_model() {
+            *shared.models.lock().unwrap() = vec![m];
+        } else if let Some(m) = std::fs::read(&models_file).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()) {
             *shared.models.lock().unwrap() = m;
         }
         let ctl = owner::Controller { shared: shared.clone(), runtime: rt, models_file, keep_serving: Duration::from_secs(cfg.owner.keep_serving_s),

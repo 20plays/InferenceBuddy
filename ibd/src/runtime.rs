@@ -94,8 +94,21 @@ impl Runtime {
         self.link.http.get(&self.link.endpoint).timeout(Duration::from_secs(3)).send().await.is_ok()
     }
 
-    /// Model ids the runtime reports at GET /v1/models.
+    /// The model ids this machine offers: the profile's `model` if set, else what the
+    /// runtime lists.
     pub async fn models(&self) -> Vec<String> {
+        match self.configured_model() {
+            Some(m) => vec![m],
+            None => self.reported_models().await,
+        }
+    }
+
+    pub fn configured_model(&self) -> Option<String> {
+        self.profile.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from)
+    }
+
+    /// Model ids the runtime reports at GET /v1/models.
+    pub async fn reported_models(&self) -> Vec<String> {
         #[derive(serde::Deserialize)]
         struct List {
             data: Vec<Item>,

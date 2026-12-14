@@ -164,6 +164,7 @@ fn editor_form(w: &AppWindow) -> editor::Form {
         kind: w.get_ed_kind(),
         key: w.get_ed_key().into(),
         name: w.get_ed_name().into(),
+        model_id: w.get_ed_model_id().into(),
         server: w.get_ed_server().into(),
         model_file: w.get_ed_model_file().into(),
         ctx: w.get_ed_ctx().into(),
@@ -185,6 +186,7 @@ fn set_editor(w: &AppWindow, f: &editor::Form) {
     w.set_ed_kind(f.kind);
     w.set_ed_key(f.key.clone().into());
     w.set_ed_name(f.name.clone().into());
+    w.set_ed_model_id(f.model_id.clone().into());
     w.set_ed_server(f.server.clone().into());
     w.set_ed_model_file(f.model_file.clone().into());
     w.set_ed_ctx(f.ctx.clone().into());
@@ -519,6 +521,8 @@ struct Worker {
     target: Option<(String, String)>,
     /// Adding a machine: our machines' ids when the code was made.
     wz_before: Option<Vec<String>>,
+    /// The model test whose reported model id was last put in the form.
+    test_filled: String,
 }
 
 impl Worker {
@@ -686,6 +690,15 @@ impl Worker {
         let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person, update, app_replaced: app_replaced() };
         let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
         let test = if self.page == 5 { self.tget("/ib/runtime/test").ok() } else { None };
+        // A finished test fills in the model id the server reported, once, if it's empty.
+        let fill_model = test.as_ref().filter(|t| t["ok"] == true).and_then(|t| {
+            let id = format!("{}/{}", t["key"], t["secs"]);
+            let first = t["models"][0].as_str()?.to_string();
+            (id != self.test_filled).then(|| {
+                self.test_filled = id;
+                first
+            })
+        });
         // Changing another machine: its own restart banner.
         let target = self.target.clone();
         let target_restart = match &target {
@@ -711,6 +724,12 @@ impl Worker {
                 let models = t["models"].as_array().map(|a| a.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
                 let msg = t["message"].as_str().unwrap_or("").to_string();
                 w.set_test_msg(if models.is_empty() { msg } else { format!("{msg} It serves: {models}.") }.into());
+            }
+            if let Some(m) = fill_model
+                && w.get_editor_open()
+                && w.get_ed_model_id().trim().is_empty()
+            {
+                w.set_ed_model_id(m.into());
             }
         });
     }
@@ -929,12 +948,13 @@ impl Worker {
                     Ok(p) => p,
                     Err(e) => return self.toast(e, 4),
                 };
-                let key = if form.key.is_empty() { editor::slug(&form.name) } else { form.key.clone() };
+                let shown = p["name"].as_str().unwrap_or("").to_string();
+                let key = if form.key.is_empty() { editor::slug(&shown) } else { form.key.clone() };
                 let r = self.tpost("/ib/runtime/save", json!({"key": key, "profile": p, "use_it": use_it}));
                 let ok = r.is_ok();
                 self.save_reply(&r);
                 let which = self.target.as_ref().map_or("This machine".to_string(), |t| t.1.clone());
-                self.result(r, |_| if use_it { format!("Saved. {which} shares {}.", form.name) } else { "Saved.".into() });
+                self.result(r, |_| if use_it { format!("Saved. {which} shares {shown}.") } else { "Saved.".into() });
                 if ok {
                     self.load_runtimes();
                     self.ui(|w| w.set_editor_open(false));
@@ -965,7 +985,7 @@ impl Worker {
                     Ok(p) => p,
                     Err(e) => return self.toast(e, 4),
                 };
-                let key = if form.key.is_empty() { editor::slug(&form.name) } else { form.key.clone() };
+                let key = if form.key.is_empty() { editor::slug(p["name"].as_str().unwrap_or("")) } else { form.key.clone() };
                 match self.tpost("/ib/runtime/test", json!({"key": key, "profile": p})) {
                     Ok(_) => self.ui(|w| w.set_test_state(1)),
                     Err(e) => self.ui(move |w| {
@@ -1098,6 +1118,7 @@ fn worker(api: Api, svc: service::Service, rx: mpsc::Receiver<Cmd>, ui: slint::W
         person: None,
         target: None,
         wz_before: None,
+        test_filled: String::new(),
     };
     loop {
         wk.poll();
@@ -1119,6 +1140,34 @@ fn worker(api: Api, svc: service::Service, rx: mpsc::Receiver<Cmd>, ui: slint::W
     }
 }
 
+/// IBAPP_SNAPSHOT_TYPE=<x>,<y>|<text>: click there and type the text like a keyboard would
+/// ("\\n" types Shift+Enter, a new line in the chat box).
+fn snapshot_type(ui: &AppWindow) {
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    let Ok(spec) = std::env::var("IBAPP_SNAPSHOT_TYPE") else { return };
+    let Some((at, typed)) = spec.split_once('|') else { return };
+    let Some((x, y)) = at.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) else { return };
+    let position = slint::LogicalPosition::new(x, y);
+    let win = ui.window();
+    win.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+    win.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    let press = |t: slint::SharedString| {
+        win.dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+        win.dispatch_event(WindowEvent::KeyReleased { text: t });
+    };
+    for (i, line) in typed.split("\\n").enumerate() {
+        if i > 0 {
+            let shift: slint::SharedString = Key::Shift.into();
+            win.dispatch_event(WindowEvent::KeyPressed { text: shift.clone() });
+            press("\n".into());
+            win.dispatch_event(WindowEvent::KeyReleased { text: shift });
+        }
+        for c in line.chars() {
+            press(c.to_string().into());
+        }
+    }
+}
+
 /// For checking the screens in a test display: IBAPP_SNAPSHOT=<dir> saves pages as PNGs
 /// there, then quits. IBAPP_SNAPSHOT_PAGES picks pages (e.g. "0,2,5").
 fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
@@ -1128,9 +1177,15 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
         .unwrap_or_else(|| vec![0, 1, 2, 3, 4, 5, 6]);
     let w = ui.as_weak();
     let step = Rc::new(std::cell::Cell::new(0usize));
+    // Extra ticks to wait on the current page (e.g. for a model test to finish).
+    let hold = Rc::new(std::cell::Cell::new(0u32));
     let timer = Box::leak(Box::new(slint::Timer::default()));
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(1800), move || {
         let Some(ui) = w.upgrade() else { return };
+        if hold.get() > 0 {
+            hold.set(hold.get() - 1);
+            return;
+        }
         let i = step.get();
         step.set(i + 1);
         if i < 3 {
@@ -1156,6 +1211,27 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                 let _ = tx.send(Cmd::Navigate(*p));
                 if *p == 5 && std::env::var_os("IBAPP_SNAPSHOT_EDITOR").is_some() {
                     let _ = tx.send(Cmd::NewProfile);
+                    // IBAPP_SNAPSHOT_EDITOR=script|<endpoint>[|<model id>]: "My own script" with that
+                    // address, after IBAPP_SNAPSHOT_TYPE has typed the command; without a model id
+                    // it's tested (which fills the id in).
+                    if let Some(spec) = std::env::var("IBAPP_SNAPSHOT_EDITOR").ok().and_then(|v| v.strip_prefix("script|").map(String::from)) {
+                        let (endpoint, model) = spec.split_once('|').map_or((spec.clone(), String::new()), |(e, m)| (e.to_string(), m.to_string()));
+                        if model.is_empty() {
+                            hold.set(5);
+                        }
+                        let w2 = ui.as_weak();
+                        slint::Timer::single_shot(Duration::from_millis(900), move || {
+                            let Some(ui) = w2.upgrade() else { return };
+                            ui.set_ed_kind(1);
+                            ui.set_ed_endpoint(endpoint.into());
+                            snapshot_type(&ui);
+                            if model.is_empty() {
+                                ui.invoke_test_profile();
+                            } else {
+                                ui.set_ed_model_id(model.into());
+                            }
+                        });
+                    }
                 }
                 if *p == 6 && std::env::var_os("IBAPP_SNAPSHOT_PAUSE_SAVE").is_some() {
                     ui.invoke_toggle_pause();
@@ -1197,6 +1273,9 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                 {
                     ui.set_chat_input(text.into());
                     ui.invoke_chat_send();
+                }
+                if *p == 1 {
+                    snapshot_type(&ui);
                 }
             }
             None => {

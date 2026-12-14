@@ -358,6 +358,7 @@ export component AppWindow inherits Window {
     in-out property <string> ed-key;
     in-out property <bool> ed-new;
     in-out property <string> ed-name;
+    in-out property <string> ed-model-id;
     in-out property <string> ed-server;
     in property <[string]> gguf-options;
     in-out property <int> gguf-index: -1;
@@ -375,6 +376,7 @@ export component AppWindow inherits Window {
     in-out property <string> ed-hooks;
     in-out property <string> ed-timeout;
     in-out property <bool> ed-advanced;
+    in-out property <bool> sh-more;
     in property <int> test-state; // 0 none, 1 running, 2 ok, 3 failed
     in property <string> test-msg;
 
@@ -1526,66 +1528,76 @@ export component AppWindow inherits Window {
                                     Button { kind: 2; small: true; has-icon: true; icon: @image-url("assets/icons/x.svg"); clicked => { editor-open = false; } }
                                 }
                                 FormRow {
-                                    label: "How it runs";
+                                    label: "How does it start?";
+                                    help: ed-kind == 0 ? "You have a .gguf file. InferenceBuddy runs it with llama.cpp."
+                                        : ed-kind == 1 ? "You have a script or program that starts your model server."
+                                        : "You start the model server yourself and leave it running.";
                                     control-width: 440px;
-                                    Segmented { options: ["Model file", "My own command", "Already running"]; current <=> ed-kind; }
+                                    Segmented { options: ["A model file", "My own script", "Already running"]; current <=> ed-kind; }
                                 }
                                 Divider { }
-                                FormRow { label: "Name"; help: "What friends see."; control-width: 440px; Field { text <=> ed-name; placeholder: "e.g. Qwen 35B"; } }
-                                if ed-kind == 0: Divider { }
                                 if ed-kind == 0: FormRow {
                                     label: "Model file";
-                                    help: gguf-options.length > 0 ? "GGUF files found in your home folder." : "No .gguf files found in your home folder; type the full path.";
+                                    help: gguf-options.length > 0 ? "Found in your home folder." : "No .gguf files found in your home folder. Type the full path.";
                                     control-width: 440px;
                                     if gguf-options.length > 0: Select { options: gguf-options; current <=> gguf-index; changed(i) => { pick-gguf(i); } }
-                                    if gguf-options.length == 0: Field { text <=> ed-model-file; placeholder: "/home/you/models/model.gguf"; mono: true; }
+                                    if gguf-options.length == 0: Field { text <=> ed-model-file; placeholder: "~/models/model.gguf"; mono: true; width: 440px; }
                                 }
-                                if ed-kind == 0: Divider { }
-                                if ed-kind == 0: FormRow {
+                                if ed-kind == 0 && ed-server == "": Divider { }
+                                if ed-kind == 0 && ed-server == "": FormRow {
                                     label: "llama-server program";
-                                    help: ed-server == "" ? "Not found. Install llama.cpp, or type where llama-server is." : "Runs the model file.";
+                                    help: "Not found. Install llama.cpp, or type where llama-server is.";
                                     control-width: 440px;
                                     Field { text <=> ed-server; placeholder: "/usr/bin/llama-server"; mono: true; }
                                 }
-                                if ed-kind == 0: Divider { }
-                                if ed-kind == 0: FormRow {
-                                    label: "Context length and port"; help: "How many tokens it keeps in mind, and a free local port.";
-                                    control-width: 440px;
-                                    Field { text <=> ed-ctx; input-type: number; placeholder: "8192"; suffix: "tokens"; }
-                                    Field { text <=> ed-port; input-type: number; placeholder: "18080"; width: 110px; }
-                                }
-                                if ed-kind == 1: Divider { }
                                 if ed-kind == 1: FormRow {
                                     label: "Start command";
-                                    help: "The script or program that starts your model server. It runs locked down and is stopped when sharing ends.";
+                                    help: "The script that starts your model server, with any options. It runs locked down and is stopped when sharing ends.";
                                     control-width: 440px;
-                                    Field { text <=> ed-command; placeholder: "~/AI/run-model.sh --port 18080"; mono: true; }
+                                    Field { text <=> ed-command; placeholder: "~/AI/run-model.sh --port 18080"; mono: true; width: 440px; }
                                 }
                                 if ed-kind != 0: Divider { }
                                 if ed-kind != 0: FormRow {
-                                    label: "Server address";
-                                    help: "Where its OpenAI-compatible API answers.";
+                                    label: "Address";
+                                    help: "Where your server answers. The port is usually in your script.";
                                     control-width: 440px;
-                                    Field { text <=> ed-endpoint; placeholder: "http://127.0.0.1:18080"; mono: true; }
+                                    Field { text <=> ed-endpoint; placeholder: "http://127.0.0.1:18080"; mono: true; width: 440px; }
+                                }
+                                if ed-kind != 0: Divider { }
+                                if ed-kind != 0: FormRow {
+                                    label: "Model ID";
+                                    help: ed-model-id == "" ? "The model name your server expects in requests. Leave it empty and press Test it: it's filled in if your server says." : "Requests to this machine use this model name.";
+                                    control-width: 440px;
+                                    Field { text <=> ed-model-id; placeholder: "e.g. qwen3-35b"; mono: true; width: 440px; }
                                 }
                                 if ed-kind == 2: Notice { tone: 3; text: "A model server you started yourself can't be locked down, so it fails the privacy checks: friends' machines won't send it prompts. Your own machines can still use it."; }
-                                Divider { }
-                                FormRow { label: "Other names"; help: "Model names friends may ask for, comma separated."; control-width: 440px; Field { text <=> ed-aliases; placeholder: "qwen, qwen-35b"; } }
-                                HorizontalLayout {
-                                    padding-top: 8px;
-                                    alignment: start;
-                                    Button { kind: 2; small: true; has-icon: true; icon: @image-url("assets/icons/chevron-right.svg"); text: ed-advanced ? "Hide advanced options" : "Advanced options"; clicked => { ed-advanced = !ed-advanced; } }
-                                }
-                                if ed-advanced && ed-kind == 1: FormRow { label: "Working folder"; control-width: 440px; Field { text <=> ed-folder; placeholder: "Folder the command runs in"; mono: true; } }
-                                if ed-advanced && ed-kind != 2: FormRow { label: "Environment"; help: "KEY=value, comma separated."; control-width: 440px; Field { text <=> ed-env; placeholder: "PORT=18080, HIP_VISIBLE_DEVICES=0"; mono: true; } }
-                                if ed-advanced && ed-kind == 1: FormRow { label: "API key variable"; help: "If your server reads an API key from an environment variable, name it: a fresh secret is set at each start so other programs can't use it."; control-width: 440px; Field { text <=> ed-api-env; placeholder: "e.g. LLAMA_API_KEY"; mono: true; } }
-                                if ed-advanced && ed-kind != 2: FormRow { label: "Extra folders it may read"; help: "Comma separated. The model's and command's folders are included already."; control-width: 440px; Field { text <=> ed-read; mono: true; } }
-                                if ed-advanced && ed-kind != 2: FormRow { label: "Files it may write"; help: "Avoid if you can: anything written there could contain prompts. Files only, comma separated."; control-width: 440px; Field { text <=> ed-write; mono: true; } }
-                                if ed-advanced && ed-kind != 2: FormRow { label: "After it starts, call"; help: "e.g. POST /v1/vram {\"reserve_mib\":2048}. Separate several with ;"; control-width: 440px; Field { text <=> ed-hooks; mono: true; } }
-                                if ed-advanced: FormRow { label: "Wait for it to load"; help: "Give up after this long."; control-width: 440px; Field { text <=> ed-timeout; input-type: number; suffix: "seconds"; } }
                                 if test-state != 0: Notice {
                                     tone: test-state == 1 ? 1 : test-state == 2 ? 2 : 4;
                                     text: test-state == 1 ? "Starting the model locked down, the way friends would use it. Big models take a few minutes." : test-msg;
+                                }
+                                HorizontalLayout {
+                                    padding-top: 10px;
+                                    alignment: start;
+                                    Button { kind: 2; small: true; has-icon: true; icon: ed-advanced ? @image-url("assets/icons/chevron-down.svg") : @image-url("assets/icons/chevron-right.svg"); text: ed-advanced ? "Fewer options" : "More options"; clicked => { ed-advanced = !ed-advanced; } }
+                                }
+                                if ed-advanced: VerticalLayout {
+                                    FormRow { label: "Name friends see"; help: "Optional."; control-width: 440px; Field { text <=> ed-name; placeholder: ed-model-id != "" ? ed-model-id : "Taken from the model"; } }
+                                    if ed-kind == 0: FormRow { label: "Model ID"; help: "Optional. llama.cpp names the model after its file."; control-width: 440px; Field { text <=> ed-model-id; placeholder: "from the file"; mono: true; } }
+                                    FormRow { label: "Other names"; help: "More model names friends may ask for, comma separated."; control-width: 440px; Field { text <=> ed-aliases; placeholder: "qwen, qwen-35b"; } }
+                                    if ed-kind == 0: FormRow { label: "llama-server program"; control-width: 440px; Field { text <=> ed-server; placeholder: "/usr/bin/llama-server"; mono: true; } }
+                                    if ed-kind == 0: FormRow {
+                                        label: "Context length and port"; help: "How many tokens it keeps in mind, and a free local port.";
+                                        control-width: 440px;
+                                        Field { text <=> ed-ctx; input-type: number; placeholder: "8192"; suffix: "tokens"; }
+                                        Field { text <=> ed-port; input-type: number; placeholder: "18080"; width: 110px; }
+                                    }
+                                    if ed-kind == 1: FormRow { label: "Working folder"; control-width: 440px; Field { text <=> ed-folder; placeholder: "Folder the command runs in"; mono: true; } }
+                                    if ed-kind != 2: FormRow { label: "Environment"; help: "KEY=value, comma separated."; control-width: 440px; Field { text <=> ed-env; placeholder: "PORT=18080, HIP_VISIBLE_DEVICES=0"; mono: true; } }
+                                    if ed-kind == 1: FormRow { label: "API key variable"; help: "If your server reads an API key from an environment variable, name it: a fresh secret is set at each start so other programs can't use it."; control-width: 440px; Field { text <=> ed-api-env; placeholder: "e.g. LLAMA_API_KEY"; mono: true; } }
+                                    if ed-kind != 2: FormRow { label: "Extra folders it may read"; help: "Comma separated. The model's and command's folders are included already."; control-width: 440px; Field { text <=> ed-read; mono: true; } }
+                                    if ed-kind != 2: FormRow { label: "Files it may write"; help: "Avoid if you can: anything written there could contain prompts. Files only, comma separated."; control-width: 440px; Field { text <=> ed-write; mono: true; } }
+                                    if ed-kind != 2: FormRow { label: "After it starts, call"; help: "e.g. POST /v1/vram {\"reserve_mib\":2048}. Separate several with ;"; control-width: 440px; Field { text <=> ed-hooks; mono: true; } }
+                                    FormRow { label: "Wait for it to load"; help: "Give up after this long."; control-width: 440px; Field { text <=> ed-timeout; input-type: number; suffix: "seconds"; } }
                                 }
                                 HorizontalLayout {
                                     padding-top: 12px;
@@ -1612,43 +1624,52 @@ export component AppWindow inherits Window {
                                 padding-left: 20px;
                                 padding-right: 20px;
                                 padding-top: 4px;
-                                padding-bottom: 4px;
+                                padding-bottom: 12px;
                                 FormRow {
-                                    label: "Mode";
-                                    help: mode-index == 0 ? "Load the model when you step away; stop when you come back." : mode-index == 1 ? "For a server: keep the model loaded all the time." : "For a server: load the model when someone asks; unload when it's quiet.";
+                                    label: "Share";
+                                    help: mode-index == 0 ? "Loads the model when you step away from this computer and stops when you come back." : mode-index == 1 ? "Keeps the model loaded all the time. For a server." : "Loads the model when someone asks and unloads it when it's quiet. For a server.";
                                     control-width: 440px;
                                     Segmented { options: ["While I'm away", "Always", "When asked"]; current <=> mode-index; }
                                 }
                                 if mode-index == 0: Divider { }
-                                if mode-index == 0: FormRow { label: "Away after"; help: "No keyboard or mouse for this long."; Field { text <=> idle-min; input-type: decimal; suffix: "minutes"; } }
-                                if mode-index == 0: Divider { }
-                                if mode-index == 0: FormRow { label: "Also wait for games and videos"; help: "Don't count as away while an app keeps the screen awake. Some background apps do this too, so sharing may rarely start."; Toggle { checked <=> strict-idle; } }
-                                if mode-index == 0: Divider { }
-                                if mode-index == 0: FormRow { label: "When you come back, keep taking requests for"; help: "0 stops new requests right away."; Field { text <=> keep-min; input-type: decimal; suffix: "minutes"; } }
-                                if mode-index == 0: Divider { }
-                                if mode-index == 0: FormRow { label: "Then let running requests finish for up to"; help: "After that they're cut and the model is unloaded."; Field { text <=> finish-s; input-type: number; suffix: "seconds"; } }
+                                if mode-index == 0: FormRow { label: "I'm away after"; help: "No keyboard or mouse for this long."; Field { text <=> idle-min; input-type: decimal; suffix: "minutes"; } }
                                 if mode-index == 2: Divider { }
                                 if mode-index == 2: FormRow { label: "Unload after"; help: "With no requests for this long."; Field { text <=> unload-min; input-type: decimal; suffix: "minutes"; } }
-                                Divider { }
-                                FormRow { label: "Longest single request"; Field { text <=> session-min; input-type: decimal; suffix: "minutes"; } }
-                                Divider { }
-                                FormRow { label: "Wait while the GPU is busier than"; help: "Something else is using it (a game, your own model). Leave empty to skip this check."; Field { text <=> gpu-max; input-type: number; suffix: "%"; placeholder: "no check"; } }
+                                if sh-more && mode-index == 0: Divider { }
+                                if sh-more && mode-index == 0: FormRow { label: "Also wait for games and videos"; help: "Don't count as away while an app keeps the screen awake. Some background apps do this too, so sharing may rarely start."; Toggle { checked <=> strict-idle; } }
+                                if sh-more && mode-index == 0: Divider { }
+                                if sh-more && mode-index == 0: FormRow { label: "When you come back, keep taking requests for"; help: "0 stops new requests right away."; Field { text <=> keep-min; input-type: decimal; suffix: "minutes"; } }
+                                if sh-more && mode-index == 0: Divider { }
+                                if sh-more && mode-index == 0: FormRow { label: "Then let running requests finish for up to"; help: "After that they're cut and the model is unloaded."; Field { text <=> finish-s; input-type: number; suffix: "seconds"; } }
+                                if sh-more: Divider { }
+                                if sh-more: FormRow { label: "Longest single request"; Field { text <=> session-min; input-type: decimal; suffix: "minutes"; } }
+                                if sh-more: Divider { }
+                                if sh-more: FormRow { label: "Wait while the GPU is busier than"; help: "Something else is using it (a game, your own model). Leave empty to skip this check."; Field { text <=> gpu-max; input-type: number; suffix: "%"; placeholder: "no check"; } }
+                                if sh-more: Divider { }
+                                if sh-more: VerticalLayout {
+                                    padding-top: 10px;
+                                    padding-bottom: 4px;
+                                    spacing: 8px;
+                                    Text { text: "When you expect to be free"; color: Theme.text; font-size: Theme.t-base; font-weight: 500; }
+                                    Muted { text: "Optional. Friends see this next to how often you really were available."; }
+                                    SchedEditor {
+                                        rows: schedule;
+                                        empty: "";
+                                        edit(r, f, v) => { edit-window(0, r, f, v); }
+                                        add => { add-window(0); }
+                                        remove(r) => { remove-window(0, r); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-top: 10px;
+                                    spacing: 8px;
+                                    Button { kind: 2; small: true; has-icon: true; icon: sh-more ? @image-url("assets/icons/chevron-down.svg") : @image-url("assets/icons/chevron-right.svg"); text: sh-more ? "Fewer options" : "More options"; clicked => { sh-more = !sh-more; } }
+                                    Rectangle { }
+                                    Button { text: "Save"; kind: 1; clicked => { save-sharing(); } }
+                                }
                             }
                         }
                     }
-                    VerticalLayout {
-                        spacing: 8px;
-                        SectionTitle { text: "When you expect to be free"; }
-                        Muted { text: "Friends see this next to how often you really were available."; }
-                        SchedEditor {
-                            rows: schedule;
-                            empty: "No expected times set.";
-                            edit(r, f, v) => { edit-window(0, r, f, v); }
-                            add => { add-window(0); }
-                            remove(r) => { remove-window(0, r); }
-                        }
-                    }
-                    HorizontalLayout { alignment: end; Button { text: "Save"; kind: 1; clicked => { save-sharing(); } } }
                 }
             }
 

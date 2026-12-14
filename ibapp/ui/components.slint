@@ -198,6 +198,19 @@ export component Field inherits Rectangle {
         Rectangle {
             clip: true;
             input := TextInput {
+                // Scrolls sideways to keep the cursor in view (like Slint's own LineEdit).
+                property <length> computed-x;
+                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
+                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                height: parent.height;
+                single-line: true;
+                cursor-position-changed(pos) => {
+                    if (pos.x + self.computed-x < 0px) {
+                        self.computed-x = -pos.x;
+                    } else if (pos.x + self.computed-x > parent.width - self.text-cursor-width) {
+                        self.computed-x = parent.width - pos.x - self.text-cursor-width;
+                    }
+                }
                 text <=> root.text;
                 input-type: root.input-type;
                 read-only: root.read-only;
@@ -241,9 +254,26 @@ export component TextArea inherits Rectangle {
     border-color: input.has-focus ? Theme.accent : Theme.border-strong;
     min-height: 64px;
     clip: true;
-    VerticalLayout {
-        padding: 10px;
+    // Grows with the text up to a limit, then scrolls to keep the cursor in view.
+    max-height: 200px;
+    preferred-height: min(200px, input.preferred-height + 20px);
+    Rectangle {
+        x: 10px; y: 10px;
+        width: parent.width - 20px;
+        height: parent.height - 20px;
+        clip: true;
         input := TextInput {
+            property <length> computed-y;
+            y: min(0px, max(parent.height - self.height, self.computed-y));
+            width: parent.width;
+            height: max(parent.height, self.preferred-height);
+            cursor-position-changed(pos) => {
+                if (pos.y + self.computed-y < 0px) {
+                    self.computed-y = -pos.y;
+                } else if (pos.y + self.font-size * 1.5 + self.computed-y > parent.height) {
+                    self.computed-y = parent.height - pos.y - self.font-size * 1.5;
+                }
+            }
             text <=> root.text;
             single-line: false;
             wrap: word-wrap;
