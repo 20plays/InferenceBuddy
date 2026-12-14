@@ -36,7 +36,10 @@ const INFO_TTL: Duration = Duration::from_secs(10);
 pub struct ClientState {
     pub endpoint: Endpoint,
     pub friends: crate::friends::FriendBook,
-    pub conns: Arc<Mutex<HashMap<EndpointId, Connection>>>,
+    /// One slot per friend, so dialing an offline friend never blocks the others.
+    pub conns: Arc<Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>>,
+    /// Friends that failed to connect: don't retry before the instant; backoff doubles.
+    pub backoff: Arc<std::sync::Mutex<HashMap<EndpointId, (Instant, Duration)>>>,
     pub info_cache: Arc<Mutex<HashMap<EndpointId, (Instant, Option<Info>)>>>,
     pub owner: Arc<OwnerShared>,
     /// Only with --force-idle: lets tests flip the idle signal.
@@ -191,6 +194,20 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 info!(friend = %friend.name, "no longer available, trying next");
                 s.info_cache.lock().await.remove(id);
             }
+            Ok((rh, _)) if rh.ib_error.is_some() => {
+                let reason = rh.ib_error.unwrap_or_default();
+                let msg = match reason.as_str() {
+                    "session_limit" => "the owner's session time limit was reached",
+                    "owner_returned" => "the machine's owner came back, so the session ended",
+                    "runtime_error" => "the model on the owner's machine failed",
+                    "path_not_allowed" => "that API path isn't shared",
+                    _ => "the owner's machine refused the request",
+                };
+                info!(friend = %friend.name, %reason, "request ended by owner");
+                let status = StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return (status, Json(serde_json::json!({"error": {"message": msg, "type": "inferencebuddy", "code": reason}})))
+                    .into_response();
+            }
             Ok((rh, recv)) => {
                 info!(friend = %friend.name, status = rh.status, "forwarding response");
                 let mut resp = Response::builder()
@@ -213,18 +230,41 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     err(StatusCode::SERVICE_UNAVAILABLE, "no friend's machine is available right now")
 }
 
+const DIAL_TIMEOUT: Duration = Duration::from_secs(6);
+const BACKOFF_MIN: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_secs(300);
+
 async fn connection(s: &ClientState, id: EndpointId) -> Result<Connection> {
-    let mut conns = s.conns.lock().await;
-    if let Some(c) = conns.get(&id)
+    if let Some((until, _)) = s.backoff.lock().unwrap().get(&id)
+        && Instant::now() < *until
+    {
+        bail!("unreachable recently, retrying later");
+    }
+    let slot = s.conns.lock().await.entry(id).or_default().clone();
+    let mut slot = slot.lock().await;
+    if let Some(c) = slot.as_ref()
         && c.close_reason().is_none()
     {
         return Ok(c.clone());
     }
-    let c = tokio::time::timeout(Duration::from_secs(15), s.endpoint.connect(id, proto::ALPN))
-        .await
-        .map_err(|_| anyhow!("connect timed out"))??;
-    conns.insert(id, c.clone());
-    Ok(c)
+    let dial = tokio::time::timeout(DIAL_TIMEOUT, s.endpoint.connect(id, proto::ALPN)).await;
+    match dial {
+        Ok(Ok(c)) => {
+            s.backoff.lock().unwrap().remove(&id);
+            *slot = Some(c.clone());
+            Ok(c)
+        }
+        failed => {
+            let mut b = s.backoff.lock().unwrap();
+            let next = b.get(&id).map_or(BACKOFF_MIN, |(_, d)| (*d * 2).min(BACKOFF_MAX));
+            b.insert(id, (Instant::now() + next, next));
+            *slot = None;
+            match failed {
+                Ok(Err(e)) => Err(e.into()),
+                _ => Err(anyhow!("connect timed out")),
+            }
+        }
+    }
 }
 
 async fn open_request(

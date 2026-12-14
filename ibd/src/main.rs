@@ -209,6 +209,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         friends,
         conns: Default::default(),
         info_cache: Default::default(),
+        backoff: Default::default(),
         owner: shared,
         idle_test: idle_test_tx.map(Arc::new),
     };

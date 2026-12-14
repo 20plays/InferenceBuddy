@@ -111,6 +111,12 @@ pub struct RuntimeProfile {
     /// the daemon only probes it and never starts or stops it.
     #[serde(default = "default_true")]
     pub manage: bool,
+    /// Managed profiles only: don't start while a process with one of these names is
+    /// running (e.g. the same server started by hand), to avoid loading the model twice.
+    #[serde(default)]
+    pub refuse_if_running: Vec<String>,
+    /// Managed profiles only: don't start unless this much VRAM is free (amdgpu).
+    pub vram_needed_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -179,6 +185,8 @@ listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
 # post_start = [{ method = "POST", path = "/v1/vram", body = '{"reserve_mib":2048}' }]
 # stop_timeout_s = 15
 # manage = true   # false = attach to a server you start yourself
+# refuse_if_running = ["rustingstrata"]   # don't load a second copy
+# vram_needed_mib = 12000                 # don't start without this much free VRAM
 "#;
 
 pub fn home_dir(arg: Option<PathBuf>) -> Result<PathBuf> {

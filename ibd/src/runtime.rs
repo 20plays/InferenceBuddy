@@ -85,6 +85,17 @@ impl Runtime {
                 self.endpoint()
             );
         }
+        for name in &self.profile.refuse_if_running {
+            if process_running(name) {
+                bail!("{name} is already running; not loading a second copy");
+            }
+        }
+        if let Some(need) = self.profile.vram_needed_mib
+            && let Some(free) = vram_free_mib()
+            && free < need
+        {
+            bail!("only {free} MiB VRAM free, profile needs {need} MiB");
+        }
         let Some((prog, args)) = self.profile.start.split_first() else {
             bail!("runtime {} has no start command", self.key);
         };
@@ -162,4 +173,26 @@ impl Runtime {
             }
         }
     }
+}
+
+/// Is a process with this name (as in /proc/<pid>/comm) running?
+fn process_running(name: &str) -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+    dir.flatten().any(|e| {
+        std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == name)
+    })
+}
+
+/// Free VRAM on the amdgpu card with the most free memory, if readable.
+fn vram_free_mib() -> Option<u64> {
+    let mut best = None;
+    for e in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+        let dev = e.path().join("device");
+        let read = |f: &str| std::fs::read_to_string(dev.join(f)).ok()?.trim().parse::<u64>().ok();
+        if let (Some(used), Some(total)) = (read("mem_info_vram_used"), read("mem_info_vram_total")) {
+            let free = total.saturating_sub(used) / (1024 * 1024);
+            best = Some(best.map_or(free, |b: u64| b.max(free)));
+        }
+    }
+    best
 }
