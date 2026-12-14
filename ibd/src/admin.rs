@@ -134,7 +134,7 @@ pub async fn ask(endpoint: &iroh::Endpoint, device: EndpointId, req: &Req) -> Re
     .context("that machine didn't answer in time")?
     .map_err(|e| {
         if format!("{e:#}").contains("not one of your machines") {
-            anyhow::anyhow!("that machine doesn't list this one as yours yet; wait a minute and try again")
+            anyhow::anyhow!("that machine doesn't count this one as one of yours. If you added it just now, wait a minute and try again")
         } else {
             e
         }

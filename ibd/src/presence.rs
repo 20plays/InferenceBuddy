@@ -73,14 +73,18 @@ impl PresenceBook {
         }
         // A daemon says "offline" as it shuts down: seen now, but not online.
         let at = if info.status == OFFLINE { Instant::now() - TTL } else { Instant::now() };
-        let seen = Seen { at, unix: crate::history::now(), info };
         let mut book = self.0.lock().unwrap();
+        // Only replies carry what we used there; keep the last one through plain pushes.
+        if info.your_usage.is_none() {
+            info.your_usage = book.get(&id).and_then(|s| s.info.your_usage);
+        }
+        let seen = Seen { at, unix: crate::history::now(), info };
         book.insert(id, seen);
         // Energy we used on this person's machines: each machine measured its own part.
         if let Some(p) = self.1.friends().peer(&id) {
             let wh: f64 = self.1.friends().devices_of(&p.key).iter()
                 .filter_map(|d| book.get(d)?.info.your_usage.map(|u| u.energy_wh))
-                .sum();
+                .fold(0.0, |a, b| a + b);
             drop(book);
             self.2.note_used_energy(&p.key, wh);
         }

@@ -414,6 +414,44 @@ fn machines_of(s: &ClientState, person: &str) -> (Vec<serde_json::Value>, Vec<In
     (rows, infos)
 }
 
+/// The last 7 days hour by hour, in this machine's time zone: for each day its name and 24
+/// cells, 0 nothing, 1 only expected free, 2 available, 3 available as expected. A weekly
+/// schedule repeats, so the next 7 days' expected spans, a week earlier, are the last 7's.
+fn availability_grid(available: &[crate::history::Span], expected_next: &[crate::history::Span]) -> Vec<serde_json::Value> {
+    use chrono::{Datelike, Duration as D, Local, TimeZone, Timelike};
+    let now = Local::now();
+    let overlap = |spans: &[crate::history::Span], shift: i64, from: i64, to: i64| -> i64 {
+        spans.iter().map(|x| ((x.to - shift).min(to) - (x.from - shift).max(from)).max(0)).sum()
+    };
+    let today = now.date_naive();
+    (0..7)
+        .rev()
+        .map(|back| {
+            let day = today - D::days(back);
+            let start = Local.from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap()).earliest().map_or(0, |t| t.timestamp());
+            let cells: Vec<i32> = (0..24)
+                .map(|h| {
+                    let (f, t) = (start + h * 3600, start + (h + 1) * 3600);
+                    if back == 0 && h > now.hour() as i64 {
+                        return -1; // still to come
+                    }
+                    // At least 5 minutes of the hour.
+                    let avail = overlap(available, 0, f, t) >= 300;
+                    let exp = overlap(expected_next, 7 * 86400, f, t) >= 300;
+                    match (avail, exp) {
+                        (true, true) => 3,
+                        (true, false) => 2,
+                        (false, true) => 1,
+                        _ => 0,
+                    }
+                })
+                .collect();
+            let label = if back == 0 { "Today".to_string() } else { day.weekday().to_string() };
+            serde_json::json!({"label": label, "cells": cells})
+        })
+        .collect()
+}
+
 /// GET /ib/person/{key}: everything we know about one person (or ourselves): their
 /// machines and specs, what they served and used overall, what they did with us, and
 /// when their machines were available.
@@ -472,6 +510,7 @@ async fn person_view(State(s): State<ClientState>, axum::extract::Path(key): axu
         "snoop": s.presence.snoops().about_person_detail(&key).into_iter()
             .map(|(at, via)| serde_json::json!({"at": at, "via": via}))
             .collect::<Vec<_>>(),
+        "grid": availability_grid(&spans(|i| &i.recent_available), &spans(|i| &i.expected_next)),
         "now": crate::history::now(),
     }))
     .into_response()
@@ -495,7 +534,9 @@ fn get_method() -> String {
 /// POST /ib/remote {device, method, path, body}: run an /ib/ request on another of our
 /// machines (see admin.rs for what's allowed). Answers with that machine's answer.
 async fn remote(State(s): State<ClientState>, Json(b): Json<RemoteBody>) -> Response {
-    let mine = s.friends.snapshot().into_iter().filter(|(p, _)| p.own);
+    // Debug builds can aim at a friend's machine, to test that it refuses.
+    let any = cfg!(debug_assertions) && std::env::var_os("IBD_TEST_REMOTE_ANY").is_some();
+    let mine = s.friends.snapshot().into_iter().filter(|(p, _)| p.own || any);
     let Some((_, id)) = mine.into_iter().find(|(p, id)| id.to_string() == b.device || p.device == b.device) else {
         return err(StatusCode::NOT_FOUND, "that isn't one of your machines");
     };

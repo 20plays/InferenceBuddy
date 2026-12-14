@@ -549,6 +549,9 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
             }
         }
     }
+    if doc.get("profile").is_none() {
+        doc.insert("profile", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
     doc["profile"]["name"] = value(s.name.trim());
     let o = &mut doc["owner"];
     o["enabled"] = value(s.enabled);
@@ -579,6 +582,9 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
 /// Set the name you go by (profile.name), keeping the rest of the file.
 pub fn set_name(home: &Path, name: &str) -> Result<Config> {
     let mut doc = read_doc(home)?;
+    if doc.get("profile").is_none() {
+        doc.insert("profile", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
     doc["profile"]["name"] = toml_edit::value(name.trim());
     write_doc(home, &doc)
 }

@@ -12,8 +12,13 @@ export struct FriendRow {
     machines: string, groups: string, direct: bool, used: string, warning: string, cap-kwh: string, cap-tokens: string,
 }
 export struct MemberRow { person: string, name: string, initials: string, hue: int, online: bool, you: bool }
-export struct GroupRow { id: string, name: string, code: string, members: [MemberRow], count: string }
-export struct MachineRow { name: string, state: int, state-text: string, this-machine: bool }
+export struct GroupRow { id: string, name: string, code: string, members: [MemberRow], count: string, online: string, tokens: string, energy: string }
+// One machine with what it runs, how fast, what it served and what it is.
+export struct MachineStat { name: string, state: int, state-text: string, models: string, speed: string, ttft: string, served: string, specs: string, this-machine: bool }
+export struct GMember { person: string, name: string, initials: string, hue: int, you: bool, online: bool, served: string, machines: [MachineStat] }
+// A day of availability: 24 cells, -1 later today, 0 none, 1 expected only, 2 available, 3 available as expected.
+export struct HourRow { label: string, cells: [int] }
+export struct MachineRow { id: string, name: string, state: int, state-text: string, this-machine: bool, specs: string, online: bool }
 export struct UsageRow { name: string, initials: string, hue: int, requests: string, tokens: string, speed: string, first: string, energy: string }
 export struct DayBar { label: string, frac: float, value: string, today: bool }
 export struct WinRow { days: int, from: string, to: string }
@@ -129,6 +134,77 @@ component UsageTable inherits VerticalLayout {
     }
 }
 
+// A figure with a label and a note, for detail pages.
+component Stat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <string> note;
+    spacing: 4px;
+    padding: 16px;
+    padding-left: 18px;
+    horizontal-stretch: 1;
+    Faint { text: label; }
+    Text { text: value; color: Theme.text; font-size: Theme.t-xl; font-weight: 600; letter-spacing: -0.3px; }
+    if note != "": Faint { text: note; overflow: elide; }
+}
+
+// Back to a list.
+component BackLink inherits HorizontalLayout {
+    in property <string> text;
+    callback clicked;
+    alignment: start;
+    Rectangle {
+        height: 26px;
+        width: bl.preferred-width + 12px;
+        border-radius: Theme.r-sm;
+        background: bta.has-hover ? Theme.hover : transparent;
+        bl := HorizontalLayout {
+            x: 4px;
+            spacing: 6px;
+            VerticalLayout { alignment: center; Icon { source: @image-url("assets/icons/arrow-left.svg"); width: 14px; height: 14px; } }
+            Text { text: root.text; color: Theme.text-2; font-size: Theme.t-sm; font-weight: 500; vertical-alignment: center; }
+        }
+        bta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    }
+}
+
+// One machine: status, models, speed and specs.
+component MachineLine inherits HorizontalLayout {
+    in property <MachineStat> m;
+    height: 58px;
+    padding-left: 16px;
+    padding-right: 16px;
+    spacing: 12px;
+    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/server.svg"); tint: m.state == 3 ? Theme.accent : Theme.text-2; } }
+    VerticalLayout {
+        alignment: center;
+        min-width: 250px;
+        horizontal-stretch: 1;
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: m.name; font-weight: 500; overflow: elide; horizontal-stretch: 0; }
+            if m.this-machine: VerticalLayout { alignment: center; Badge { text: "This machine"; tone: 0; } }
+            Rectangle { }
+        }
+        Faint { text: m.specs; overflow: elide; }
+    }
+    VerticalLayout {
+        alignment: center;
+        width: 200px;
+        spacing: 2px;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout { alignment: center; Dot { state: m.state; } }
+            Muted { text: m.state-text; overflow: elide; wrap: no-wrap; }
+        }
+        Faint { text: m.models; overflow: elide; }
+    }
+    VerticalLayout { alignment: center; width: 72px; Num { text: m.speed; horizontal-alignment: right; } Faint { text: "speed"; horizontal-alignment: right; } }
+    VerticalLayout { alignment: center; width: 64px; Num { text: m.ttft; horizontal-alignment: right; } Faint { text: "1st token"; horizontal-alignment: right; } }
+    VerticalLayout { alignment: center; width: 84px; Num { text: m.served; horizontal-alignment: right; } Faint { text: "served"; horizontal-alignment: right; } }
+}
+
 // Page heading with a description.
 component Heading inherits VerticalLayout {
     in property <string> title;
@@ -150,7 +226,7 @@ export component AppWindow inherits Window {
     default-font-size: 13px;
 
     // ---- shell
-    in-out property <int> page: 0; // 0 home, 1 chat, 2 people, 3 machines, 4 usage, 5 model, 6 settings, 9 welcome
+    in-out property <int> page: 0; // 0 home, 1 chat, 2 people, 3 machines, 4 usage, 5 model, 6 settings, 7 a group, 8 a person, 9 welcome, 10 add a machine
     in property <int> conn: 0; // 0 starting, 1 connected, 2 failed
     in property <string> conn-detail;
     in property <string> conn-log;
@@ -187,10 +263,61 @@ export component AppWindow inherits Window {
     in-out property <string> open-friend;
     in-out property <string> pending-remove;
 
+    // ---- a group
+    in property <string> gd-id;
+    in property <string> gd-name;
+    in property <string> gd-code;
+    in property <string> gd-count;
+    in property <string> gd-tokens;
+    in property <string> gd-energy;
+    in property <string> gd-replies;
+    in property <string> gd-sharing;
+    in property <[GMember]> gd-members;
+    in-out property <bool> gd-share-open;
+
+    // ---- a person
+    in property <bool> pd-loaded;
+    in property <string> pd-key;
+    in property <string> pd-name;
+    in property <string> pd-sub;
+    in-out property <string> pd-nickname;
+    in property <string> pd-initials;
+    in property <int> pd-hue;
+    in property <bool> pd-you;
+    in property <bool> pd-direct;
+    in property <string> pd-groups;
+    in property <int> pd-state;
+    in property <string> pd-state-text;
+    in property <string> pd-served;
+    in property <string> pd-served-note;
+    in property <string> pd-used;
+    in property <string> pd-used-note;
+    in property <string> pd-avail;
+    in property <string> pd-avail-note;
+    in property <string> pd-reliab;
+    in property <string> pd-reliab-note;
+    in property <string> pd-here;
+    in property <string> pd-here-note;
+    in property <string> pd-there;
+    in property <string> pd-there-note;
+    in property <[HourRow]> pd-grid;
+    in property <[MachineStat]> pd-machines;
+    in property <string> pd-schedule;
+    in property <string> pd-cap-kwh;
+    in property <string> pd-cap-tokens;
+    in property <string> pd-warning;
+
     // ---- machines
     in property <[MachineRow]> machines;
     in property <bool> first-machine;
+    in property <string> first-machine-name;
     in property <string> link-code;
+    // Changing another of your machines from here (Model & schedule, Settings).
+    in property <string> target-name;
+    // Adding a machine: 0 what kind, 1 install, 2 code and wait, 3 joined.
+    in-out property <int> wz-step;
+    in-out property <int> wz-kind;
+    in property <string> wz-new;
 
     // ---- usage
     in property <string> usage-summary;
@@ -264,10 +391,17 @@ export component AppWindow inherits Window {
     callback navigate(int);
     callback toggle-pause();
     callback copy(string);
-    callback invite(string);
-    callback join(string, string);
+    callback invite();
+    callback join(string);
     callback remove-friend(string);
     callback set-cap(string, string, string);
+    callback set-nickname(string, string);
+    callback open-group(string);
+    callback open-person(string);
+    callback configure(string, string); // machine id, name
+    callback configure-local();
+    callback wizard-code();
+    callback join-own(string);
     callback create-group(string);
     callback group-new-code(string);
     callback group-leave(string);
@@ -320,13 +454,14 @@ export component AppWindow inherits Window {
                 }
                 NavItem { text: "Home"; icon: @image-url("assets/icons/house.svg"); active: page == 0; clicked => { navigate(0); } }
                 NavItem { text: "Chat"; icon: @image-url("assets/icons/message-circle.svg"); active: page == 1; clicked => { navigate(1); } }
-                NavItem { text: "People"; icon: @image-url("assets/icons/users.svg"); active: page == 2; clicked => { navigate(2); } }
-                NavItem { text: "Your machines"; icon: @image-url("assets/icons/server.svg"); active: page == 3; clicked => { navigate(3); } }
+                NavItem { text: "People"; icon: @image-url("assets/icons/users.svg"); active: page == 2 || page == 7 || page == 8; clicked => { navigate(2); } }
+                NavItem { text: "Your machines"; icon: @image-url("assets/icons/server.svg"); active: page == 3 || page == 10; clicked => { navigate(3); } }
                 NavItem { text: "Usage"; icon: @image-url("assets/icons/chart-column.svg"); active: page == 4; clicked => { navigate(4); } }
                 Rectangle { height: 14px; }
                 Text { text: "Sharing"; color: Theme.text-3; font-size: Theme.t-xs; font-weight: 600; height: 24px; x: 10px; vertical-alignment: center; }
                 NavItem { text: "Model & schedule"; icon: @image-url("assets/icons/cpu.svg"); active: page == 5; badge: sharing-state == 0 ? "Set up" : ""; clicked => { navigate(5); } }
                 NavItem { text: "Settings"; icon: @image-url("assets/icons/settings.svg"); active: page == 6; clicked => { navigate(6); } }
+                if target-name != "": Text { text: "Changing " + target-name; color: Theme.accent; font-size: Theme.t-xs; height: 20px; x: 10px; vertical-alignment: center; overflow: elide; }
                 Rectangle { vertical-stretch: 1; }
                 // Live sharing state, with pause.
                 Panel {
@@ -435,6 +570,17 @@ export component AppWindow inherits Window {
                             Button { text: "Share this machine too"; kind: 1; enabled: w-name != ""; has-icon: true; icon: @image-url("assets/icons/zap.svg"); clicked => { finish-welcome(w-name, true); } }
                             Button { text: "Only use friends' machines for now"; enabled: w-name != ""; clicked => { finish-welcome(w-name, false); } }
                             Faint { text: "You can change this any time under Model & schedule."; horizontal-alignment: center; }
+                        }
+                        Divider { }
+                        VerticalLayout {
+                            spacing: 8px;
+                            Label { text: "This is another of my machines"; font-weight: 500; }
+                            Muted { text: "Already use InferenceBuddy on another computer? There, open Your machines → Add a machine, and paste the code it gives you here."; wrap: word-wrap; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                oc := Field { placeholder: "Paste the machine code"; mono: true; }
+                                Button { text: "Join"; enabled: oc.text != ""; clicked => { join-own(oc.text); } }
+                            }
                         }
                     }
                 }
@@ -624,12 +770,8 @@ export component AppWindow inherits Window {
                                 padding: 16px;
                                 spacing: 10px;
                                 SectionTitle { text: "Invite a friend"; }
-                                Muted { text: "A one-time code that works for 24 hours. Send it in any chat."; }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    inv := Field { placeholder: "What you'll call them"; accepted => { if (self.text != "") { invite(self.text); } } }
-                                    Button { text: "Make code"; kind: 1; enabled: inv.text != ""; clicked => { invite(inv.text); } }
-                                }
+                                Muted { text: "A one-time code that works for 24 hours. Send it in any chat; they show up under the name they chose."; wrap: word-wrap; }
+                                if invite-code == "": HorizontalLayout { alignment: start; Button { text: "Make an invite code"; kind: 1; has-icon: true; icon: @image-url("assets/icons/user-plus.svg"); clicked => { invite(); } } }
                                 if invite-code != "": CodeBox { code: invite-code; copy(c) => { copy(c); } }
                             }
                         }
@@ -642,11 +784,9 @@ export component AppWindow inherits Window {
                                 Muted { text: "Paste a friend invite or a group code someone sent you."; }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    jc := Field { placeholder: "Paste the code"; mono: true; }
-                                    jn := Field { width: 130px; placeholder: "Their name"; }
-                                    Button { text: "Join"; kind: 1; enabled: jc.text != ""; clicked => { join(jc.text, jn.text); jc.text = ""; jn.text = ""; } }
+                                    jc := Field { placeholder: "Paste the code"; mono: true; accepted => { if (self.text != "") { join(self.text); self.text = ""; } } }
+                                    Button { text: "Join"; kind: 1; enabled: jc.text != ""; clicked => { join(jc.text); jc.text = ""; } }
                                 }
-                                Faint { text: "Their name is only needed for a friend invite."; }
                             }
                         }
                     }
@@ -662,51 +802,54 @@ export component AppWindow inherits Window {
                             Button { text: "Create group"; has-icon: true; icon: @image-url("assets/icons/plus.svg"); enabled: gname.text != ""; clicked => { create-group(gname.text); gname.text = ""; } }
                         }
                         if groups.length == 0: Faint { text: "No groups yet. Make one for your friend circle and post its code in your group chat: everyone who joins becomes friends with everyone else."; wrap: word-wrap; }
-                        for g in groups: Panel {
+                        if groups.length > 0: Panel {
                             VerticalLayout {
-                                padding: 16px;
-                                spacing: 12px;
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/users.svg"); tint: Theme.accent; } }
-                                    Label { text: g.name; font-weight: 600; font-size: Theme.t-md; horizontal-stretch: 0; }
-                                    Faint { text: g.count; }
-                                    Rectangle { }
-                                    Button { text: "New code"; small: true; kind: 2; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { group-new-code(g.id); } }
-                                    Button {
-                                        text: pending-remove == "leave:" + g.id ? "Really leave?" : "Leave";
-                                        small: true; kind: 3;
-                                        clicked => { if (pending-remove == "leave:" + g.id) { pending-remove = ""; group-leave(g.id); } else { pending-remove = "leave:" + g.id; } }
-                                    }
-                                }
-                                CodeBox { code: g.code; copy(c) => { copy(c); } }
-                                Faint { text: "Anyone in the group can share this code. It keeps working until someone makes a new one. Click a person to remove them."; wrap: word-wrap; }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: start;
-                                    for m in g.members: Rectangle {
-                                        height: 30px;
-                                        width: mrow.preferred-width + 20px;
-                                        border-radius: 15px;
-                                        background: mta.has-hover && !m.you ? Theme.hover : Theme.sunken;
-                                        border-width: 1px;
-                                        border-color: pending-remove == "member:" + g.id + m.person ? Theme.bad : Theme.border;
-                                        mrow := HorizontalLayout {
-                                            x: 4px;
-                                            width: parent.width - 16px;
-                                            spacing: 6px;
-                                            VerticalLayout { alignment: center; Avatar { initials: m.initials; hue: m.hue; size: 22px; } }
-                                            Text { text: m.you ? m.name + " (you)" : m.name; color: Theme.text; font-size: Theme.t-sm; vertical-alignment: center; }
-                                            VerticalLayout { alignment: center; width: 8px; Dot { state: m.you || m.online ? 3 : 0; } }
-                                            if pending-remove == "member:" + g.id + m.person: Text { text: "Remove?"; color: Theme.bad; font-size: Theme.t-sm; font-weight: 600; vertical-alignment: center; }
-                                        }
-                                        mta := TouchArea {
-                                            enabled: !m.you;
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                if (pending-remove == "member:" + g.id + m.person) { pending-remove = ""; group-remove(g.id, m.person); }
-                                                else { pending-remove = "member:" + g.id + m.person; }
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                for g[i] in groups: VerticalLayout {
+                                    if i > 0: Divider { }
+                                    RowArea {
+                                        height: 60px;
+                                        clicked => { open-group(g.id); }
+                                        HorizontalLayout {
+                                            padding-left: 16px;
+                                            padding-right: 12px;
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 0;
+                                                Rectangle {
+                                                    width: 32px; height: 32px;
+                                                    border-radius: Theme.r-md;
+                                                    background: Theme.accent-soft;
+                                                    Icon { source: @image-url("assets/icons/users.svg"); tint: Theme.accent; }
+                                                }
                                             }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                width: 230px;
+                                                spacing: 2px;
+                                                Label { text: g.name; font-weight: 600; overflow: elide; }
+                                                Faint { text: g.count + " · " + g.online; overflow: elide; }
+                                            }
+                                            // Overlapping faces of the first members.
+                                            HorizontalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: -6px;
+                                                alignment: start;
+                                                for m[k] in g.members: VerticalLayout {
+                                                    alignment: center;
+                                                    if k < 6: Rectangle {
+                                                        width: 28px; height: 28px;
+                                                        border-radius: 14px;
+                                                        background: Theme.raised;
+                                                        Avatar { initials: m.initials; hue: m.hue; size: 24px; }
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout { alignment: center; width: 110px; Num { text: g.tokens; horizontal-alignment: right; } Faint { text: "tokens"; horizontal-alignment: right; } }
+                                            VerticalLayout { alignment: center; width: 90px; Num { text: g.energy; horizontal-alignment: right; } Faint { text: "energy"; horizontal-alignment: right; } }
+                                            VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/chevron-right.svg"); } }
                                         }
                                     }
                                 }
@@ -727,7 +870,7 @@ export component AppWindow inherits Window {
                                     if i > 0: Divider { }
                                     RowArea {
                                         height: 56px;
-                                        clicked => { open-friend = open-friend == f.name ? "" : f.name; }
+                                        clicked => { open-person(f.key); }
                                         HorizontalLayout {
                                             padding-left: 16px;
                                             padding-right: 12px;
@@ -736,7 +879,7 @@ export component AppWindow inherits Window {
                                             VerticalLayout {
                                                 alignment: center;
                                                 width: 200px;
-                                                Label { text: f.name; font-weight: 600; }
+                                                Label { text: f.name; font-weight: 600; overflow: elide; }
                                                 Faint { text: f.machines; overflow: elide; }
                                             }
                                             HorizontalLayout {
@@ -748,29 +891,252 @@ export component AppWindow inherits Window {
                                             Muted { text: f.used; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
                                             if f.groups != "": VerticalLayout { alignment: center; Badge { text: f.groups; tone: 1; } }
                                             if f.warning != "": VerticalLayout { alignment: center; Badge { text: "Snooping reported"; tone: 4; } }
-                                            VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/chevron-right.svg"); transform-rotation: open-friend == f.name ? 90deg : 0deg; animate transform-rotation { duration: 120ms; } } }
+                                            VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/chevron-right.svg"); } }
                                         }
                                     }
-                                    if open-friend == f.name: VerticalLayout {
-                                        padding: 16px;
-                                        padding-top: 4px;
-                                        padding-left: 56px;
-                                        spacing: 10px;
-                                        if f.warning != "": Notice { text: f.warning; tone: 4; }
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            Muted { text: "Their daily limit on your machine"; horizontal-stretch: 0; wrap: no-wrap; }
-                                            ck := Field { width: 110px; text: f.cap-kwh; placeholder: "default"; suffix: "kWh"; input-type: decimal; }
-                                            ct := Field { width: 130px; text: f.cap-tokens; placeholder: "default"; suffix: "tokens"; input-type: number; }
-                                            Button { text: "Save limit"; small: true; clicked => { set-cap(f.name, ck.text, ct.text); } }
-                                            Rectangle { }
-                                            if f.groups == "" || f.direct: Button {
-                                                text: pending-remove == "friend:" + f.name ? "Really remove?" : "Remove friend";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- a group
+            if conn == 1 && page == 7: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 20px;
+                    spacing: 24px;
+                    alignment: start;
+                    BackLink { text: "People"; clicked => { navigate(2); } }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Heading { title: gd-name; sub: gd-count; }
+                        VerticalLayout {
+                            alignment: start;
+                            horizontal-stretch: 0;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Button { text: gd-share-open ? "Hide code" : "Invite people"; kind: gd-share-open ? 0 : 1; has-icon: true; icon: @image-url("assets/icons/user-plus.svg"); clicked => { gd-share-open = !gd-share-open; } }
+                                Button {
+                                    text: pending-remove == "leave:" + gd-id ? "Really leave?" : "Leave";
+                                    kind: 3;
+                                    has-icon: true; icon: @image-url("assets/icons/log-out.svg");
+                                    clicked => { if (pending-remove == "leave:" + gd-id) { pending-remove = ""; group-leave(gd-id); navigate(2); } else { pending-remove = "leave:" + gd-id; } }
+                                }
+                            }
+                        }
+                    }
+                    if gd-share-open: Panel {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                SectionTitle { text: "Group code"; }
+                                Rectangle { }
+                                Button { text: "Make a new code"; small: true; kind: 2; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { group-new-code(gd-id); } }
+                            }
+                            CodeBox { code: gd-code; copy(c) => { copy(c); } }
+                            Faint { text: "Anyone with this code can join, and everyone in the group can share it. A new code stops the old one working."; wrap: word-wrap; }
+                        }
+                    }
+                    Panel {
+                        HorizontalLayout {
+                            Stat { label: "Tokens in this group"; value: gd-tokens; note: "members on each other's machines"; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Stat { label: "Energy used"; value: gd-energy; note: "measured on the machines that served"; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Stat { label: "Replies"; value: gd-replies; note: ""; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Stat { label: "Sharing now"; value: gd-sharing; note: ""; }
+                        }
+                    }
+                    Faint { text: "Totals count everything current members ran on each other's machines, including from before the group started."; wrap: word-wrap; }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Members"; }
+                        for m in gd-members: Panel {
+                            VerticalLayout {
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                RowArea {
+                                    height: 52px;
+                                    clicked => { open-person(m.person); }
+                                    HorizontalLayout {
+                                        padding-left: 16px;
+                                        padding-right: 12px;
+                                        spacing: 12px;
+                                        VerticalLayout { alignment: center; horizontal-stretch: 0; Avatar { initials: m.initials; hue: m.hue; } }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Label { text: m.you ? m.name + " (you)" : m.name; font-weight: 600; horizontal-stretch: 0; }
+                                                VerticalLayout { alignment: center; Dot { state: m.online ? 3 : 0; } }
+                                                Rectangle { }
+                                            }
+                                            Faint { text: m.served; }
+                                        }
+                                        if !m.you: VerticalLayout {
+                                            alignment: center;
+                                            Button {
+                                                text: pending-remove == "member:" + gd-id + m.person ? "Really remove?" : "Remove";
                                                 small: true; kind: 3;
-                                                clicked => { if (pending-remove == "friend:" + f.name) { pending-remove = ""; remove-friend(f.name); } else { pending-remove = "friend:" + f.name; } }
+                                                clicked => { if (pending-remove == "member:" + gd-id + m.person) { pending-remove = ""; group-remove(gd-id, m.person); } else { pending-remove = "member:" + gd-id + m.person; } }
                                             }
                                         }
-                                        if f.groups != "": Faint { text: "You're in a group together, so they stay a friend while you share it. To part ways, remove them from the group."; wrap: word-wrap; }
+                                        VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/chevron-right.svg"); } }
+                                    }
+                                }
+                                for x in m.machines: VerticalLayout {
+                                    Divider { }
+                                    MachineLine { m: x; }
+                                }
+                                if m.machines.length == 0: VerticalLayout {
+                                    Divider { }
+                                    HorizontalLayout { padding: 16px; Faint { text: "Their machines aren't known yet."; } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- a person
+            if conn == 1 && page == 8: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 20px;
+                    spacing: 24px;
+                    alignment: start;
+                    BackLink { text: "People"; clicked => { navigate(2); } }
+                    if !pd-loaded: Faint { text: "Loading…"; }
+                    if pd-loaded: HorizontalLayout {
+                        spacing: 16px;
+                        VerticalLayout { alignment: center; horizontal-stretch: 0; Avatar { initials: pd-initials; hue: pd-hue; size: 52px; } }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 4px;
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                PageTitle { text: pd-name; horizontal-stretch: 0; }
+                                if pd-groups != "": VerticalLayout { alignment: center; Badge { text: pd-groups; tone: 1; } }
+                                Rectangle { }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout { alignment: center; horizontal-stretch: 0; Dot { state: pd-state; } }
+                                Muted { text: pd-state-text + (pd-sub != "" ? " · " + pd-sub : ""); overflow: elide; }
+                            }
+                        }
+                    }
+                    if pd-loaded && pd-warning != "": Notice { text: pd-warning; tone: 4; }
+                    if pd-loaded: Panel {
+                        HorizontalLayout {
+                            Stat { label: pd-you ? "You served friends" : "Served to friends"; value: pd-served; note: pd-served-note; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Stat { label: pd-you ? "You used on friends'" : "Used on friends'"; value: pd-used; note: pd-used-note; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Stat { label: "Available, last 7 days"; value: pd-avail; note: pd-avail-note; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Stat { label: "Kept to schedule"; value: pd-reliab; note: pd-reliab-note; }
+                        }
+                    }
+                    if pd-loaded && !pd-you: Panel {
+                        HorizontalLayout {
+                            Stat { label: "They used on your machines"; value: pd-here; note: pd-here-note; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Stat { label: "You used on theirs"; value: pd-there; note: pd-there-note; }
+                        }
+                    }
+                    if pd-loaded: VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            SectionTitle { text: pd-you ? "When your machines were available" : "When their machines were available"; }
+                            Rectangle { }
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 14px;
+                                HorizontalLayout { spacing: 6px; VerticalLayout { alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 2px; background: Theme.accent; } } Faint { text: "Available"; } }
+                                HorizontalLayout { spacing: 6px; VerticalLayout { alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 2px; background: Theme.sunken; border-width: 1px; border-color: Theme.accent.with-alpha(0.6); } } Faint { text: "Expected free"; } }
+                            }
+                        }
+                        Panel {
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 4px;
+                                for d in pd-grid: HorizontalLayout {
+                                    height: 18px;
+                                    spacing: 2px;
+                                    Faint { text: d.label; width: 52px; vertical-alignment: center; }
+                                    for c in d.cells: Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 2px;
+                                        background: c >= 2 ? Theme.accent : c == -1 ? transparent : Theme.sunken;
+                                        opacity: c == 2 ? 0.55 : 1;
+                                        border-width: c == 1 || c == 3 ? 1px : 0px;
+                                        border-color: c == 3 ? Theme.accent : Theme.accent.with-alpha(0.6);
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 54px;
+                                    Faint { text: "0:00"; font-size: Theme.t-xs; horizontal-stretch: 1; }
+                                    Faint { text: "6:00"; font-size: Theme.t-xs; horizontal-stretch: 1; }
+                                    Faint { text: "12:00"; font-size: Theme.t-xs; horizontal-stretch: 1; }
+                                    Faint { text: "18:00"; font-size: Theme.t-xs; horizontal-stretch: 1; }
+                                }
+                            }
+                        }
+                        Faint { text: pd-schedule; wrap: word-wrap; }
+                    }
+                    if pd-loaded: VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: pd-you ? "Your machines" : "Their machines"; }
+                        if pd-machines.length == 0: Faint { text: "Not known yet: they show up once one of their machines has been in touch."; }
+                        if pd-machines.length > 0: Panel {
+                            VerticalLayout {
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                for x[i] in pd-machines: VerticalLayout {
+                                    if i > 0: Divider { }
+                                    MachineLine { m: x; }
+                                }
+                            }
+                        }
+                    }
+                    if pd-loaded && !pd-you: VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Your settings for them"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow {
+                                    label: "Nickname";
+                                    help: "Only you see it. Leave it empty to use the name they chose.";
+                                    control-width: 360px;
+                                    nk := Field { text: pd-nickname; placeholder: "No nickname"; accepted => { set-nickname(pd-key, self.text); } }
+                                    Button { text: "Save"; small: true; clicked => { set-nickname(pd-key, nk.text); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Daily limit on your machine";
+                                    help: "Empty uses your default for everyone (Settings).";
+                                    control-width: 360px;
+                                    ck := Field { width: 110px; text: pd-cap-kwh; placeholder: "default"; suffix: "kWh"; input-type: decimal; }
+                                    ct := Field { width: 130px; text: pd-cap-tokens; placeholder: "default"; suffix: "tokens"; input-type: number; }
+                                    Button { text: "Save"; small: true; clicked => { set-cap(pd-key, ck.text, ct.text); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Remove friend";
+                                    help: pd-direct || pd-groups == "" ? "From all your machines. You can invite them again later." : "You're in a group together, so they stay a friend while you share it. Remove them from the group instead.";
+                                    control-width: 360px;
+                                    if pd-direct || pd-groups == "": Button {
+                                        text: pending-remove == "friend:" + pd-key ? "Really remove?" : "Remove";
+                                        small: true; kind: 3;
+                                        clicked => { if (pending-remove == "friend:" + pd-key) { pending-remove = ""; remove-friend(pd-key); navigate(2); } else { pending-remove = "friend:" + pd-key; } }
                                     }
                                 }
                             }
@@ -786,7 +1152,15 @@ export component AppWindow inherits Window {
                     padding-top: 28px;
                     spacing: 28px;
                     alignment: start;
-                    Heading { title: "Your machines"; sub: "Your machines use each other freely, with no limits, and they're tried before friends' machines."; }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Heading { title: "Your machines"; sub: "Your machines use each other freely, with no limits, and they're tried before friends' machines. Set up any of them from here."; }
+                        VerticalLayout {
+                            alignment: start;
+                            horizontal-stretch: 0;
+                            Button { text: "Add a machine"; kind: 1; has-icon: true; icon: @image-url("assets/icons/plus.svg"); clicked => { wz-step = 0; navigate(10); } }
+                        }
+                    }
                     Panel {
                         VerticalLayout {
                             padding-top: 4px;
@@ -794,22 +1168,38 @@ export component AppWindow inherits Window {
                             for m[i] in machines: VerticalLayout {
                                 if i > 0: Divider { }
                                 HorizontalLayout {
-                                    height: 52px;
+                                    height: 60px;
                                     padding-left: 16px;
                                     padding-right: 12px;
                                     spacing: 12px;
-                                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/server.svg"); } }
+                                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/server.svg"); tint: m.state == 3 ? Theme.accent : Theme.text-2; } }
                                     VerticalLayout {
                                         alignment: center;
-                                        width: 220px;
-                                        Label { text: m.name; font-weight: 500; }
-                                        if m.this-machine: Faint { text: "This machine"; }
+                                        width: 380px;
+                                        spacing: 2px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Label { text: m.name; font-weight: 500; horizontal-stretch: 0; }
+                                            if m.this-machine: VerticalLayout { alignment: center; Badge { text: "This machine"; tone: 0; } }
+                                            Rectangle { }
+                                        }
+                                        Faint { text: m.specs; overflow: elide; }
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         horizontal-stretch: 1;
                                         VerticalLayout { alignment: center; Dot { state: m.state; } }
                                         Muted { text: m.state-text; wrap: no-wrap; overflow: elide; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Button {
+                                            text: "Set up";
+                                            small: true;
+                                            has-icon: true; icon: @image-url("assets/icons/sliders-horizontal.svg");
+                                            enabled: m.this-machine || m.online;
+                                            clicked => { if (m.this-machine) { configure-local(); navigate(5); } else { configure(m.id, m.name); } }
+                                        }
                                     }
                                     if first-machine && !m.this-machine: VerticalLayout {
                                         alignment: center;
@@ -823,15 +1213,124 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    Panel {
-                        VerticalLayout {
-                            padding: 16px;
+                    Faint { text: "Set up opens Model & schedule and Settings for that machine, so a server without a screen is managed from here. Only your own machines can change each other's settings."; wrap: word-wrap; }
+                }
+            }
+
+            // ---- add a machine
+            if conn == 1 && page == 10: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 20px;
+                    spacing: 24px;
+                    alignment: start;
+                    BackLink { text: "Your machines"; clicked => { navigate(3); } }
+                    Heading { title: "Add a machine"; sub: "Make another of your computers part of your pool: it shares with you freely and with friends by its own rules."; }
+                    // Steps.
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        for t[i] in ["Kind", "Install", "Connect", "Set up"]: HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                width: 22px; height: 22px; border-radius: 11px;
+                                background: i < wz-step ? Theme.accent : i == wz-step ? Theme.accent-soft : Theme.sunken;
+                                border-width: i == wz-step ? 1px : 0px;
+                                border-color: Theme.accent;
+                                if i < wz-step: Icon { source: @image-url("assets/icons/check.svg"); tint: white; width: 12px; height: 12px; }
+                                if i >= wz-step: Text { text: i + 1; color: i == wz-step ? Theme.accent : Theme.text-3; font-size: Theme.t-xs; font-weight: 600; }
+                            }
+                            Text { text: t; color: i <= wz-step ? Theme.text : Theme.text-3; font-weight: i == wz-step ? 600 : 500; vertical-alignment: center; }
+                            if i < 3: Rectangle { width: 28px; height: 1px; y: 11px; background: Theme.border; }
+                        }
+                    }
+                    if !first-machine: Notice { tone: 3; text: "Machines are added from your first machine, " + first-machine-name + ", which holds the key that signs your list of machines. Open InferenceBuddy there to add one."; }
+                    if first-machine && wz-step == 0: VerticalLayout {
+                        spacing: 12px;
+                        SectionTitle { text: "What kind of machine is it?"; }
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                height: 116px;
+                                border-radius: Theme.r-lg;
+                                background: k0.has-hover ? Theme.hover : Theme.raised;
+                                border-width: 1px;
+                                border-color: k0.has-hover ? Theme.accent : Theme.border;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 8px;
+                                    HorizontalLayout { alignment: start; Icon { source: @image-url("assets/icons/monitor.svg"); tint: Theme.accent; width: 20px; height: 20px; } }
+                                    Label { text: "A computer with a screen"; font-weight: 600; }
+                                    Muted { text: "A desktop or laptop. It shares while you're away from it."; wrap: word-wrap; }
+                                }
+                                k0 := TouchArea { mouse-cursor: pointer; clicked => { wz-kind = 0; wz-step = 1; } }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                height: 116px;
+                                border-radius: Theme.r-lg;
+                                background: k1.has-hover ? Theme.hover : Theme.raised;
+                                border-width: 1px;
+                                border-color: k1.has-hover ? Theme.accent : Theme.border;
+                                VerticalLayout {
+                                    padding: 18px;
+                                    spacing: 8px;
+                                    HorizontalLayout { alignment: start; Icon { source: @image-url("assets/icons/server.svg"); tint: Theme.accent; width: 20px; height: 20px; } }
+                                    Label { text: "A server"; font-weight: 600; }
+                                    Muted { text: "No screen needed. It shares all the time, or loads the model when someone asks."; wrap: word-wrap; }
+                                }
+                                k1 := TouchArea { mouse-cursor: pointer; clicked => { wz-kind = 1; wz-step = 1; } }
+                            }
+                        }
+                        Faint { text: "It should be a fresh install: a machine that already has friends or machines of its own can't join yours."; wrap: word-wrap; }
+                    }
+                    if first-machine && wz-step == 1: VerticalLayout {
+                        spacing: 12px;
+                        SectionTitle { text: wz-kind == 0 ? "Install InferenceBuddy on it" : "Install ibd on the server"; }
+                        if wz-kind == 0: Muted { text: "On the new computer, install InferenceBuddy from a copy of its source, then open it from the app menu. When it asks for your name, choose \"This is another of my machines\" instead."; wrap: word-wrap; }
+                        if wz-kind == 0: CodeBox { code: "cargo install --path ibapp && cargo install --path ibd"; copy(c) => { copy(c); } }
+                        if wz-kind == 1: Muted { text: "On the server, from a copy of InferenceBuddy's source, install ibd and run it as a service that stays on after you log out:"; wrap: word-wrap; }
+                        if wz-kind == 1: CodeBox { code: "cargo install --path ibd"; copy(c) => { copy(c); } }
+                        if wz-kind == 1: CodeBox { code: "mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/systemd/user/"; copy(c) => { copy(c); } }
+                        if wz-kind == 1: CodeBox { code: "systemctl --user daemon-reload && systemctl --user enable --now ibd"; copy(c) => { copy(c); } }
+                        if wz-kind == 1: CodeBox { code: "loginctl enable-linger"; copy(c) => { copy(c); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            Button { text: "Back"; clicked => { wz-step = 0; } }
+                            Button { text: "It's installed"; kind: 1; clicked => { wz-step = 2; wizard-code(); } }
+                        }
+                    }
+                    if first-machine && wz-step == 2: VerticalLayout {
+                        spacing: 12px;
+                        SectionTitle { text: "Connect it"; }
+                        if wz-kind == 0: Muted { text: "In InferenceBuddy on the new computer, choose \"This is another of my machines\" and paste this code:"; wrap: word-wrap; }
+                        if wz-kind == 1: Muted { text: "On the server, run:"; }
+                        if link-code != "": CodeBox { code: wz-kind == 1 ? "ibd join " + link-code : link-code; copy(c) => { copy(c); } }
+                        HorizontalLayout {
                             spacing: 10px;
-                            SectionTitle { text: "Add a machine"; }
-                            if first-machine: Muted { text: "Make a code here. On the new machine, install InferenceBuddy and paste the code under People → Got a code. On a server without a screen, run: ibd join <code>. The code works once, for 24 hours; keep it private, since it makes a machine yours."; }
-                            if !first-machine: Muted { text: "Add machines from your first machine: it holds the key that signs your list of machines."; }
-                            if first-machine: HorizontalLayout { alignment: start; Button { text: "Make a machine code"; kind: 1; has-icon: true; icon: @image-url("assets/icons/link.svg"); clicked => { make-link(); } } }
-                            if link-code != "": CodeBox { code: link-code; copy(c) => { copy(c); } }
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/clock.svg"); tint: Theme.text-3; } }
+                            Muted { text: "Waiting for it to join… The code works once, for 24 hours. Keep it private: it makes a machine yours."; wrap: word-wrap; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            Button { text: "Back"; clicked => { wz-step = 1; } }
+                            Button { text: "New code"; kind: 2; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { wizard-code(); } }
+                        }
+                    }
+                    if first-machine && wz-step == 3: VerticalLayout {
+                        spacing: 14px;
+                        Notice { tone: 2; text: wz-new + " is now one of your machines. Your friends learn about it by themselves."; }
+                        Muted { text: wz-kind == 1 ? "Next, choose the model it shares and when: for a server, Always or When asked." : "Next, choose the model it shares, here or on the machine itself."; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            Button { text: "Done"; clicked => { navigate(3); } }
+                            Button { text: "Set up " + wz-new; kind: 1; has-icon: true; icon: @image-url("assets/icons/sliders-horizontal.svg"); clicked => { configure("", wz-new); } }
                         }
                     }
                 }
@@ -890,9 +1389,22 @@ export component AppWindow inherits Window {
                     padding-top: 28px;
                     spacing: 28px;
                     alignment: start;
+                    if target-name != "": Rectangle {
+                        height: 44px;
+                        border-radius: Theme.r-md;
+                        background: Theme.accent-soft;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 10px;
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/server.svg"); tint: Theme.accent; } }
+                            Text { text: "You're changing " + target-name + " from here."; color: Theme.text; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Back to this machine"; small: true; clicked => { configure-local(); } } }
+                        }
+                    }
                     HorizontalLayout {
                         spacing: 16px;
-                        Heading { title: "Model & schedule"; sub: "Which AI model this machine shares with friends, and when."; }
+                        Heading { title: "Model & schedule"; sub: target-name != "" ? "Which AI model " + target-name + " shares with friends, and when." : "Which AI model this machine shares with friends, and when."; }
                         VerticalLayout {
                             alignment: start;
                             horizontal-stretch: 0;
@@ -1100,6 +1612,19 @@ export component AppWindow inherits Window {
                     padding-top: 28px;
                     spacing: 28px;
                     alignment: start;
+                    if target-name != "": Rectangle {
+                        height: 44px;
+                        border-radius: Theme.r-md;
+                        background: Theme.accent-soft;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 10px;
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/server.svg"); tint: Theme.accent; } }
+                            Text { text: "You're changing " + target-name + " from here."; color: Theme.text; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Back to this machine"; small: true; clicked => { configure-local(); } } }
+                        }
+                    }
                     Heading { title: "Settings"; sub: ""; }
                     VerticalLayout {
                         spacing: 10px;
@@ -1153,21 +1678,27 @@ export component AppWindow inherits Window {
                         Panel {
                             VerticalLayout {
                                 padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
-                                FormRow {
+                                if target-name != "": FormRow {
+                                    label: "Restart " + target-name;
+                                    help: "Applies a new model or mode. Requests already running finish first.";
+                                    control-width: 360px;
+                                    Button { text: "Restart"; small: true; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { restart-ibd(); } }
+                                }
+                                if target-name == "": FormRow {
                                     label: "Running " + service-how;
                                     help: "It shares and connects you to friends even while this window is closed.";
                                     control-width: 360px;
                                     Button { text: "Restart"; small: true; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { restart-ibd(); } }
                                     Button { text: "Stop"; small: true; kind: 3; has-icon: true; icon: @image-url("assets/icons/power.svg"); clicked => { stop-ibd(); } }
                                 }
-                                Divider { }
-                                FormRow {
+                                if target-name == "": Divider { }
+                                if target-name == "": FormRow {
                                     label: "Start when I log in";
                                     help: autostart-available ? "Recommended, so friends can count on your machine." : "Needs a systemd user session.";
                                     Toggle { checked <=> autostart; enabled: autostart-available; toggled(v) => { set-autostart(v); } }
                                 }
-                                Divider { }
-                                FormRow {
+                                if target-name == "": Divider { }
+                                if target-name == "": FormRow {
                                     label: "Log";
                                     help: "What the service has been doing. It never contains prompts.";
                                     Button { text: show-log ? "Hide" : "Show"; small: true; clicked => { show-log = !show-log; refresh-log(); } }

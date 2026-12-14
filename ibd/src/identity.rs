@@ -146,6 +146,12 @@ pub fn adopt_roster(home: &Path, r: &Roster) -> Result<()> {
 }
 
 pub fn hostname() -> String {
+    // IBD_MACHINE_NAME names this machine instead (several test daemons on one PC).
+    if let Ok(n) = std::env::var("IBD_MACHINE_NAME")
+        && !n.trim().is_empty()
+    {
+        return n.trim().to_string();
+    }
     fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())

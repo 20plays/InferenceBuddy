@@ -220,7 +220,9 @@ impl FriendBook {
         if changed {
             g.save_rosters();
         }
-        let now = crate::history::now();
+        // Group changes are worked out the same way on each of our machines, so they don't
+        // count as edits (`updated`): only what you did yourself (an invite, a removal, a
+        // nickname) wins when our machines compare friend lists.
         let mut fchanged = false;
         // Everyone we share a group with, and their name there.
         let mut want: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
@@ -245,7 +247,6 @@ impl FriendBook {
                     f.direct = false;
                 }
                 f.groups = groups;
-                f.updated = now;
                 fchanged = true;
             }
         }
@@ -255,7 +256,7 @@ impl FriendBook {
             }
             let n = if name.trim().is_empty() { "friend".to_string() } else { name.trim().to_string() };
             info!(friend = %n, "new friend through a group");
-            g.friends.push(Friend { name: n, nickname: None, person: Some(p), id: None, updated: now, removed: false, direct: false, groups });
+            g.friends.push(Friend { name: n, nickname: None, person: Some(p), id: None, updated: 0, removed: false, direct: false, groups });
             fchanged = true;
         }
         if fchanged {
@@ -335,8 +336,8 @@ impl FriendBook {
             return;
         }
         info!(from = %f.name, to = %name, "a friend changed their name");
+        // Each of our machines hears it from them: not an edit of ours.
         f.name = name.to_string();
-        f.updated = crate::history::now();
         Self::save_friends(&g);
         g.rebuild();
         drop(g);
@@ -578,6 +579,34 @@ mod tests {
         sync.friends[0].updated += 10;
         book.merge_own(sync);
         assert!(!book.contains(&bob_1.public()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn your_edits_survive_automatic_changes() {
+        let dir = std::env::temp_dir().join(format!("ib-friends-nick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me_p, me_a) = (SecretKey::generate(), SecretKey::generate());
+        let book = FriendBook::load(&dir, Roster::sign(&me_p, 1, vec![dev(&me_a, "pc")]), me_a.public()).unwrap();
+        let (bob_p, bob_1) = (SecretKey::generate(), SecretKey::generate());
+        let bobs = Roster::sign(&bob_p, 1, vec![dev(&bob_1, "desk")]);
+        let key = bob_p.public().to_string();
+        assert_eq!(book.add("Bob", None, &bobs).unwrap(), "Bob");
+        assert_eq!(book.set_nickname(&key, "Bobby").unwrap(), "Bobby");
+        let edited = book.entry(&key).unwrap().updated;
+        // They rename themselves: the nickname stays, and it isn't an edit of ours.
+        book.note_name(&key, "Robert");
+        let e = book.entry(&key).unwrap();
+        assert_eq!((e.name.as_str(), e.display().as_str(), e.updated), ("Robert", "Bobby", edited));
+        // Another of our machines met Bob only through a group (no nickname, not direct):
+        // our own edit wins.
+        let mut other = e.clone();
+        other.nickname = None;
+        other.direct = false;
+        other.updated = 0;
+        book.merge_own(OwnSync { friends: vec![other], rosters: Vec::new(), groups: Vec::new() });
+        let e = book.entry(&key).unwrap();
+        assert!(e.direct && e.display() == "Bobby");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

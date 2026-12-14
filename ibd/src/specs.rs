@@ -126,6 +126,11 @@ fn lspci_name(dev: &std::path::Path) -> Option<String> {
     } else {
         ""
     };
+    // One PCI id covers several models ("Radeon RX 9070/9070 XT/9070 GRE"): say the series.
+    let short = match short.split_once('/') {
+        Some((first, _)) => format!("{first} series"),
+        None => short,
+    };
     Some(format!("{brand}{short}"))
 }
 

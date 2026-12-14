@@ -20,9 +20,15 @@ use view::model;
 enum Cmd {
     Navigate(i32),
     TogglePause,
-    Invite(String),
-    Join(String, String),
+    Invite,
+    Join(String),
+    JoinOwn(String),
     RemoveFriend(String),
+    SetNickname(String, String),
+    OpenPerson(String),
+    Configure(String, String),
+    ConfigureLocal,
+    WizardCode,
     SetCap(String, String, String),
     CreateGroup(String),
     GroupNewCode(String),
@@ -248,8 +254,37 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     on!(on_toggle_pause, | | Cmd::TogglePause);
-    on!(on_invite, |n| Cmd::Invite(n.into()));
-    on!(on_join, |c, n| Cmd::Join(c.into(), n.into()));
+    on!(on_invite, | | Cmd::Invite);
+    on!(on_join, |c| Cmd::Join(c.into()));
+    on!(on_join_own, |c| Cmd::JoinOwn(c.into()));
+    on!(on_set_nickname, |k, n| Cmd::SetNickname(k.into(), n.into()));
+    on!(on_configure, |i, n| Cmd::Configure(i.into(), n.into()));
+    on!(on_configure_local, | | Cmd::ConfigureLocal);
+    on!(on_wizard_code, | | Cmd::WizardCode);
+    {
+        let (s, w) = (send.clone(), ui.as_weak());
+        ui.on_open_group(move |id| {
+            if let Some(w) = w.upgrade() {
+                w.set_gd_id(id);
+                w.set_gd_share_open(false);
+                w.set_pending_remove("".into());
+                w.set_page(7);
+            }
+            s(Cmd::Navigate(7));
+        });
+    }
+    {
+        let (s, w) = (send.clone(), ui.as_weak());
+        ui.on_open_person(move |key| {
+            if let Some(w) = w.upgrade() {
+                w.set_pd_key(key.clone());
+                w.set_pd_loaded(false);
+                w.set_pending_remove("".into());
+                w.set_page(8);
+            }
+            s(Cmd::OpenPerson(key.into()));
+        });
+    }
     on!(on_remove_friend, |n| Cmd::RemoveFriend(n.into()));
     on!(on_set_cap, |n, k, t| Cmd::SetCap(n.into(), k.into(), t.into()));
     on!(on_create_group, |n| Cmd::CreateGroup(n.into()));
@@ -459,6 +494,12 @@ struct Worker {
     profiles: Value,
     editing: Value,
     extra_args: Vec<String>,
+    /// The person page that's open.
+    person: Option<String>,
+    /// Another of our machines being changed from here: (its id or name, its name).
+    target: Option<(String, String)>,
+    /// Adding a machine: our machines' ids when the code was made.
+    wz_before: Option<Vec<String>>,
 }
 
 impl Worker {
@@ -486,14 +527,43 @@ impl Worker {
         }
     }
 
+    /// GET on the machine being changed (this one, or another of ours through ibd).
+    fn tget(&self, path: &str) -> Result<Value, String> {
+        match &self.target {
+            None => self.api.get(path),
+            Some((dev, _)) => self.api.post("/ib/remote", json!({"device": dev, "method": "GET", "path": path})),
+        }
+    }
+
+    fn tpost(&self, path: &str, body: Value) -> Result<Value, String> {
+        match &self.target {
+            None => self.api.post(path, body),
+            Some((dev, _)) => self.api.post("/ib/remote", json!({"device": dev, "method": "POST", "path": path, "body": body})),
+        }
+    }
+
+    fn my_devices(&self) -> Vec<(String, String)> {
+        self.api.get("/ib/status").ok().map_or(Vec::new(), |s| {
+            s["owner"]["info"]["roster"]["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|d| (d["id"].as_str().unwrap_or("").to_string(), d["name"].as_str().unwrap_or("").to_string()))
+                .collect()
+        })
+    }
+
     fn load_settings(&self) {
-        if let Ok(v) = self.api.get("/ib/settings") {
+        if let Ok(v) = self.tget("/ib/settings") {
             let _ = self.settings_tx.send(v);
         }
     }
 
     fn load_runtimes(&mut self) {
-        let Ok(v) = self.api.get("/ib/runtimes") else { return };
+        let v = match self.tget("/ib/runtimes") {
+            Ok(v) => v,
+            Err(e) => return self.toast(capitalize(&e), 4),
+        };
         self.profiles = v.clone();
         let active = v["active"].as_str().unwrap_or("").to_string();
         let rows: Vec<(String, String, String, String, bool)> = v["profiles"]
@@ -576,12 +646,43 @@ impl Worker {
         }
         let get = |p: &str| self.api.get(p).unwrap_or(Value::Null);
         let models: Vec<String> = get("/v1/models")["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-        let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models };
+        let person = self.person.as_ref().filter(|_| self.page == 8).and_then(|k| self.api.get(&format!("/ib/person/{k}")).ok());
+        // Adding a machine: has a new one joined?
+        let mut joined = None;
+        if let Some(before) = &self.wz_before {
+            let devs: Vec<(String, String)> = status["owner"]["info"]["roster"]["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|d| (d["id"].as_str().unwrap_or("").to_string(), d["name"].as_str().unwrap_or("").to_string()))
+                .collect();
+            if let Some((_, n)) = devs.into_iter().find(|(id, _)| !before.contains(id)) {
+                joined = Some(n);
+            }
+        }
+        if joined.is_some() {
+            self.wz_before = None;
+        }
+        let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person };
         let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
-        let test = if self.page == 5 { self.api.get("/ib/runtime/test").ok() } else { None };
+        let test = if self.page == 5 { self.tget("/ib/runtime/test").ok() } else { None };
+        // Changing another machine: its own restart banner.
+        let target = self.target.clone();
+        let target_restart = match &target {
+            Some(_) if self.page == 5 || self.page == 6 => self.tget("/ib/settings").ok().map(|v| view::restart_text(&v)),
+            _ => None,
+        };
         self.ui(move |w| {
             w.set_conn(1);
             view::show(w, &snap);
+            w.set_target_name(target.map(|t| t.1).unwrap_or_default().into());
+            if let Some(r) = target_restart {
+                w.set_restart_needed(r);
+            }
+            if let Some(n) = joined {
+                w.set_wz_new(n.into());
+                w.set_wz_step(3);
+            }
             if welcome && w.get_page() != 9 {
                 w.set_page(9);
             }
@@ -637,6 +738,16 @@ impl Worker {
         match cmd {
             Cmd::Navigate(p) => {
                 self.page = p;
+                if p != 8 {
+                    self.person = None;
+                }
+                if p != 10 {
+                    self.wz_before = None;
+                }
+                // Changing another machine ends when you leave its pages.
+                if p != 5 && p != 6 && self.target.is_some() {
+                    self.run_cmd(Cmd::ConfigureLocal);
+                }
                 if p == 5 || p == 6 {
                     self.load_settings();
                 }
@@ -653,34 +764,96 @@ impl Worker {
                     self.result(r, |_| if now { "Paused. Friends can't use this machine until you resume.".into() } else { "Sharing again.".into() });
                 }
             }
-            Cmd::Invite(name) => match self.api.post("/ib/invite", json!({"name": name})) {
+            Cmd::Invite => match self.api.post("/ib/invite", json!({})) {
                 Ok(v) => {
                     let c = v["code"].as_str().unwrap_or("").to_string();
                     self.ui(move |w| w.set_invite_code(c.into()));
                 }
                 Err(e) => self.toast(capitalize(&e), 4),
             },
-            Cmd::Join(code, name) => {
-                let name = name.trim().to_string();
+            Cmd::Join(code) => {
                 self.toast("Connecting…", 1);
-                let r = self.api.post("/ib/join", json!({"code": code.trim(), "name": (!name.is_empty()).then_some(name)}));
+                let r = self.api.post("/ib/join", json!({"code": code.trim()}));
                 self.result(r, |v| v["message"].as_str().unwrap_or("Done.").to_string());
             }
-            Cmd::RemoveFriend(name) => {
-                let r = self.api.post("/ib/friend/remove", json!({"name": name}));
-                self.result(r, |_| format!("Removed {name} from all your machines."));
+            Cmd::JoinOwn(code) => {
+                if !code.trim().starts_with("ibd1-") {
+                    return self.toast("That isn't a machine code. Make one on your other computer under Your machines → Add a machine.", 4);
+                }
+                self.toast("Connecting to your other machine…", 1);
+                match self.api.post("/ib/join", json!({"code": code.trim()})) {
+                    Ok(v) => {
+                        self.toast(capitalize(v["message"].as_str().unwrap_or("Done.")), 2);
+                        self.load_settings();
+                        self.page = 0;
+                        self.ui(|w| w.set_page(0));
+                    }
+                    Err(e) => self.toast(capitalize(&e), 4),
+                }
             }
-            Cmd::SetCap(name, kwh, tokens) => {
+            Cmd::RemoveFriend(key) => {
+                let r = self.api.post("/ib/friend/remove", json!({"key": key}));
+                self.result(r, |v| capitalize(v["message"].as_str().unwrap_or("Removed.")) + " from all your machines.");
+            }
+            Cmd::SetNickname(key, nick) => {
+                let r = self.api.post("/ib/friend/nickname", json!({"key": key, "nickname": nick.trim()}));
+                self.result(r, |v| capitalize(v["message"].as_str().unwrap_or("Saved.")) + ".");
+            }
+            Cmd::OpenPerson(key) => {
+                self.page = 8;
+                self.person = Some(key);
+            }
+            Cmd::Configure(id, name) => {
+                let dev = if id.is_empty() { self.my_devices().into_iter().find(|(_, n)| *n == name).map_or(name.clone(), |(i, _)| i) } else { id };
+                self.target = Some((dev, name.clone()));
+                self.ui(|w| w.set_editor_open(false));
+                match self.tget("/ib/settings") {
+                    Ok(v) => {
+                        let _ = self.settings_tx.send(v);
+                        self.load_runtimes();
+                        self.page = 5;
+                        self.ui(move |w| {
+                            w.set_target_name(name.into());
+                            w.set_page(5);
+                        });
+                    }
+                    Err(e) => {
+                        self.target = None;
+                        self.toast(format!("Couldn't open {name}: {e}"), 4);
+                    }
+                }
+            }
+            Cmd::ConfigureLocal => {
+                if self.target.take().is_some() {
+                    self.ui(|w| {
+                        w.set_target_name("".into());
+                        w.set_editor_open(false);
+                    });
+                    self.load_settings();
+                    self.load_runtimes();
+                }
+            }
+            Cmd::WizardCode => match self.api.post("/ib/device/link", json!({})) {
+                Ok(v) => {
+                    self.wz_before = Some(self.my_devices().into_iter().map(|(i, _)| i).collect());
+                    let c = v["code"].as_str().unwrap_or("").to_string();
+                    self.ui(move |w| w.set_link_code(c.into()));
+                }
+                Err(e) => self.toast(capitalize(&e), 4),
+            },
+            Cmd::SetCap(key, kwh, tokens) => {
                 let Ok(cur) = self.api.get("/ib/settings") else { return };
+                let name = self.api.get(&format!("/ib/person/{key}")).ok().and_then(|p| p["name"].as_str().map(String::from)).unwrap_or_default();
                 let mut s = cur["settings"].clone();
                 let mut caps: Vec<Value> = s["friend_caps"].as_array().cloned().unwrap_or_default();
-                caps.retain(|c| c["name"] != name.as_str());
+                // Older entries were by name.
+                caps.retain(|c| c["person"] != key.as_str() && !(c["person"].is_null() && c["name"] == name.as_str()));
                 let (k, t) = (num(&kwh), num(&tokens).map(|t| t.round() as u64));
                 if (!kwh.trim().is_empty() && k.is_none()) || (!tokens.trim().is_empty() && t.is_none()) {
                     return self.toast("The limit must be a number (leave it empty for the default).", 4);
                 }
                 if k.is_some() || t.is_some() {
-                    caps.push(json!({"name": name, "daily_kwh": k, "daily_tokens": t}));
+                    caps.push(json!({"name": name, "person": key, "daily_kwh": k, "daily_tokens": t}));
                 }
                 s["friend_caps"] = json!(caps);
                 let r = self.api.post("/ib/settings", s);
@@ -717,12 +890,12 @@ impl Worker {
             Cmd::SaveSettings(mut s) => {
                 // Pause, the model and per-friend limits are changed elsewhere (maybe since
                 // this form loaded): keep what ibd has now.
-                if let Ok(cur) = self.api.get("/ib/settings") {
+                if let Ok(cur) = self.tget("/ib/settings") {
                     for k in ["paused", "runtime", "friend_caps"] {
                         s[k] = cur["settings"][k].clone();
                     }
                 }
-                let r = self.api.post("/ib/settings", s);
+                let r = self.tpost("/ib/settings", s);
                 self.save_reply(&r);
                 self.result(r, |_| "Saved.".into());
             }
@@ -737,17 +910,18 @@ impl Worker {
                     Err(e) => return self.toast(e, 4),
                 };
                 let key = if form.key.is_empty() { editor::slug(&form.name) } else { form.key.clone() };
-                let r = self.api.post("/ib/runtime/save", json!({"key": key, "profile": p, "use_it": use_it}));
+                let r = self.tpost("/ib/runtime/save", json!({"key": key, "profile": p, "use_it": use_it}));
                 let ok = r.is_ok();
                 self.save_reply(&r);
-                self.result(r, |_| if use_it { format!("Saved. This machine shares {}.", form.name) } else { "Saved.".into() });
+                let which = self.target.as_ref().map_or("This machine".to_string(), |t| t.1.clone());
+                self.result(r, |_| if use_it { format!("Saved. {which} shares {}.", form.name) } else { "Saved.".into() });
                 if ok {
                     self.load_runtimes();
                     self.ui(|w| w.set_editor_open(false));
                 }
             }
             Cmd::DeleteProfile(k) => {
-                let r = self.api.post("/ib/runtime/delete", json!({"key": k}));
+                let r = self.tpost("/ib/runtime/delete", json!({"key": k}));
                 let ok = r.is_ok();
                 self.save_reply(&r);
                 self.result(r, |_| "Deleted.".into());
@@ -757,11 +931,11 @@ impl Worker {
                 }
             }
             Cmd::UseProfile(k) => {
-                let Ok(cur) = self.api.get("/ib/settings") else { return };
+                let Ok(cur) = self.tget("/ib/settings") else { return };
                 let mut s = cur["settings"].clone();
                 s["runtime"] = json!(k);
                 s["enabled"] = json!(true);
-                let r = self.api.post("/ib/settings", s);
+                let r = self.tpost("/ib/settings", s);
                 self.save_reply(&r);
                 self.result(r, |_| "Saved.".into());
                 self.load_runtimes();
@@ -772,7 +946,7 @@ impl Worker {
                     Err(e) => return self.toast(e, 4),
                 };
                 let key = if form.key.is_empty() { editor::slug(&form.name) } else { form.key.clone() };
-                match self.api.post("/ib/runtime/test", json!({"key": key, "profile": p})) {
+                match self.tpost("/ib/runtime/test", json!({"key": key, "profile": p})) {
                     Ok(_) => self.ui(|w| w.set_test_state(1)),
                     Err(e) => self.ui(move |w| {
                         w.set_test_state(3);
@@ -784,6 +958,11 @@ impl Worker {
                 Ok(()) => self.toast(if on { "InferenceBuddy starts when you log in." } else { "It won't start at login any more." }, 2),
                 Err(e) => self.toast(e, 4),
             },
+            Cmd::Restart if self.target.is_some() => {
+                let name = self.target.as_ref().map(|t| t.1.clone()).unwrap_or_default();
+                let r = self.tpost("/ib/restart", json!({}));
+                self.result(r, |_| format!("Restarting {name}. It's back in a few seconds; loading a model takes longer."));
+            }
             Cmd::Restart => {
                 self.toast("Restarting the service…", 1);
                 match self.svc.restart() {
@@ -841,7 +1020,21 @@ impl Worker {
 }
 
 fn worker(api: Api, svc: service::Service, rx: mpsc::Receiver<Cmd>, ui: slint::Weak<AppWindow>, settings_tx: mpsc::Sender<Value>) {
-    let mut wk = Worker { api, svc, ui, settings_tx, page: 0, connected: false, started_at: None, profiles: Value::Null, editing: Value::Null, extra_args: Vec::new() };
+    let mut wk = Worker {
+        api,
+        svc,
+        ui,
+        settings_tx,
+        page: 0,
+        connected: false,
+        started_at: None,
+        profiles: Value::Null,
+        editing: Value::Null,
+        extra_args: Vec::new(),
+        person: None,
+        target: None,
+        wz_before: None,
+    };
     loop {
         wk.poll();
         let wait = if wk.connected { Duration::from_secs(2) } else { Duration::from_millis(700) };
@@ -903,6 +1096,37 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                 if *p == 6 && std::env::var_os("IBAPP_SNAPSHOT_PAUSE_SAVE").is_some() {
                     ui.invoke_toggle_pause();
                     ui.invoke_save_settings();
+                }
+                if *p == 7
+                    && let Some(g) = ui.get_groups().row_data(0)
+                {
+                    ui.invoke_open_group(g.id);
+                    ui.set_gd_share_open(std::env::var_os("IBAPP_SNAPSHOT_SHARE").is_some());
+                }
+                if *p == 8 {
+                    // IBAPP_SNAPSHOT_PERSON=me shows yourself; otherwise the first friend.
+                    let me = std::env::var("IBAPP_SNAPSHOT_PERSON").is_ok_and(|v| v == "me");
+                    let key = if me { ui.get_gd_members().iter().find(|m| m.you).map(|m| m.person) } else { ui.get_friends().row_data(0).map(|f| f.key) };
+                    if let Some(k) = key {
+                        ui.invoke_open_person(k);
+                    }
+                }
+                if *p == 10
+                    && k == 0
+                    && let Ok(st) = std::env::var("IBAPP_SNAPSHOT_WIZARD")
+                {
+                    let (kind, step) = st.split_once(',').unwrap_or(("1", "1"));
+                    ui.set_wz_kind(kind.parse().unwrap_or(1));
+                    ui.set_wz_step(step.parse().unwrap_or(1));
+                    if step == "2" {
+                        ui.invoke_wizard_code();
+                    }
+                }
+                if (*p == 5 || *p == 6)
+                    && let Ok(name) = std::env::var("IBAPP_SNAPSHOT_TARGET")
+                    && ui.get_target_name().is_empty()
+                {
+                    let _ = tx.send(Cmd::Configure(String::new(), name));
                 }
                 if *p == 1
                     && let Ok(text) = std::env::var("IBAPP_SNAPSHOT_CHAT")

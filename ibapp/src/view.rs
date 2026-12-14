@@ -10,6 +10,7 @@ pub fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
 }
 
 pub fn kwh(wh: f64) -> String {
+    let wh = wh.max(0.0);
     if wh > 0.0 && wh < 10.0 {
         format!("{wh:.1} Wh")
     } else if wh < 1000.0 {
@@ -64,6 +65,77 @@ fn tok_s(t: &Value) -> Option<f64> {
     (secs > 0.0).then(|| t["decode_tokens"].as_f64().unwrap_or(0.0) / secs)
 }
 
+fn tokens_of(t: &Value) -> u64 {
+    t["prompt_tokens"].as_u64().unwrap_or(0) + t["completion_tokens"].as_u64().unwrap_or(0)
+}
+
+/// "Radeon RX 9070 XT 16 GB · 64 GB RAM · 24 threads"
+pub fn specs_line(sp: &Value) -> String {
+    if !sp.is_object() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = sp["gpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|g| {
+            let n = g["name"].as_str().unwrap_or("GPU").to_string();
+            // Older reports: "Radeon RX 9070/9070 XT/9070 GRE" is one PCI id for a series.
+            let n = match n.split_once('/') {
+                Some((first, _)) => format!("{first} series"),
+                None => n,
+            };
+            match g["vram_gib"].as_f64() {
+                Some(v) if v >= 1.0 => format!("{n} {v:.0} GB"),
+                _ => n,
+            }
+        })
+        .collect();
+    if let Some(r) = sp["ram_gib"].as_f64().filter(|r| *r > 0.0) {
+        parts.push(format!("{r:.0} GB RAM"));
+    }
+    if let Some(c) = sp["cpu"].as_str().filter(|c| !c.is_empty()) {
+        let c = c.replace("(R)", "").replace("(TM)", "").replace(" Processor", "").replace(" CPU", "");
+        let c = c.split(" with ").next().unwrap_or(&c).split('@').next().unwrap_or(&c).to_string();
+        // "12-Core" and the like add little.
+        let c = c.split_whitespace().filter(|w| !w.ends_with("-Core")).collect::<Vec<_>>().join(" ");
+        parts.push(c);
+    }
+    parts.join(" · ")
+}
+
+/// A machine as ibd's machine_json describes it.
+pub fn machine_stat(m: &Value) -> MachineStat {
+    let online = m["online"].as_bool() == Some(true);
+    let (state, text) = if !online {
+        (0, m["last_seen"].as_i64().map_or("Offline".into(), |t| format!("Offline · seen {}", ago(t))))
+    } else if m["available"].as_bool() == Some(true) {
+        (3, "Sharing".to_string())
+    } else if m["on_demand"].as_bool() == Some(true) {
+        (1, "Loads the model when asked".into())
+    } else {
+        (1, explain(m["status"].as_str().unwrap_or("online")).trim_end_matches('.').to_string())
+    };
+    let served = &m["served"];
+    let models = m["models"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ");
+    MachineStat {
+        name: m["name"].as_str().unwrap_or("?").into(),
+        state,
+        state_text: text.into(),
+        models: if models.is_empty() { m["runtime"].as_str().map_or("No model shared".into(), |r| r.to_string()) } else { models }.into(),
+        speed: tok_s(served).map_or("–".into(), |t| format!("{t:.0} tok/s")).into(),
+        ttft: if served["ttft_count"].as_u64().unwrap_or(0) > 0 {
+            format!("{:.2} s", served["ttft_secs"].as_f64().unwrap_or(0.0) / served["ttft_count"].as_f64().unwrap_or(1.0))
+        } else {
+            "–".into()
+        }
+        .into(),
+        served: short(tokens_of(served)).into(),
+        specs: specs_line(&m["specs"]).into(),
+        this_machine: m["this"].as_bool() == Some(true),
+    }
+}
+
 pub struct Money {
     price: Option<f64>,
     cur: String,
@@ -98,6 +170,16 @@ fn explain(status: &str) -> String {
     }
 }
 
+/// "the model and mode": settings that apply after a restart (empty: none).
+pub fn restart_text(settings: &Value) -> SharedString {
+    let restart: Vec<String> = settings["restart_needed"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    match restart.as_slice() {
+        [] => SharedString::new(),
+        [a] => format!("the {a}").into(),
+        [rest @ .., last] => format!("the {} and {last}", rest.join(", ")).into(),
+    }
+}
+
 pub struct Snapshot {
     pub status: Value,
     pub friends: Value,
@@ -105,6 +187,8 @@ pub struct Snapshot {
     pub groups: Value,
     pub settings: Value,
     pub models: Vec<String>,
+    /// The person page's data, while it's open.
+    pub person: Option<Value>,
 }
 
 pub fn show(w: &AppWindow, s: &Snapshot) {
@@ -119,12 +203,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     w.set_me_name(name.clone().into());
     w.set_me_initials(initials(if name.is_empty() { "?" } else { &name }).into());
     w.set_me_hue(hue(me_key));
-    let restart: Vec<String> = s.settings["restart_needed"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
-    w.set_restart_needed(match restart.as_slice() {
-        [] => SharedString::new(),
-        [a] => format!("the {a}").into(),
-        [rest @ .., last] => format!("the {} and {last}", rest.join(", ")).into(),
-    });
+    w.set_restart_needed(restart_text(&s.settings));
 
     // Sharing state.
     let can_share = s.settings["sharing"].as_bool() == Some(true);
@@ -290,7 +369,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             let t = &u["totals"];
             short(t["prompt_tokens"].as_u64().unwrap_or(0) + t["completion_tokens"].as_u64().unwrap_or(0))
         });
-        let cap = caps.iter().find(|c| c["name"] == name.as_str());
+        let cap = caps.iter().find(|c| c["person"] == key.as_str()).or_else(|| caps.iter().find(|c| c["person"].is_null() && c["name"] == name.as_str()));
         let gids: Vec<String> = r["groups"].as_array().into_iter().flatten().filter_map(|g| g.as_str().map(String::from)).collect();
         people.push(FriendRow {
             name: name.clone().into(),
@@ -316,22 +395,25 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
         });
     }
     w.set_friends(model(people));
+    let groups: Vec<Value> = s.groups.as_array().cloned().unwrap_or_default();
+    let total_line = |g: &Value| (short(tokens_of(&g["totals"])), kwh(g["totals"]["energy_wh"].as_f64().unwrap_or(0.0)));
+    let member_name = |m: &Value| -> String {
+        m["friend"].as_str().filter(|_| m["you"] != true).or(m["name"].as_str()).unwrap_or("?").to_string()
+    };
     w.set_groups(model(
-        s.groups
-            .as_array()
-            .into_iter()
-            .flatten()
+        groups
+            .iter()
             .map(|g| {
                 let members: Vec<MemberRow> = g["members"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(|m| {
-                        let n = m["friend"].as_str().filter(|_| m["you"] != true).or(m["name"].as_str()).unwrap_or("?");
+                        let n = member_name(m);
                         MemberRow {
                             person: m["person"].as_str().unwrap_or("").into(),
-                            name: n.into(),
-                            initials: initials(n).into(),
+                            name: n.clone().into(),
+                            initials: initials(&n).into(),
                             hue: hue(m["person"].as_str().unwrap_or("")),
                             online: m["online"].as_bool() == Some(true),
                             you: m["you"].as_bool() == Some(true),
@@ -339,33 +421,87 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
                     })
                     .collect();
                 let n = members.len();
+                let on = members.iter().filter(|m| m.online).count();
+                let (tokens, energy) = total_line(g);
                 GroupRow {
                     id: g["id"].as_str().unwrap_or("").into(),
                     name: g["name"].as_str().unwrap_or("").into(),
                     code: g["code"].as_str().unwrap_or("").into(),
                     count: format!("{n} {}", if n == 1 { "person" } else { "people" }).into(),
+                    online: format!("{on} online").into(),
+                    tokens: tokens.into(),
+                    energy: energy.into(),
                     members: model(members),
                 }
             })
             .collect(),
     ));
+    // The open group.
+    let gid = w.get_gd_id();
+    if let Some(g) = groups.iter().find(|g| g["id"] == gid.as_str()) {
+        let (tokens, energy) = total_line(g);
+        let ms: Vec<&Value> = g["members"].as_array().into_iter().flatten().collect();
+        let sharing = ms.iter().flat_map(|m| m["machines"].as_array().into_iter().flatten()).filter(|x| x["available"] == true).count();
+        let n = ms.len();
+        let on = ms.iter().filter(|m| m["online"] == true).count();
+        w.set_gd_name(g["name"].as_str().unwrap_or("").into());
+        w.set_gd_code(g["code"].as_str().unwrap_or("").into());
+        w.set_gd_count(format!("{n} {}, {on} online now", if n == 1 { "person" } else { "people" }).into());
+        w.set_gd_tokens(tokens.into());
+        w.set_gd_energy(match money.cost(g["totals"]["energy_wh"].as_f64().unwrap_or(0.0)) {
+            Some(c) if g["totals"]["energy_wh"].as_f64().unwrap_or(0.0) > 0.0 => format!("{energy} · {c}"),
+            _ => energy,
+        }.into());
+        w.set_gd_replies(short(g["totals"]["requests"].as_u64().unwrap_or(0)).into());
+        w.set_gd_sharing(format!("{sharing} machine{}", if sharing == 1 { "" } else { "s" }).into());
+        let mut members: Vec<GMember> = ms
+            .iter()
+            .map(|m| {
+                let n = member_name(m);
+                let served = &m["served"];
+                GMember {
+                    person: m["person"].as_str().unwrap_or("").into(),
+                    name: n.clone().into(),
+                    initials: initials(&n).into(),
+                    hue: hue(m["person"].as_str().unwrap_or("")),
+                    you: m["you"] == true,
+                    online: m["online"] == true,
+                    served: format!("Served {} tokens to friends · {}", short(tokens_of(served)), kwh(served["energy_wh"].as_f64().unwrap_or(0.0))).into(),
+                    machines: model(m["machines"].as_array().into_iter().flatten().map(machine_stat).collect()),
+                }
+            })
+            .collect();
+        members.sort_by_key(|m| (!m.you, !m.online));
+        w.set_gd_members(model(members));
+    } else if !gid.is_empty() && w.get_page() == 7 {
+        // Left or removed: back to the list.
+        w.set_gd_id("".into());
+        w.set_page(2);
+    }
 
     // Our machines.
     let me_id = s.status["id"].as_str().unwrap_or("");
     let mut machines = Vec::new();
     for d in info["roster"]["devices"].as_array().into_iter().flatten() {
         let n = d["name"].as_str().unwrap_or("?");
-        if d["id"].as_str() == Some(me_id) {
-            machines.insert(0, MachineRow { name: n.into(), state: if state == 1 { 3 } else { 1 }, state_text: if !can_share { "Not shared".into() } else if state == 1 { "Sharing".into() } else if state == 2 { "Paused".into() } else { capitalize(status) }.into(), this_machine: true });
-        } else if let Some(r) = rows.iter().find(|r| r["own"] == true && r["machine"] == n) {
+        let id = d["id"].as_str().unwrap_or("");
+        if id == me_id {
+            let txt = if !can_share { "Not shared".into() } else if state == 1 { "Sharing".into() } else if state == 2 { "Paused".into() } else { explain(status).trim_end_matches('.').to_string() };
+            machines.insert(0, MachineRow { id: id.into(), name: n.into(), state: if state == 1 { 3 } else { 1 }, state_text: txt.into(), this_machine: true, specs: specs_line(&info["specs"]).into(), online: true });
+        } else if let Some(r) = rows.iter().find(|r| r["own"] == true && r["id"] == id) {
             let (st, txt) = machine_state(r);
-            machines.push(MachineRow { name: n.into(), state: st, state_text: txt.into(), this_machine: false });
+            let online = r["online"].as_bool() == Some(true);
+            machines.push(MachineRow { id: id.into(), name: n.into(), state: st, state_text: txt.into(), this_machine: false, specs: specs_line(&r["info"]["specs"]).into(), online });
         } else {
-            machines.push(MachineRow { name: n.into(), state: 0, state_text: "Not seen yet".into(), this_machine: false });
+            machines.push(MachineRow { id: id.into(), name: n.into(), state: 0, state_text: "Not seen yet".into(), this_machine: false, specs: "".into(), online: false });
         }
     }
     w.set_machines(model(machines));
-    w.set_first_machine(s.settings["first_machine"].as_bool() == Some(true));
+    w.set_first_machine(s.status["first_machine"].as_bool() == Some(true));
+    w.set_first_machine_name(s.status["first_machine_name"].as_str().unwrap_or("your first machine").into());
+    if let Some(p) = &s.person {
+        show_person(w, p, &money);
+    }
 
     // Usage.
     let urow = |r: &Value, speed: bool| {
@@ -430,6 +566,107 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
 }
 
 use slint::Model;
+
+/// The person page.
+fn show_person(w: &AppWindow, p: &Value, money: &Money) {
+    let key = p["key"].as_str().unwrap_or("");
+    if key != w.get_pd_key().as_str() {
+        return; // another person was opened since
+    }
+    let you = p["you"] == true;
+    let name = p["name"].as_str().unwrap_or("?").to_string();
+    let first = !w.get_pd_loaded();
+    w.set_pd_loaded(true);
+    w.set_pd_you(you);
+    w.set_pd_name(if you { format!("{} (you)", p["their_name"].as_str().unwrap_or("You")) } else { name.clone() }.into());
+    w.set_pd_initials(initials(if you { p["their_name"].as_str().unwrap_or("?") } else { &name }).into());
+    w.set_pd_hue(hue(key));
+    w.set_pd_direct(p["direct"] == true);
+    let nick = p["nickname"].as_str().unwrap_or("");
+    w.set_pd_sub(if !nick.is_empty() { format!("goes by {}", p["their_name"].as_str().unwrap_or("")) } else { String::new() }.into());
+    if first {
+        w.set_pd_nickname(nick.into());
+    }
+    w.set_pd_groups(p["groups"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect::<Vec<_>>().join(", ").into());
+    let machines: Vec<MachineStat> = p["machines"].as_array().into_iter().flatten().map(machine_stat).collect();
+    let best = machines.iter().map(|m| m.state).max().unwrap_or(0);
+    let sharing: Vec<String> = machines.iter().filter(|m| m.state == 3).map(|m| m.name.to_string()).collect();
+    w.set_pd_state(best);
+    w.set_pd_state_text(if !sharing.is_empty() {
+        format!("Sharing on {}", sharing.join(", "))
+    } else if best > 0 {
+        "Online, not sharing right now".into()
+    } else {
+        machines.first().map_or("Not seen yet".into(), |m| m.state_text.to_string())
+    }.into());
+    let energy = |t: &Value| {
+        let wh = t["energy_wh"].as_f64().unwrap_or(0.0);
+        match money.cost(wh) {
+            Some(c) if wh > 0.0 => format!("{} · {c}", kwh(wh)),
+            _ => kwh(wh),
+        }
+    };
+    let tok_line = |t: &Value| format!("{} tokens", short(tokens_of(t)));
+    let replies = |t: &Value| { let r = t["requests"].as_u64().unwrap_or(0); format!("{} {}", short(r), if r == 1 { "reply" } else { "replies" }) };
+    w.set_pd_served(tok_line(&p["served"]).into());
+    w.set_pd_served_note(format!("{} · {}", energy(&p["served"]), replies(&p["served"])).into());
+    w.set_pd_used(tok_line(&p["used"]).into());
+    w.set_pd_used_note(format!("{} · {}", energy(&p["used"]), replies(&p["used"])).into());
+    let st = &p["stats"];
+    match st["available_7d"].as_f64() {
+        Some(a) => {
+            w.set_pd_avail(format!("{:.0}%", a * 100.0).into());
+            w.set_pd_avail_note(format!("online {:.0}% of the time", st["online_7d"].as_f64().unwrap_or(0.0) * 100.0).into());
+        }
+        None => {
+            w.set_pd_avail("–".into());
+            w.set_pd_avail_note("Not known yet".into());
+        }
+    }
+    match st["reliability_14d"].as_f64() {
+        Some(r) => {
+            w.set_pd_reliab(format!("{:.0}%", r * 100.0).into());
+            w.set_pd_reliab_note("of the expected free time, last 14 days".into());
+        }
+        None => {
+            w.set_pd_reliab("–".into());
+            w.set_pd_reliab_note(if you { "Set when you expect to be free" } else { "No schedule given" }.into());
+        }
+    }
+    let here = &p["they_used_here"];
+    w.set_pd_here(if here.is_object() { tok_line(here) } else { "Nothing yet".into() }.into());
+    w.set_pd_here_note(if here.is_object() { format!("{} · {}", energy(here), replies(here)) } else { String::new() }.into());
+    let there = &p["we_used_there"];
+    w.set_pd_there(if there.is_object() { tok_line(there) } else { "Nothing yet".into() }.into());
+    w.set_pd_there_note(if there.is_object() { format!("{} · {}", energy(there), replies(there)) } else { String::new() }.into());
+    w.set_pd_grid(model(
+        p["grid"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| HourRow {
+                label: d["label"].as_str().unwrap_or("").into(),
+                cells: model(d["cells"].as_array().into_iter().flatten().map(|c| c.as_i64().unwrap_or(0) as i32).collect()),
+            })
+            .collect(),
+    ));
+    let sched: Vec<&str> = p["schedule"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+    w.set_pd_schedule(if sched.is_empty() {
+        if you { "You haven't said when you expect to be free (Model & schedule)." } else { "They haven't said when they expect to be free." }.to_string()
+    } else {
+        format!("Expected free: {}.", sched.join("; "))
+    }.into());
+    w.set_pd_machines(model(machines));
+    if first {
+        w.set_pd_cap_kwh(p["cap_kwh"].as_f64().map_or(String::new(), |x| x.to_string()).into());
+        w.set_pd_cap_tokens(p["cap_tokens"].as_u64().map_or(String::new(), |x| x.to_string()).into());
+    }
+    w.set_pd_warning(if p["snoop"].as_array().is_some_and(|a| !a.is_empty()) {
+        "A debugger was seen on one of their machines while it held friends' prompts. Your machines won't send them prompts for 30 days."
+    } else {
+        ""
+    }.into());
+}
 
 /// "Mon", "Tue"… for a yyyy-mm-dd date; "Today" for the last.
 fn chrono_label(date: &str, today: bool) -> String {
