@@ -4,6 +4,7 @@
 Usage: mock-openai.py [port]   (or PORT env). Streams one word every DELAY seconds (default 0.2),
 WORDS words in total (default 10). Also accepts POST /v1/vram like RustingStrata.
 With MOCK_API_KEY set, every request needs `Authorization: Bearer <key>`.
+With MOCK_ALLOW_PTRACE=1, any process may attach a debugger (to test ibd's debugger check).
 Non-streaming replies say which top-level request fields arrived ("fields: ...").
 """
 import json, os, sys, time
@@ -13,6 +14,9 @@ PORT = int(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PORT", "18080")
 DELAY = float(os.environ.get("DELAY", "0.2"))
 WORDS = int(os.environ.get("WORDS", "10"))
 KEY = os.environ.get("MOCK_API_KEY")
+if os.environ.get("MOCK_ALLOW_PTRACE") == "1":
+    import ctypes
+    ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1 & 0xFFFFFFFFFFFFFFFF), 0, 0, 0)  # PR_SET_PTRACER_ANY
 
 
 class H(BaseHTTPRequestHandler):

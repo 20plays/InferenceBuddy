@@ -43,8 +43,6 @@ pub struct ClientState {
     pub owner: Arc<OwnerShared>,
     /// Only with --force-idle: lets tests flip the idle signal.
     pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
-    /// Privacy checks a friend's machine must pass (client.require).
-    pub require: Arc<Vec<String>>,
 }
 
 pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
@@ -108,11 +106,11 @@ fn available_now(s: &ClientState) -> Vec<(Friend, EndpointId, Info)> {
         .collect()
 }
 
-/// The privacy checks in `require` this friend's machine doesn't pass.
-fn privacy_missing(require: &[String], info: &Info) -> Vec<String> {
+/// The privacy checks this friend's machine doesn't pass (all of them without a report).
+fn privacy_missing(info: &Info) -> Vec<&'static str> {
     match &info.privacy {
-        Some(p) => p.missing(require).into_iter().map(String::from).collect(),
-        None => require.to_vec(),
+        Some(p) => p.missing(),
+        None => crate::privacy::CHECKS.iter().map(|(n, _)| *n).collect(),
     }
 }
 
@@ -132,39 +130,80 @@ fn scrub(body: bytes::Bytes) -> bytes::Bytes {
     serde_json::to_vec(&map).map(bytes::Bytes::from).unwrap_or(body)
 }
 
-/// Send our presence to every friend; their replies carry their presence back.
+/// Send our presence to every friend; their replies carry their presence back. A friend
+/// we couldn't reach is retried when its backoff ends (5 s, doubling), not at the next
+/// minute, so two machines that start together find each other within seconds.
 pub fn spawn_presence(s: ClientState) {
     let mut changes = s.owner.changes.subscribe();
     let mut friend_changes = s.friends.subscribe();
     tokio::spawn(async move {
+        // Dials made before we reach a relay fail; wait for it briefly.
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.endpoint.online()).await;
+        let mut targets: Option<Vec<EndpointId>> = None;
         loop {
             // Pushes run in the background; dropping the set would cancel them.
-            push_all(&s).await.detach_all();
-            tokio::select! {
-                r = changes.changed() => {
-                    if r.is_err() { return }
-                    // Let a burst of status changes settle before telling everyone.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    changes.borrow_and_update();
+            push_to(&s, targets.take()).await.detach_all();
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.tick().await;
+            let full = tokio::time::sleep(crate::presence::PUSH_EVERY);
+            tokio::pin!(full);
+            loop {
+                tokio::select! {
+                    r = changes.changed() => {
+                        if r.is_err() { return }
+                        // Let a burst of status changes settle before telling everyone.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        changes.borrow_and_update();
+                    }
+                    r = friend_changes.changed() => {
+                        if r.is_err() { return }
+                        friend_changes.borrow_and_update();
+                    }
+                    _ = &mut full => {}
+                    _ = tick.tick() => {
+                        let due = retries_due(&s);
+                        if due.is_empty() { continue }
+                        targets = Some(due);
+                    }
                 }
-                r = friend_changes.changed() => {
-                    if r.is_err() { return }
-                    friend_changes.borrow_and_update();
-                }
-                _ = tokio::time::sleep(crate::presence::PUSH_EVERY) => {}
+                break;
             }
         }
     });
 }
 
+/// Friends we couldn't reach whose backoff has ended. Each is marked as being dialed so
+/// the next tick doesn't dial it again; a failed dial sets the real backoff.
+fn retries_due(s: &ClientState) -> Vec<EndpointId> {
+    let now = Instant::now();
+    let mut b = s.backoff.lock().unwrap();
+    let mut due = Vec::new();
+    for (id, (until, _)) in b.iter_mut() {
+        if *until <= now && s.friends.contains(id) && !s.presence.get(id).is_some_and(|x| x.fresh()) {
+            *until = now + DIAL_TIMEOUT * 2;
+            due.push(*id);
+        }
+    }
+    due
+}
+
 pub async fn push_all(s: &ClientState) -> tokio::task::JoinSet<()> {
+    push_to(s, None).await
+}
+
+/// Push our presence to these friends (None = all of them, except those in backoff;
+/// a list = retries, dialed even though they are in backoff).
+async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task::JoinSet<()> {
     let mut set = tokio::task::JoinSet::new();
     let Ok(body) = serde_json::to_vec(&s.owner.info()) else { return set };
     for (_, id) in s.friends.snapshot() {
-        let (s, body) = (s.clone(), body.clone());
+        if only.as_ref().is_some_and(|o| !o.contains(&id)) {
+            continue;
+        }
+        let (s, body, retry) = (s.clone(), body.clone(), only.is_some());
         set.spawn(async move {
             let head = ReqHead { method: "POST".into(), path: proto::PRESENCE_PATH.into(), content_type: None };
-            match open_request(&s, id, &head, &body).await {
+            match open_request_with(&s, id, &head, &body, retry).await {
                 Ok((rh, mut recv)) if rh.status == 200 => {
                     if let Ok(b) = recv.read_to_end(1024 * 1024).await
                         && let Ok(info) = serde_json::from_slice::<Info>(&b)
@@ -183,7 +222,7 @@ pub async fn push_all(s: &ClientState) -> tokio::task::JoinSet<()> {
 /// GET /v1/models: every model some friend can serve right now.
 async fn models(State(s): State<ClientState>) -> Response {
     let mut data: Vec<serde_json::Value> = Vec::new();
-    for (friend, _, info) in available_now(&s).into_iter().filter(|(_, _, i)| privacy_missing(&s.require, i).is_empty()) {
+    for (friend, _, info) in available_now(&s).into_iter().filter(|(_, _, i)| privacy_missing(i).is_empty()) {
         for m in info.models {
             if !data.iter().any(|d| d["id"] == m) {
                 data.push(serde_json::json!({"id": m, "object": "model", "owned_by": friend.name}));
@@ -204,6 +243,9 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
                 "online": seen.as_ref().is_some_and(|x| x.fresh()),
                 "last_seen": seen.as_ref().map(|x| x.unix),
                 "info": seen.map(|x| x.info),
+                "snoop": s.presence.snoops().about(&id).into_iter()
+                    .map(|(at, via)| serde_json::json!({"at": at, "via": via}))
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -289,15 +331,15 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         .filter(|(_, _, i)| model.as_ref().is_none_or(|m| i.models.iter().any(|x| x == m)))
         .collect();
     let candidates: Vec<_> =
-        serving_model.iter().copied().filter(|(_, _, i)| privacy_missing(&s.require, i).is_empty()).collect();
+        serving_model.iter().copied().filter(|(_, _, i)| privacy_missing(i).is_empty()).collect();
     if candidates.is_empty() && !serving_model.is_empty() {
         let why: Vec<String> = serving_model
             .iter()
-            .map(|(f, _, i)| format!("{} lacks {}", f.name, privacy_missing(&s.require, i).join(", ")))
+            .map(|(f, _, i)| format!("{} lacks {}", f.name, privacy_missing(i).join(", ")))
             .collect();
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
-            &format!("no available friend passes your privacy requirements (client.require): {}", why.join("; ")),
+            &format!("no available friend passes every privacy check: {}", why.join("; ")),
         );
     }
     if candidates.is_empty() {
@@ -374,7 +416,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
 }
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(6);
-const BACKOFF_MIN: Duration = Duration::from_secs(60);
+const BACKOFF_MIN: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 struct UsageGuard {
@@ -393,8 +435,9 @@ impl Drop for UsageGuard {
     }
 }
 
-async fn connection(s: &ClientState, id: EndpointId) -> Result<Connection> {
-    if let Some((until, _)) = s.backoff.lock().unwrap().get(&id)
+async fn connection(s: &ClientState, id: EndpointId, ignore_backoff: bool) -> Result<Connection> {
+    if !ignore_backoff
+        && let Some((until, _)) = s.backoff.lock().unwrap().get(&id)
         && Instant::now() < *until
     {
         bail!("unreachable recently, retrying later");
@@ -418,6 +461,7 @@ async fn connection(s: &ClientState, id: EndpointId) -> Result<Connection> {
             let next = b.get(&id).map_or(BACKOFF_MIN, |(_, d)| (*d * 2).min(BACKOFF_MAX));
             b.insert(id, (Instant::now() + next, next));
             *slot = None;
+            tracing::debug!(friend = %id.fmt_short(), "unreachable, retrying in {next:?}");
             match failed {
                 Ok(Err(e)) => Err(e.into()),
                 _ => Err(anyhow!("connect timed out")),
@@ -432,7 +476,17 @@ async fn open_request(
     head: &ReqHead,
     body: &[u8],
 ) -> Result<(RespHead, iroh::endpoint::RecvStream)> {
-    let conn = connection(s, id).await?;
+    open_request_with(s, id, head, body, false).await
+}
+
+async fn open_request_with(
+    s: &ClientState,
+    id: EndpointId,
+    head: &ReqHead,
+    body: &[u8],
+    ignore_backoff: bool,
+) -> Result<(RespHead, iroh::endpoint::RecvStream)> {
+    let conn = connection(s, id, ignore_backoff).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_head(&mut send, head).await?;
     tokio::io::AsyncWriteExt::write_all(&mut send, body).await?;

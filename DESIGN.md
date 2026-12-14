@@ -99,7 +99,7 @@ Be honest about the limit: **software can't fully hide prompts from someone who 
 
 **The model process (managed profiles).** ibd starts it as `systemd-run --user --scope -p MemorySwapMax=0 -- ibd __sandbox-exec SPEC -- <start command>`. `__sandbox-exec` sets `RLIMIT_CORE=0` and applies a Landlock ruleset (ABI 10, best effort) to the whole process tree:
 - Reads: system folders, the start program's folder, `cwd`, and the profile's `read` list.
-- Writes: only a private folder in `$XDG_RUNTIME_DIR` (RAM). It's set as `TMPDIR` and deleted at unload. Existing device nodes in `/dev` can be written and ioctl'd, for the GPU, but nothing can be created there, so nothing is left in `/dev/shm`. A process may write its own `/proc` entries (e.g. `oom_score_adj`).
+- Writes: a private folder in `$XDG_RUNTIME_DIR` (RAM), set as `TMPDIR` and deleted at unload; the GPU driver's shader caches, if they exist (compiled GPU programs; without them every load recompiles mid-answer, which cost roughly a quarter of decode speed); and the existing files in the profile's `write` list, which may only be rewritten (WriteFile and Truncate on the file itself), so nothing new can be created on disk. Existing device nodes in `/dev` can be written and ioctl'd, for the GPU, but nothing can be created there, so nothing is left in `/dev/shm`. A process may write its own `/proc` entries (e.g. `oom_score_adj`).
 - Network: no TCP connect, no UDP, no connecting to pathname unix sockets (D-Bus, X11, Wayland), no signals or abstract sockets outside the sandbox. TCP bind is allowed only on the endpoint's port.
 - Output is discarded.
 - `api_key_env` gives the runtime a fresh random API key at every start, and ibd sends it as a bearer token.
@@ -110,26 +110,30 @@ Be honest about the limit: **software can't fully hide prompts from someone who 
 **Debugger check.** While the model is loaded, ibd checks `TracerPid` for every process in its group every 2 s. If anything is attached:
 - all requests are cut and the model is unloaded;
 - sharing stays off until ibd restarts;
-- the time is kept in `privacy.json` for 30 days and shown to friends.
+- the time is kept in `privacy.json` for 30 days and sent to friends at once (a status change pushes presence);
+- for 30 days the machine doesn't load the model to share.
 
-**Privacy report.** The report (`Info.privacy`, `privacy::Posture`) is sent with presence. `client.require` lists the checks that must pass before prompts go to a friend: `managed`, `sandboxed`, `no_swap`, `ptrace_restricted`, `api_key`, `no_debugger`. No extra signature is needed: iroh already authenticates the sender, and the owner holds the key anyway.
+**Snooping reports.** Each friend keeps its own copy of a report in `snoop-reports.json` for 30 days and judges the owner by that copy, so deleting `privacy.json` or restarting doesn't clear it. A new report raises a desktop notification (`notify-send`). Each daemon passes on the reports it heard first-hand (`Info.snoop_reports`); a friend who was offline hears it from someone else and shows "reported by …". Reports are only kept about one's own friends, and relayed reports aren't relayed again.
+
+**Privacy report.** The report (`Info.privacy`, `privacy::Posture`) is sent with presence. It includes the files the model may update. Every machine must pass all six checks (`managed`, `sandboxed`, `no_swap`, `ptrace_restricted`, `api_key`, `no_debugger`): requesters only send prompts to machines that do, and an owner that doesn't won't share. This isn't configurable, so everyone runs the same setup. No extra signature is needed: iroh already authenticates the sender, and the owner holds the key anyway.
 
 ### What this doesn't cover
 
-- **An owner who means to read prompts.** Everything above runs as the owner's uid and is reported by the owner's own ibd. Root, a modified ibd, an edited start script or `LD_PRELOAD` can all get around it. The debugger check misses `/proc/<pid>/mem` reads by root, because those don't set `TracerPid`. Only confidential-computing hardware would fix this. A partial step up would be running ibd and the runtime as a dedicated system user, which needs sudo to set up.
+- **An owner who means to read prompts.** Everything above runs as the owner's uid and is reported by the owner's own ibd. Root, a modified ibd, an edited start script or `LD_PRELOAD` can all get around it. The debugger check misses `/proc/<pid>/mem` reads by root, because those don't set `TracerPid`. Only confidential-computing hardware would fix this. Running ibd and the runtime as a dedicated system user was considered and left out: nothing short of deliberate tampering reads prompts today, and it would need root to install.
 - **The API key is readable** in `/proc/<pid>/environ` by the owner's own programs. It stops web pages and other users, not the owner.
 - **Cache timing between friends.** RustingStrata reuses the KV cache when a request extends the previous one. A friend could time their own requests to guess whether another friend's prompt started the same way. RustingStrata's `--api-keys` (per-key cache) would separate friends; the owner's launch script would have to pass it.
-- **Unmanaged runtimes** (`manage = false`) get none of the model protections, and their report says so: `managed` and `sandboxed` fail.
+- **Unmanaged runtimes** (`manage = false`) get none of the model protections, so they fail `managed` and `sandboxed` and can't share.
+- **A made-up report.** A relayed report is only as honest as the friend who passed it on. One friend could invent a report and keep prompts away from another for 30 days. The report shows who passed it on.
+- **What the model writes to the files it may update.** A modified runtime could hide data in them. That's the same as the deliberate-owner case above.
 
 ### Still to do
 
 - Show the report in the GUI.
 - Hash the runtime binary itself. Today only the start program is hashed.
-- An optional dedicated-user install.
 
 ## Presence
 
-Each daemon pushes a short status to every friend whenever it changes (loaded, serving, owner back, offline) and every minute; the reply carries the friend's status back. Requests go only to friends whose last report (under 150 s old) says they're available, so an offline friend never delays anything. A daemon sends "offline" as it shuts down.
+Each daemon pushes a short status to every friend whenever it changes (loaded, serving, owner back, offline) and every minute; the reply carries the friend's status back. Requests go only to friends whose last report (under 150 s old) says they're available, so an offline friend never delays anything. A daemon sends "offline" as it shuts down. A friend that can't be reached is retried 5 s later, then 10, 20, … up to 5 minutes, and the first push waits (up to 10 s) until this machine reaches an iroh relay. Before, a failed first dial meant a 60 s backoff that the next one-minute push could fall inside, so two machines starting together could take two minutes to see each other.
 
 ## Token usage
 

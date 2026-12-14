@@ -6,8 +6,11 @@
 //! applies a Landlock ruleset and then execs the real command, so the whole runtime
 //! process tree:
 //!
-//! - can't write anywhere except a private folder in RAM that is deleted at unload, so
-//!   no logs, saved chats, prompt caches or crash dumps reach the disk;
+//! - can't write anywhere except a private folder in RAM that is deleted at unload, the
+//!   GPU driver's shader caches (compiled GPU programs, no prompt data; without them every
+//!   load recompiles mid-answer and runs slower) and paths the owner listed (such as a
+//!   runtime's expert-usage profile), so no logs, saved chats, prompt caches or crash
+//!   dumps reach the disk;
 //! - can't open network connections or send UDP: it may only listen on its own port;
 //! - can't connect to other programs' unix sockets or signal processes outside it.
 //!
@@ -34,6 +37,20 @@ pub const EXEC_ARG: &str = "__sandbox-exec";
 /// System folders the runtime may read (and execute from).
 const SYSTEM_READ: &[&str] =
     &["/usr", "/etc", "/opt", "/sys", "/bin", "/sbin", "/lib", "/lib64", "/run/opengl-driver"];
+
+/// GPU driver shader caches, relative to the cache folder (~/.cache).
+const GPU_CACHES: &[&str] = &["mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders", "nvidia"];
+
+/// The GPU shader cache folders that exist. They hold compiled GPU programs only.
+fn gpu_caches() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".cache")));
+    let mut out: Vec<PathBuf> = cache.iter().flat_map(|c| GPU_CACHES.iter().map(move |d| c.join(d))).collect();
+    out.extend(home.map(|h| h.join(".nv")));
+    out.extend(std::env::var_os("MESA_SHADER_CACHE_DIR").map(PathBuf::from));
+    out.retain(|p| p.is_dir());
+    out
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Spec {
@@ -80,8 +97,20 @@ fn restrict(spec: &Spec) -> Result<&'static str> {
     rs = rs.add_rule(PathBeneath::new(PathFd::new("/dev")?, read | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::IoctlDev))?;
     // A process may adjust its own /proc entries (e.g. oom_score_adj).
     rs = rs.add_rule(PathBeneath::new(PathFd::new("/proc")?, read | AccessFs::WriteFile | AccessFs::Truncate))?;
+    // Folders (the private RAM folder) get full rights. A listed file may only be
+    // rewritten: nothing new can be created next to it.
     for p in &spec.write {
-        rs = rs.add_rule(PathBeneath::new(PathFd::new(p)?, all))?;
+        let rights = if p.is_dir() {
+            all
+        } else {
+            (read | AccessFs::WriteFile | AccessFs::Truncate) & AccessFs::from_file(abi)
+        };
+        rs = rs.add_rule(PathBeneath::new(PathFd::new(p)?, rights))?;
+    }
+    for p in gpu_caches() {
+        if let Ok(fd) = PathFd::new(&p) {
+            rs = rs.add_rule(PathBeneath::new(fd, all))?;
+        }
     }
     rs = rs.add_rule(NetPort::new(spec.port, AccessNet::BindTcp))?;
     let st = rs.restrict_self()?;

@@ -49,6 +49,8 @@ pub struct OwnerShared {
     /// How private prompts are here; None when this machine isn't shared.
     pub privacy: Mutex<Option<crate::privacy::Posture>>,
     pub debugger: crate::privacy::DebuggerLog,
+    /// Snooping reports about friends' machines, passed on to other friends.
+    pub snoops: Arc<crate::snoop::SnoopLog>,
 }
 
 impl OwnerShared {
@@ -59,6 +61,7 @@ impl OwnerShared {
         meter: Arc<crate::energy::Meter>,
         energy: crate::config::EnergyConfig,
         debugger: crate::privacy::DebuggerLog,
+        snoops: Arc<crate::snoop::SnoopLog>,
     ) -> anyhow::Result<Arc<Self>> {
         let hours = crate::schedule::Schedule::new(&energy.hours)?;
         Ok(Arc::new(Self {
@@ -80,6 +83,7 @@ impl OwnerShared {
             changes: watch::channel(0).0,
             privacy: Mutex::new(None),
             debugger,
+            snoops,
         }))
     }
 
@@ -142,6 +146,7 @@ impl OwnerShared {
                 p.debugger_seen = self.debugger.recent();
                 p
             }),
+            snoop_reports: self.snoops.first_hand(),
         }
     }
 
@@ -187,10 +192,10 @@ impl Controller {
     /// outside sharing hours -> finish running requests and unload.
     pub async fn run(mut self, mut idle: watch::Receiver<bool>, shutdown: CancellationToken) {
         let mut serving = false;
-        let mut tampered = false;
+        let mut stay_off = false;
         self.update_privacy();
         'outer: loop {
-            if tampered {
+            if stay_off {
                 // Stay off until ibd is restarted.
                 tokio::select! {
                     _ = shutdown.cancelled() => break 'outer,
@@ -216,7 +221,13 @@ impl Controller {
                     self.shared.set_status(reason);
                 }
             } else if is_idle {
-                if let Some(reason) = blocked {
+                if let Some(t) = self.shared.debugger.recent().into_iter().max() {
+                    // Friends won't send prompts for 30 days; don't load the model for nothing.
+                    let until = chrono::DateTime::from_timestamp(t + 30 * 86400, 0)
+                        .map(|d| d.with_timezone(&chrono::Local).format("%b %-d").to_string())
+                        .unwrap_or_default();
+                    self.shared.set_status(format!("not sharing until {until}: a debugger attached to the model"));
+                } else if let Some(reason) = blocked {
                     self.shared.set_status(reason);
                 } else if let Some(max) = self.gpu_busy_max
                     && let Some(busy) = crate::idle::gpu_busy_percent()
@@ -230,6 +241,16 @@ impl Controller {
                     match self.runtime.start().await {
                         Ok(()) => {
                             self.update_privacy();
+                            let missing = self.shared.privacy.lock().unwrap().as_ref().map(|p| p.missing()).unwrap_or_default();
+                            if !missing.is_empty() {
+                                // Friends wouldn't send prompts anyway; say why instead.
+                                self.runtime.stop().await;
+                                let why = missing.join(", ");
+                                warn!(missing = %why, "not sharing: this machine doesn't pass every privacy check");
+                                self.shared.set_status(format!("not sharing: lacks {why}"));
+                                stay_off = true;
+                                continue;
+                            }
                             *self.shared.models.lock().unwrap() = self.runtime.models().await;
                             *self.shared.cancel.lock().unwrap() = CancellationToken::new();
                             self.shared.loaded.store(true, Ordering::SeqCst);
@@ -267,7 +288,7 @@ impl Controller {
                     self.shared.debugger.record();
                     self.shared.set_status("stopped: a debugger attached to the model (restart ibd to share again)");
                     serving = false;
-                    tampered = true;
+                    stay_off = true;
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -298,6 +319,7 @@ impl Controller {
         p.sandbox = run.sandbox.clone();
         p.model_swap_off = run.swap_off;
         p.api_key = run.api_key;
+        p.writes = run.writes.clone();
         p.runtime_hash = self.runtime.start_hash();
         p.ptrace_scope = crate::privacy::ptrace_scope();
         p.disk_swap = crate::privacy::disk_swap();

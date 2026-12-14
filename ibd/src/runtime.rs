@@ -43,6 +43,8 @@ pub struct RunPrivacy {
     pub sandbox: Option<String>,
     pub swap_off: bool,
     pub api_key: bool,
+    /// Files outside RAM the model may update, as friends see them (folders end in '/').
+    pub writes: Vec<String>,
 }
 
 pub struct Runtime {
@@ -154,8 +156,15 @@ impl Runtime {
         let (prog, args) = if self.profile.sandbox {
             let private = crate::sandbox::private_dir("model")?;
             self.private = Some(private.clone());
-            let spec = self.sandbox_spec(&start, &private)?;
+            let spec = match self.sandbox_spec(&start, &private) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.cleanup();
+                    return Err(e);
+                }
+            };
             status_file = Some(spec.status_file.clone());
+            privacy.writes = spec.write.iter().skip(1).map(|p| shown_path(p)).collect();
             let (p, a) = crate::sandbox::wrap(&start, &spec, self.profile.no_swap)?;
             (p.into_os_string(), a)
         } else {
@@ -287,9 +296,29 @@ impl Runtime {
             read.push(expand_tilde(cwd).into());
         }
         let mut write = vec![private.to_path_buf()];
-        write.extend(self.profile.write.iter().map(|p| PathBuf::from(expand_tilde(p))));
+        for p in &self.profile.write {
+            let path = PathBuf::from(expand_tilde(p));
+            if !path.exists() {
+                bail!("write path {} doesn't exist (only existing files can be made writable)", path.display());
+            }
+            write.push(path);
+        }
         Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".landlock") })
     }
+}
+
+/// A path as friends see it: home shown as ~, folders with a trailing '/'.
+fn shown_path(p: &Path) -> String {
+    let mut s = p.display().to_string();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Ok(rest) = p.strip_prefix(&home)
+    {
+        s = format!("~/{}", rest.display());
+    }
+    if p.is_dir() && !s.ends_with('/') {
+        s.push('/');
+    }
+    s
 }
 
 /// Is a process with this name (as in /proc/<pid>/comm) running?

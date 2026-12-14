@@ -91,6 +91,10 @@ pub struct Info {
     /// How private prompts are on this machine (reported by the owner's ibd).
     #[serde(default)]
     pub privacy: Option<crate::privacy::Posture>,
+    /// Snooping on other machines that their own ibd reported to this one, passed on so
+    /// friends who were offline at the time hear about it.
+    #[serde(default)]
+    pub snoop_reports: Vec<crate::snoop::Report>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -11,10 +11,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// Requirement names a requester can list in `client.require`.
+/// The privacy checks. Every machine must pass all of them: prompts only go to friends
+/// that do, and a machine that doesn't won't share.
 pub const CHECKS: &[(&str, &str)] = &[
     ("managed", "ibd starts the model itself: its output is discarded and core dumps are off"),
-    ("sandboxed", "the model can't write files or use the network (Landlock)"),
+    ("sandboxed", "the model can't create files or use the network (Landlock); it may only update the files listed"),
     ("no_swap", "prompts can't be swapped to disk"),
     ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1)"),
     ("api_key", "other programs on the machine can't use the model's API"),
@@ -37,6 +38,10 @@ pub struct Posture {
     pub ptrace_scope: u8,
     /// The model's API needs a key that only ibd knows.
     pub api_key: bool,
+    /// Files outside RAM the model may update (besides GPU shader caches). A folder is
+    /// shown with a trailing '/' and fails the `sandboxed` check.
+    #[serde(default)]
+    pub writes: Vec<String>,
     /// Hash of the runtime's start program, so friends can see when it changes.
     pub runtime_hash: Option<String>,
     /// Unix times a debugger was found attached to the model (last 30 days).
@@ -48,7 +53,7 @@ impl Posture {
     pub fn check(&self, name: &str) -> bool {
         match name {
             "managed" => self.managed,
-            "sandboxed" => self.sandbox.as_deref() == Some("full"),
+            "sandboxed" => self.sandbox.as_deref() == Some("full") && !self.writes.iter().any(|w| w.ends_with('/')),
             "no_swap" => !self.disk_swap || (self.model_swap_off && self.ibd_swap_off),
             "ptrace_restricted" => self.ptrace_scope >= 1,
             "api_key" => self.api_key,
@@ -57,9 +62,9 @@ impl Posture {
         }
     }
 
-    /// Requirements this posture doesn't meet.
-    pub fn missing<'a>(&self, require: &'a [String]) -> Vec<&'a str> {
-        require.iter().map(String::as_str).filter(|r| !self.check(r)).collect()
+    /// Checks this posture doesn't pass.
+    pub fn missing(&self) -> Vec<&'static str> {
+        CHECKS.iter().map(|(n, _)| *n).filter(|n| !self.check(n)).collect()
     }
 
     /// One line, e.g. "sandboxed, no swap, ptrace restricted; missing: api key".
@@ -72,16 +77,6 @@ impl Posture {
             _ => format!("{}; missing: {}", fmt(ok), fmt(no)),
         }
     }
-}
-
-pub fn validate_requirements(require: &[String]) -> anyhow::Result<()> {
-    for r in require {
-        if !CHECKS.iter().any(|(n, _)| n == r) {
-            let names: Vec<_> = CHECKS.iter().map(|(n, _)| *n).collect();
-            anyhow::bail!("unknown privacy requirement {r:?} in client.require (known: {})", names.join(", "));
-        }
-    }
-    Ok(())
 }
 
 pub fn ptrace_scope() -> u8 {
@@ -178,10 +173,11 @@ mod tests {
         p.model_swap_off = true;
         p.ibd_swap_off = true;
         assert!(p.check("no_swap"));
-        let req = vec!["sandboxed".to_string(), "api_key".to_string()];
-        assert_eq!(p.missing(&req), vec!["api_key"]);
-        assert!(validate_requirements(&req).is_ok());
-        assert!(validate_requirements(&["nope".into()]).is_err());
+        assert_eq!(p.missing(), vec!["api_key"]);
         assert!(p.summary().contains("missing: api key"));
+        p.writes = vec!["~/.cache/x/profile.f32".into()];
+        assert!(p.check("sandboxed"));
+        p.writes.push("~/.cache/x/".into());
+        assert_eq!(p.missing(), vec!["sandboxed", "api_key"]);
     }
 }

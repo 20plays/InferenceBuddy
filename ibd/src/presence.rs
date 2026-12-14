@@ -33,11 +33,26 @@ impl Seen {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PresenceBook(Arc<Mutex<HashMap<EndpointId, Seen>>>);
+#[derive(Debug, Clone)]
+pub struct PresenceBook(Arc<Mutex<HashMap<EndpointId, Seen>>>, Arc<crate::snoop::SnoopLog>);
 
 impl PresenceBook {
-    pub fn record(&self, id: EndpointId, info: Info) {
+    pub fn new(snoops: Arc<crate::snoop::SnoopLog>) -> Self {
+        Self(Default::default(), snoops)
+    }
+
+    pub fn snoops(&self) -> &crate::snoop::SnoopLog {
+        &self.1
+    }
+
+    pub fn record(&self, id: EndpointId, mut info: Info) {
+        // Keep our own copy of any snooping report, and judge the friend by that copy:
+        // the owner deleting their record doesn't make it go away.
+        let own = info.privacy.as_ref().map(|p| p.debugger_seen.clone()).unwrap_or_default();
+        self.1.note(id, &own, &info.snoop_reports);
+        if let Some(p) = info.privacy.as_mut() {
+            p.debugger_seen = self.1.about(&id).into_iter().map(|(t, _)| t).collect();
+        }
         // A daemon says "offline" as it shuts down: seen now, but not online.
         let at = if info.status == OFFLINE { Instant::now() - TTL } else { Instant::now() };
         let seen = Seen { at, unix: crate::history::now(), info };

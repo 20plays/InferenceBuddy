@@ -13,6 +13,7 @@ mod proto;
 mod privacy;
 mod runtime;
 mod sandbox;
+mod snoop;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -123,7 +124,7 @@ async fn async_main() -> Result<()> {
             let cfg = config::load_config(&home)?;
             let url = format!("http://{}/ib/friends", cfg.client.listen);
             let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
-            print_friends(&resp.json().await?, &cfg.client.require);
+            print_friends(&resp.json().await?);
         }
         Cmd::Usage => {
             let cfg = config::load_config(&home)?;
@@ -194,10 +195,11 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         warn!("could not disable core dumps: {e}");
     }
     let cfg = config::load_config(home)?;
-        let key = identity::load_or_create(home)?;
+    let key = identity::load_or_create(home)?;
 
     let friends = friends::FriendBook::load(home)?;
     friends.spawn_watch(home.to_path_buf());
+    let snoops = Arc::new(snoop::SnoopLog::load(home, friends.clone()));
 
     let endpoint = Endpoint::builder(presets::N0).secret_key(key).bind().await?;
     info!(id = %endpoint.id(), "this machine's id");
@@ -217,7 +219,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     }
     let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
     let ledger = Arc::new(usage::Ledger::open(home));
-    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home))?;
+    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home), snoops.clone())?;
     {
         // Sample GPU power while the model is loaded.
         let shared = shared.clone();
@@ -238,7 +240,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let mut controller_task = None;
     let mut idle_test_tx = None;
     let mut handler_runtime = None;
-    let presence = presence::PresenceBook::default();
+    let presence = presence::PresenceBook::new(snoops);
     let backoff: client::Backoff = Default::default();
 
     let runtime_key = cfg.owner.runtime.clone().filter(|_| cfg.owner.enabled);
@@ -286,7 +288,6 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         backoff: backoff.clone(),
         owner: shared,
         idle_test: idle_test_tx.map(Arc::new),
-        require: Arc::new(cfg.client.require.clone()),
     };
     client::spawn_presence(state.clone());
     let goodbye = state.clone();
@@ -392,7 +393,7 @@ fn print_usage(v: &serde_json::Value) {
     println!("(~ = some token counts were estimated because the model didn't report usage)");
 }
 
-fn print_friends(rows: &serde_json::Value, require: &[String]) {
+fn print_friends(rows: &serde_json::Value) {
     use chrono::{Local, TimeZone};
     let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else {
         println!("No friends yet. Add one with: ibd friend add <name> <id>");
@@ -441,20 +442,25 @@ fn print_friends(rows: &serde_json::Value, require: &[String]) {
                 totals_line(&info["usage"]["served"]).3
             );
         }
+        for s in r["snoop"].as_array().into_iter().flatten() {
+            let via = s["via"].as_str().map(|v| format!(" (reported by {v})")).unwrap_or_default();
+            let at = s["at"].as_i64().unwrap_or(0);
+            println!("{:<14} WARNING: a debugger attached to their model on {}{via}", "", when(at));
+        }
+        // A friend who doesn't share has no privacy report to show.
+        let shares = !info["runtime"].is_null();
         match serde_json::from_value::<privacy::Posture>(info["privacy"].clone()) {
             Ok(p) => {
                 println!("{:<14} privacy: {}", "", p.summary());
-                for t in &p.debugger_seen {
-                    println!("{:<14} WARNING: a debugger attached to their model on {}", "", when(*t));
+                if !p.writes.is_empty() {
+                    println!("{:<14} the model may update: {}", "", p.writes.join(", "));
                 }
-                let missing = p.missing(require);
+                let missing = p.missing();
                 if !missing.is_empty() {
-                    println!("{:<14} won't get your prompts: lacks {} (client.require)", "", missing.join(", "));
+                    println!("{:<14} won't get your prompts: lacks {}", "", missing.join(", "));
                 }
             }
-            Err(_) if !require.is_empty() => {
-                println!("{:<14} won't get your prompts: no privacy report (client.require)", "")
-            }
+            Err(_) if shares => println!("{:<14} won't get your prompts: no privacy report", ""),
             Err(_) => {}
         }
         if let Some(days) = stats["history_days"].as_f64().filter(|d| *d < 7.0) {
