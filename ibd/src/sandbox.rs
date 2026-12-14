@@ -137,7 +137,14 @@ pub fn swap_scope_works() -> bool {
 
 /// The program and arguments that start `start` inside the sandbox.
 pub fn wrap(start: &[String], spec: &Spec, no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
-    let exe = std::env::current_exe().context("finding ibd's own binary")?;
+    let mut exe = std::env::current_exe().context("finding ibd's own binary")?;
+    // ibd was updated while running: Linux reports the old file as "… (deleted)". Use the
+    // new one at the same path (this process is non-dumpable, so /proc/self/exe is closed).
+    if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)"))
+        && Path::new(path).exists()
+    {
+        exe = PathBuf::from(path);
+    }
     let mut inner: Vec<OsString> =
         vec![exe.clone().into(), EXEC_ARG.into(), serde_json::to_string(spec)?.into(), "--".into()];
     inner.extend(start.iter().map(OsString::from));

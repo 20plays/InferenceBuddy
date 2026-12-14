@@ -10,6 +10,8 @@ use std::{
 };
 
 const UNIT: &str = "ibd.service";
+/// First line of a unit this app wrote (one without it was written by hand).
+const UNIT_MARK: &str = "# Written by the InferenceBuddy app.";
 
 pub struct Service {
     pub home: PathBuf,
@@ -52,9 +54,10 @@ impl Service {
 
     fn unit_text(bin: &Path) -> String {
         format!(
-            "# Written by the InferenceBuddy app.\n\
+            "{UNIT_MARK}\n\
 [Unit]\n\
 Description=InferenceBuddy (share idle AI compute with friends)\n\
+PartOf=graphical-session.target\n\
 After=graphical-session.target network-online.target\n\
 \n\
 [Service]\n\
@@ -68,16 +71,21 @@ MemorySwapMax=0\n\
 NoNewPrivileges=true\n\
 \n\
 [Install]\n\
-WantedBy=default.target\n",
-            bin.display()
+WantedBy=graphical-session.target\n",
+            bin.display(),
         )
     }
 
-    /// Write (or update) the user unit so it runs this ibd.
+    /// Write (or update) the user unit so it runs this ibd. A unit someone wrote by hand
+    /// (not marked as ours) is left as it is.
     fn install_unit(&self, bin: &Path) -> Result<(), String> {
         let path = Self::unit_path().ok_or("no config folder")?;
         let text = Self::unit_text(bin);
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        let current = std::fs::read_to_string(&path).ok();
+        if current.as_deref().is_some_and(|c| !c.starts_with(UNIT_MARK)) {
+            return Ok(());
+        }
+        if current.as_deref() != Some(text.as_str()) {
             std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
             std::fs::write(&path, text).map_err(|e| e.to_string())?;
             systemctl(&["daemon-reload"])?;

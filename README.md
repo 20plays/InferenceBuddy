@@ -55,7 +55,7 @@ Edit `~/.local/share/inferencebuddy/config.toml` (created on first run). To shar
 - `[[owner.schedule]]`: when you expect to be free; friends see it next to your real availability.
 - `[energy]`: your electricity price, a daily or weekly budget (sharing stops for the day once it's used), sharing hours (e.g. off-peak only), and daily allowances per friend in kWh or tokens. Energy is the GPU's draw above your idle desktop, measured while the model is loaded, plus an optional `extra_watts` estimate for the CPU and RAM.
 
-Run it in the background (starts with your desktop session):
+With the app, you don't need this: it installs and starts the service itself (and leaves a unit you installed by hand as it is). Without the app, run it in the background (starts with your desktop session):
 
 ```bash
 mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/systemd/user/

@@ -176,7 +176,7 @@ impl Runtime {
             .stdin(Stdio::null())
             // Runtime output is discarded: it could contain request text.
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(debug_stderr())
             .process_group(0)
             .kill_on_drop(true);
         if let Some(private) = &self.private {
@@ -341,4 +341,16 @@ fn vram_free_mib() -> Option<u64> {
         }
     }
     best
+}
+
+/// Debug builds only: IBD_DEBUG_RUNTIME_STDERR=<file> keeps the runtime's stderr there.
+/// Never in release builds, since it could hold request text.
+fn debug_stderr() -> Stdio {
+    if cfg!(debug_assertions)
+        && let Some(p) = std::env::var_os("IBD_DEBUG_RUNTIME_STDERR")
+        && let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(p)
+    {
+        return f.into();
+    }
+    Stdio::null()
 }

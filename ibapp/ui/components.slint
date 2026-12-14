@@ -453,6 +453,9 @@ export component CodeBox inherits Rectangle {
         padding-right: 4px;
         spacing: 8px;
         Text {
+            // Take what's left; the code is cut with … when it doesn't fit.
+            horizontal-stretch: 1;
+            preferred-width: 0px;
             text: code;
             font-family: "monospace";
             font-size: Theme.t-sm;

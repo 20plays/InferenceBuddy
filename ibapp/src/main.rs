@@ -714,7 +714,14 @@ impl Worker {
                 let r = self.api.post("/ib/device/remove", json!({"name": name}));
                 self.result(r, |v| v["message"].as_str().unwrap_or("Removed.").to_string());
             }
-            Cmd::SaveSettings(s) => {
+            Cmd::SaveSettings(mut s) => {
+                // Pause, the model and per-friend limits are changed elsewhere (maybe since
+                // this form loaded): keep what ibd has now.
+                if let Ok(cur) = self.api.get("/ib/settings") {
+                    for k in ["paused", "runtime", "friend_caps"] {
+                        s[k] = cur["settings"][k].clone();
+                    }
+                }
                 let r = self.api.post("/ib/settings", s);
                 self.save_reply(&r);
                 self.result(r, |_| "Saved.".into());
@@ -892,6 +899,10 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                 let _ = tx.send(Cmd::Navigate(*p));
                 if *p == 5 && std::env::var_os("IBAPP_SNAPSHOT_EDITOR").is_some() {
                     let _ = tx.send(Cmd::NewProfile);
+                }
+                if *p == 6 && std::env::var_os("IBAPP_SNAPSHOT_PAUSE_SAVE").is_some() {
+                    ui.invoke_toggle_pause();
+                    ui.invoke_save_settings();
                 }
                 if *p == 1
                     && let Ok(text) = std::env::var("IBAPP_SNAPSHOT_CHAT")

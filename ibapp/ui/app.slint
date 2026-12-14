@@ -686,17 +686,18 @@ export component AppWindow inherits Window {
                                     alignment: start;
                                     for m in g.members: Rectangle {
                                         height: 30px;
-                                        width: mrow.preferred-width + 14px;
+                                        width: mrow.preferred-width + 20px;
                                         border-radius: 15px;
                                         background: mta.has-hover && !m.you ? Theme.hover : Theme.sunken;
                                         border-width: 1px;
                                         border-color: pending-remove == "member:" + g.id + m.person ? Theme.bad : Theme.border;
                                         mrow := HorizontalLayout {
                                             x: 4px;
+                                            width: parent.width - 16px;
                                             spacing: 6px;
                                             VerticalLayout { alignment: center; Avatar { initials: m.initials; hue: m.hue; size: 22px; } }
                                             Text { text: m.you ? m.name + " (you)" : m.name; color: Theme.text; font-size: Theme.t-sm; vertical-alignment: center; }
-                                            if !m.you: VerticalLayout { alignment: center; Dot { state: m.online ? 3 : 0; } }
+                                            VerticalLayout { alignment: center; width: 8px; Dot { state: m.you || m.online ? 3 : 0; } }
                                             if pending-remove == "member:" + g.id + m.person: Text { text: "Remove?"; color: Theme.bad; font-size: Theme.t-sm; font-weight: 600; vertical-alignment: center; }
                                         }
                                         mta := TouchArea {
@@ -1014,7 +1015,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     padding-top: 8px;
                                     alignment: start;
-                                    Button { kind: 2; small: true; text: ed-advanced ? "Hide advanced options" : "Advanced options"; clicked => { ed-advanced = !ed-advanced; } }
+                                    Button { kind: 2; small: true; has-icon: true; icon: @image-url("assets/icons/chevron-right.svg"); text: ed-advanced ? "Hide advanced options" : "Advanced options"; clicked => { ed-advanced = !ed-advanced; } }
                                 }
                                 if ed-advanced && ed-kind == 1: FormRow { label: "Working folder"; control-width: 440px; Field { text <=> ed-folder; placeholder: "Folder the command runs in"; mono: true; } }
                                 if ed-advanced && ed-kind != 2: FormRow { label: "Environment"; help: "KEY=value, comma separated."; control-width: 440px; Field { text <=> ed-env; placeholder: "PORT=18080, HIP_VISIBLE_DEVICES=0"; mono: true; } }
