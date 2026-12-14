@@ -80,6 +80,15 @@ impl Runtime {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
+        // No core dumps from the process that holds prompts. (PR_SET_DUMPABLE resets on
+        // exec, but RLIMIT_CORE is inherited.)
+        // SAFETY: setrlimit is async-signal-safe and touches no shared state.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)
+                    .map_err(std::io::Error::from)
+            });
+        }
         if let Some(cwd) = &self.profile.cwd {
             cmd.current_dir(expand_tilde(cwd));
         }

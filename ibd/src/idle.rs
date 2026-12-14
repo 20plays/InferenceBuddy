@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use wayland_client::{
+    Proxy,
     Connection, Dispatch, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_registry, wl_seat::WlSeat},
@@ -26,13 +27,13 @@ pub enum IdleSource {
     Wayland(Duration),
 }
 
-pub fn spawn(source: IdleSource) -> Result<watch::Receiver<bool>> {
+/// Returns the idle signal and, for the forced source, a sender that tests can use to
+/// flip it (exposed as POST /ib/test/idle/{on,off}).
+pub fn spawn(source: IdleSource) -> Result<(watch::Receiver<bool>, Option<watch::Sender<bool>>)> {
     match source {
         IdleSource::Forced => {
             let (tx, rx) = watch::channel(true);
-            // Keep the sender alive for the life of the process.
-            std::mem::forget(tx);
-            Ok(rx)
+            Ok((rx, Some(tx)))
         }
         IdleSource::Wayland(after) => {
             let (tx, rx) = watch::channel(false);
@@ -45,13 +46,22 @@ pub fn spawn(source: IdleSource) -> Result<watch::Receiver<bool>> {
                         warn!("idle detection stopped: {e:#}");
                     }
                 })?;
-            Ok(rx)
+            Ok((rx, None))
         }
     }
 }
 
 struct State {
-    tx: watch::Sender<bool>,
+    tx: Option<watch::Sender<bool>>,
+    started: std::time::Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    /// Respects idle inhibitors (games, video, apps keeping the screen on).
+    Respectful,
+    /// Input only: ignores inhibitors.
+    InputOnly,
 }
 
 fn run_wayland(conn: Connection, after: Duration, tx: watch::Sender<bool>) -> Result<()> {
@@ -61,34 +71,79 @@ fn run_wayland(conn: Connection, after: Duration, tx: watch::Sender<bool>) -> Re
         .bind(&qh, 1..=2, ())
         .context("compositor does not support ext-idle-notify-v1")?;
     let seat: WlSeat = globals.bind(&qh, 1..=9, ())?;
-    let _notification =
-        notifier.get_idle_notification(after.as_millis().min(u32::MAX as u128) as u32, &seat, &qh, ());
+    let _notification = notifier.get_idle_notification(ms(after), &seat, &qh, Kind::Respectful);
     info!(after_s = after.as_secs(), "watching desktop idle state");
-    let mut state = State { tx };
+    let mut state = State { tx: Some(tx), started: std::time::Instant::now() };
     loop {
         queue.blocking_dispatch(&mut state)?;
     }
 }
 
-impl Dispatch<ExtIdleNotificationV1, ()> for State {
+fn ms(d: Duration) -> u32 {
+    d.as_millis().min(u32::MAX as u128) as u32
+}
+
+/// Diagnostic: watch both idle kinds side by side and print every event, to see whether
+/// inhibitors (games, video, other apps) are keeping the desktop from counting as idle.
+pub fn probe(after: Duration, run_for: Duration) -> Result<()> {
+    let conn = Connection::connect_to_env().context("cannot reach the Wayland compositor")?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+    let qh = queue.handle();
+    let notifier: ExtIdleNotifierV1 = globals.bind(&qh, 1..=2, ())?;
+    let seat: WlSeat = globals.bind(&qh, 1..=9, ())?;
+    let _a = notifier.get_idle_notification(ms(after), &seat, &qh, Kind::Respectful);
+    let _b = if notifier.version() >= 2 {
+        Some(notifier.get_input_idle_notification(ms(after), &seat, &qh, Kind::InputOnly))
+    } else {
+        println!("compositor has ext-idle-notify v1 only: input-only idle not available");
+        None
+    };
+    println!(
+        "probing for {}s, idle after {}s. Leave keyboard and mouse alone, then touch them.",
+        run_for.as_secs(),
+        after.as_secs()
+    );
+    let mut state = State { tx: None, started: std::time::Instant::now() };
+    while state.started.elapsed() < run_for {
+        queue.flush()?;
+        queue.dispatch_pending(&mut state)?;
+        if let Some(guard) = queue.prepare_read() {
+            let fd = guard.connection_fd();
+            let mut fds = [nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN)];
+            if nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(500u16))? > 0 {
+                let _ = guard.read();
+            }
+        }
+        queue.dispatch_pending(&mut state)?;
+    }
+    Ok(())
+}
+
+impl Dispatch<ExtIdleNotificationV1, Kind> for State {
     fn event(
         state: &mut Self,
         _: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
-        _: &(),
+        kind: &Kind,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            ext_idle_notification_v1::Event::Idled => {
-                info!("desktop is idle");
-                let _ = state.tx.send(true);
+        let idle = match event {
+            ext_idle_notification_v1::Event::Idled => true,
+            ext_idle_notification_v1::Event::Resumed => false,
+            _ => return,
+        };
+        match &state.tx {
+            Some(tx) => {
+                info!("{}", if idle { "desktop is idle" } else { "owner is back" });
+                let _ = tx.send(idle);
             }
-            ext_idle_notification_v1::Event::Resumed => {
-                info!("owner is back");
-                let _ = state.tx.send(false);
-            }
-            _ => {}
+            None => println!(
+                "{:>6.1}s  {:<11} {}",
+                state.started.elapsed().as_secs_f32(),
+                format!("{kind:?}"),
+                if idle { "IDLE" } else { "resumed" }
+            ),
         }
     }
 }

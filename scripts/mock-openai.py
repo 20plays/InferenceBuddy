@@ -38,6 +38,7 @@ class H(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             return self._json(404, {"error": "not found"})
         if not req.get("stream"):
+            time.sleep(DELAY * WORDS)
             return self._json(200, {"choices": [{"message": {"role": "assistant", "content": "hello " * WORDS}}]})
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")

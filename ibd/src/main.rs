@@ -39,6 +39,13 @@ enum Cmd {
     },
     /// Show what the running daemon is doing.
     Status,
+    /// Diagnose idle detection: print idle events with and without inhibitors.
+    IdleProbe {
+        #[arg(long, default_value_t = 10)]
+        after: u64,
+        #[arg(long, default_value_t = 90)]
+        run_for: u64,
+    },
     /// Manage friends.
     Friend {
         #[command(subcommand)]
@@ -82,6 +89,12 @@ async fn main() -> Result<()> {
             let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
             let v: serde_json::Value = resp.json().await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::IdleProbe { after, run_for } => {
+            tokio::task::spawn_blocking(move || {
+                idle::probe(Duration::from_secs(after), Duration::from_secs(run_for))
+            })
+            .await??
         }
         Cmd::Run { force_idle } => run(&home, force_idle).await?,
     }
@@ -144,6 +157,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let mut router = Router::builder(endpoint.clone());
     let mut controller_task = None;
     let mut runtime_name = None;
+    let mut idle_test_tx = None;
 
     let runtime_key = cfg.owner.runtime.clone().filter(|_| cfg.owner.enabled);
     if let Some(rk) = runtime_key {
@@ -160,11 +174,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
                 session_max: Duration::from_secs(cfg.owner.session_max_s),
             },
         );
-        let idle_rx = idle::spawn(if force_idle {
+        let (idle_rx, tx) = idle::spawn(if force_idle {
             idle::IdleSource::Forced
         } else {
             idle::IdleSource::Wayland(Duration::from_secs(cfg.owner.idle_after_s))
         })?;
+        idle_test_tx = tx;
         let ctl = owner::Controller { shared: shared.clone(), runtime: rt, grace: Duration::from_secs(cfg.owner.grace_s) };
         controller_task = Some(tokio::spawn(ctl.run(idle_rx, shutdown.clone())));
     } else {
@@ -178,6 +193,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         conns: Default::default(),
         owner: shared,
         runtime_name,
+        idle_test: idle_test_tx.map(Arc::new),
     };
     let listen = cfg.client.listen.parse().context("client.listen")?;
     let client_task = tokio::spawn(client::serve(listen, state));

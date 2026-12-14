@@ -17,7 +17,7 @@ Share idle PC compute with friends so you can all run AI models.
 
 ## Status
 
-Early development: the daemon (`ibd/`) works end to end between two machines. See DESIGN.md.
+Early development. The daemon (`ibd/`) has been tested as two instances on one PC with a fake model server: requests stream over iroh, strangers are refused, and the session limit and "owner came back" stop work. Not yet tested: real KDE idle detection, a real model, and two separate PCs. See DESIGN.md.
 
 ## Trying the daemon (milestone 1)
 

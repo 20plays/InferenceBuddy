@@ -155,6 +155,14 @@ impl ProtocolHandler for Handler {
     }
 }
 
+fn cut_message(reason: &str) -> &'static str {
+    match reason {
+        "owner_returned" => "the machine's owner came back, so the session ended",
+        "session_limit" => "the owner's session time limit was reached",
+        _ => "the model on the owner's machine failed",
+    }
+}
+
 struct InflightGuard(Arc<OwnerShared>);
 impl Drop for InflightGuard {
     fn drop(&mut self) {
@@ -192,9 +200,14 @@ impl Handler {
         if let Some(ct) = &head.content_type {
             req = req.header("content-type", ct);
         }
+        // The session limit covers the whole request, including prefill and non-streaming
+        // generation that happens before the first response byte.
+        let deadline = tokio::time::sleep(self.session_max);
+        tokio::pin!(deadline);
         let resp = tokio::select! {
             r = req.send() => r,
-            _ = cancel.cancelled() => { send.reset(1u32.into())?; return Ok(()) }
+            _ = cancel.cancelled() => return reply(&mut send, 503, "owner_returned").await,
+            _ = &mut deadline => return reply(&mut send, 504, "session_limit").await,
         };
         let resp = match resp {
             Ok(r) => r,
@@ -203,36 +216,40 @@ impl Handler {
                 return reply(&mut send, 502, "runtime_error").await;
             }
         };
-        let rh = RespHead {
-            status: resp.status().as_u16(),
-            content_type: resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from),
-            ib_error: None,
-        };
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let is_sse = content_type.as_deref().is_some_and(|c| c.starts_with("text/event-stream"));
+        let rh = RespHead { status: resp.status().as_u16(), content_type, ib_error: None };
         proto::write_head(&mut send, &rh).await?;
 
-        let deadline = tokio::time::sleep(self.session_max);
-        tokio::pin!(deadline);
         let mut stream = resp.bytes_stream();
-        let outcome = loop {
+        let outcome: Option<&str> = loop {
             tokio::select! {
                 chunk = stream.next() => match chunk {
                     Some(Ok(bytes)) => send.write_all(&bytes).await?,
-                    Some(Err(e)) => break format!("runtime stream error: {e}"),
-                    None => break "done".into(),
+                    Some(Err(e)) => { warn!("runtime stream error: {e}"); break Some("runtime_error") }
+                    None => break None,
                 },
-                _ = cancel.cancelled() => break "cut: owner came back".into(),
-                _ = &mut deadline => break "cut: session limit".into(),
+                _ = cancel.cancelled() => break Some("owner_returned"),
+                _ = &mut deadline => break Some("session_limit"),
             }
         };
-        if outcome == "done" {
-            send.finish()?;
-        } else {
-            send.reset(1u32.into())?;
+        // Dropping the stream closes the HTTP connection to the runtime.
+        drop(stream);
+        match outcome {
+            None => send.finish()?,
+            Some(reason) if is_sse => {
+                // Tell the requester why the stream ended, in a form OpenAI clients surface.
+                let msg = serde_json::json!({"error": {"message": cut_message(reason), "type": "inferencebuddy", "code": reason}});
+                send.write_all(format!("data: {msg}\n\n").as_bytes()).await?;
+                send.finish()?;
+            }
+            Some(_) => send.reset(1u32.into())?,
         }
+        let outcome = outcome.unwrap_or("done");
         info!(
             peer = %peer.fmt_short(),
             status = rh.status,

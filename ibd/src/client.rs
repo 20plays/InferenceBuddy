@@ -30,11 +30,14 @@ pub struct ClientState {
     pub conns: Arc<Mutex<HashMap<EndpointId, Connection>>>,
     pub owner: Arc<OwnerShared>,
     pub runtime_name: Option<String>,
+    /// Only with --force-idle: lets tests flip the idle signal.
+    pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
     let app = Router::new()
         .route("/ib/status", get(status))
+        .route("/ib/test/idle/{state}", axum::routing::post(set_idle))
         .fallback(forward)
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -55,6 +58,17 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
         },
         "friends": s.friends.iter().map(|(f, _)| &f.name).collect::<Vec<_>>(),
     }))
+}
+
+async fn set_idle(
+    State(s): State<ClientState>,
+    axum::extract::Path(state): axum::extract::Path<String>,
+) -> Response {
+    let Some(tx) = &s.idle_test else {
+        return err(StatusCode::NOT_FOUND, "only available with --force-idle");
+    };
+    let _ = tx.send(state == "on");
+    (StatusCode::OK, "ok\n").into_response()
 }
 
 fn err(status: StatusCode, msg: &str) -> Response {
