@@ -27,8 +27,14 @@ pub fn gpu_watts() -> Option<f64> {
         return Some(w);
     }
     let mut total = None;
+    // The same GPU shows up as card1, renderD128, ...: count each physical device once.
+    let mut seen = std::collections::HashSet::new();
     for card in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
-        let Ok(hwmons) = std::fs::read_dir(card.path().join("device/hwmon")) else { continue };
+        let Ok(dev) = std::fs::canonicalize(card.path().join("device")) else { continue };
+        if !seen.insert(dev.clone()) {
+            continue;
+        }
+        let Ok(hwmons) = std::fs::read_dir(dev.join("hwmon")) else { continue };
         for h in hwmons.flatten() {
             for f in ["power1_average", "power1_input"] {
                 if let Ok(v) = std::fs::read_to_string(h.path().join(f))

@@ -66,6 +66,7 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
         "owner": {
             "desktop_idle": s.owner.idle.load(std::sync::atomic::Ordering::SeqCst),
             "inflight": s.owner.inflight(),
+            "gpu_watts": crate::energy::gpu_watts(),
             "info": s.owner.info(),
         },
         "friends": s.friends.snapshot().into_iter().map(|(f, _)| f.name).collect::<Vec<_>>(),
