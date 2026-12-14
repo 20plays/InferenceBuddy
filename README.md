@@ -26,7 +26,8 @@ Early development. The daemon (`ibd/`) has been tested as several instances on o
 - own machines: served without allowances, kept out of the sharing totals, and still served when the energy budget has run out for friends;
 - on_demand: loads at the first request (2 s with the fake server), unloads when quiet; always: loads at start;
 - a debugger on one of someone's machines blocks all their machines, even after they remove that machine;
-- the app window, in a virtual display: every page against running daemons, pause/resume, invite and machine codes, Copy, saving settings (a bad number is refused), and removing a machine with a confirm step; friend removal reaches your other machines and the friend is refused;
+- groups, with four daemons (three people, one with two machines): joining by code, everyone becoming friends, the group reaching the second machine, removal reaching the removed person, and the old code refused afterwards;
+- the app window, in a virtual display: it starts ibd itself and ibd keeps running when it closes; every page in dark and light against running daemons, chat streaming, the model editor and model test, pause/resume, invite and machine codes, Copy, saving settings (a bad number is refused), and removing a machine with a confirm step; friend removal reaches your other machines and the friend is refused;
 - RustingStrata with the real model inside the sandbox: loads, answers through a friend at the same speed as without ibd, saves its expert profile, and unloads cleanly.
 
 Not yet tested: real KDE idle detection and two separate PCs. See DESIGN.md.
@@ -70,9 +71,21 @@ cargo install --path ibapp     # installs `inferencebuddy`
 cp contrib/inferencebuddy.desktop ~/.local/share/applications/
 ```
 
-`inferencebuddy` opens a window on the ibd running on this machine: whether it's sharing (with a pause button), power and speed, who's using it now, friends and their machines, invites (make a code, or paste one you got), usage and kWh, your machines (add or remove one), and settings (mode, unload timer, electricity price, budgets, per-friend allowances). Closing the window doesn't stop ibd. Settings are saved into config.toml, keeping its comments; everything applies at once except the mode, which applies when ibd restarts. Sharing hours, per-friend overrides and runtime profiles are still edited in config.toml.
+`inferencebuddy` is how you use InferenceBuddy on a desktop; you never need to edit files or run ibd commands. When it opens it starts ibd if it isn't running (as a systemd user service, which it can also enable at login). Closing the window doesn't stop ibd.
+
+- **Home**: whether your machine is sharing (pause and resume), friends' power draw, speed, energy today against your budget, who's using it now, and your pool of machines.
+- **Chat**: ask a model in your pool. Nothing is saved.
+- **People**: invite a friend or paste a code you got; groups (create one, share its code, remove people, leave); friends, with per-friend daily limits.
+- **Your machines**: add a machine with a code, remove one.
+- **Usage**: energy over the last week, and who used how much on whose machine.
+- **Model & schedule**: set up the model this machine shares: pick a GGUF file for llama.cpp's `llama-server`, give your own start command, or point at a server that's already running. Test it before sharing. Then when to share (while you're away, always, or when asked) and when you expect to be free.
+- **Settings**: your name, electricity price and budgets, sharing hours, and the background service (log, restart, stop, start at login).
+
+Settings are saved into config.toml, keeping its comments. Budgets, hours, pause and your name apply at once; the model and mode apply when ibd restarts, which the app offers to do.
 
 Headless machines don't need the app: run ibd as a service and use the CLI over SSH (`ibd status`, `ibd join <code>`). A plain `cargo build` builds only ibd, so servers never pull in the GUI toolkit. Managing your other machines from the app is planned next.
+
+**Groups.** In the app, People → Create group, then send the group's code to anyone. Everyone who joins becomes friends with everyone else in it, and anyone in the group can share the code or remove someone (which makes a new code).
 
 ## Using it from other programs
 

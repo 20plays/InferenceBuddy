@@ -9,11 +9,11 @@
 
 use anyhow::{Result, bail};
 use chrono::{Datelike, Duration, Local, NaiveTime, TimeZone, Weekday};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::history::Span;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Window {
     pub days: String,
     pub from: String,

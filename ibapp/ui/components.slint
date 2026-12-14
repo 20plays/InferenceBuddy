@@ -1,0 +1,527 @@
+import { Theme } from "theme.slint";
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text-2;
+    width: 16px;
+    height: 16px;
+    colorize: tint;
+    image-fit: contain;
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: Theme.t-base;
+    vertical-alignment: center;
+}
+
+export component Muted inherits Text {
+    color: Theme.text-2;
+    font-size: Theme.t-base;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+export component Faint inherits Text {
+    color: Theme.text-3;
+    font-size: Theme.t-sm;
+    vertical-alignment: center;
+}
+
+export component Num inherits Text {
+    color: Theme.text;
+    font-size: Theme.t-base;
+    vertical-alignment: center;
+   
+}
+
+export component PageTitle inherits Text {
+    color: Theme.text;
+    font-size: Theme.t-xl;
+    font-weight: 600;
+    letter-spacing: -0.2px;
+}
+
+export component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: Theme.t-md;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+export component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.border;
+}
+
+export component Dot inherits Rectangle {
+    // 0 offline, 1 online/idle, 2 busy/loading, 3 sharing, 4 problem
+    in property <int> state;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: state == 3 ? Theme.good : state == 2 ? Theme.warn : state == 4 ? Theme.bad : state == 1 ? Theme.text-3 : transparent;
+    border-width: state == 0 ? 1.5px : 0px;
+    border-color: Theme.idle;
+}
+
+export component Avatar inherits Rectangle {
+    in property <string> initials;
+    in property <int> hue;
+    in property <length> size: 28px;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: Theme.people[Math.mod(hue, 8)].with-alpha(Theme.dark ? 0.22 : 0.16);
+    Text {
+        text: initials;
+        color: Theme.people[Math.mod(hue, 8)];
+        font-size: size * 0.4;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    // 0 neutral, 1 accent, 2 good, 3 warn, 4 bad
+    in property <int> tone;
+    height: 20px;
+    width: t.preferred-width + 14px;
+    border-radius: 10px;
+    background: tone == 1 ? Theme.accent-soft : tone == 2 ? Theme.good-soft : tone == 3 ? Theme.warn-soft : tone == 4 ? Theme.bad-soft : Theme.selected;
+    t := Text {
+        text: root.text;
+        font-size: Theme.t-xs;
+        font-weight: 500;
+        color: tone == 1 ? Theme.accent : tone == 2 ? Theme.good : tone == 3 ? Theme.warn : tone == 4 ? Theme.bad : Theme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Buttons: kind 0 secondary, 1 primary, 2 ghost, 3 danger.
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <int> kind: 0;
+    in property <bool> enabled: true;
+    in property <bool> small: false;
+    callback clicked;
+    height: small ? 26px : Theme.control-h;
+    min-width: small ? 26px : Theme.control-h;
+    horizontal-stretch: 0;
+    border-radius: Theme.r-sm;
+    background: !enabled ? (kind == 1 ? Theme.accent.with-alpha(0.35) : transparent)
+        : kind == 1 ? (touch.pressed ? Theme.accent.darker(0.1) : touch.has-hover ? Theme.accent-hover : Theme.accent)
+        : kind == 3 ? (touch.has-hover ? Theme.bad-soft : transparent)
+        : touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : (kind == 0 ? Theme.raised : transparent);
+    border-width: kind == 0 || kind == 3 ? 1px : 0px;
+    border-color: kind == 3 ? Theme.bad.with-alpha(0.45) : Theme.border-strong;
+    drop-shadow-blur: kind == 1 && enabled ? 3px : 0px;
+    drop-shadow-offset-y: 1px;
+    drop-shadow-color: #0000002a;
+    animate background { duration: 120ms; easing: ease-out; }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { fs.focus(); root.clicked(); }
+    }
+    Rectangle {
+        border-radius: Theme.r-sm + 2px;
+        border-width: fs.has-focus ? 2px : 0px;
+        border-color: Theme.accent.with-alpha(0.6);
+        x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+    }
+    HorizontalLayout {
+        padding-left: text == "" ? 0px : (small ? 9px : 12px);
+        padding-right: text == "" ? 0px : (small ? 9px : 12px);
+        spacing: 6px;
+        alignment: center;
+        if has-icon: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: icon;
+                width: small ? 14px : 16px;
+                height: small ? 14px : 16px;
+                tint: !enabled ? Theme.text-3 : kind == 1 ? Theme.on-accent : kind == 3 ? Theme.bad : Theme.text-2;
+            }
+        }
+        if text != "": Text {
+            text: root.text;
+            font-size: small ? Theme.t-sm : Theme.t-base;
+            font-weight: 500;
+            vertical-alignment: center;
+            color: !enabled ? Theme.text-3 : kind == 1 ? Theme.on-accent : kind == 3 ? Theme.bad : Theme.text;
+        }
+    }
+}
+
+// A one-line text field.
+export component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <InputType> input-type: InputType.text;
+    in property <bool> mono: false;
+    in property <bool> read-only: false;
+    in property <bool> invalid: false;
+    in property <string> suffix;
+    out property <bool> has-focus: input.has-focus;
+    callback accepted();
+    callback edited();
+    height: Theme.control-h;
+    min-width: suffix == "" ? 60px : 64px + suffix.character-count * 7px;
+    preferred-width: suffix == "" ? 200px : 120px + suffix.character-count * 6px;
+    border-radius: Theme.r-sm;
+    background: read-only ? Theme.sunken : Theme.raised;
+    border-width: 1px;
+    border-color: invalid ? Theme.bad : input.has-focus ? Theme.accent : Theme.border-strong;
+    animate border-color { duration: 120ms; }
+    Rectangle {
+        x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+        border-radius: Theme.r-sm + 3px;
+        border-width: input.has-focus ? 3px : 0px;
+        border-color: Theme.accent-soft;
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        Rectangle {
+            clip: true;
+            input := TextInput {
+                text <=> root.text;
+                input-type: root.input-type;
+                read-only: root.read-only;
+                color: Theme.text;
+                font-size: Theme.t-base;
+                font-family: mono ? "monospace" : "Inter";
+                vertical-alignment: center;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Theme.text;
+                accepted => { root.accepted(); }
+                edited => { root.edited(); }
+            }
+            if root.text == "" && !input.has-focus: Text {
+                text: placeholder;
+                color: Theme.text-3;
+                font-size: Theme.t-base;
+                vertical-alignment: center;
+                x: 0;
+                width: parent.width;
+            }
+        }
+        if suffix != "": Text {
+            text: suffix;
+            color: Theme.text-3;
+            font-size: Theme.t-sm;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+    }
+}
+
+// A multi-line text box (chat input, lists).
+export component TextArea inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    callback submit();
+    border-radius: Theme.r-md;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border-strong;
+    min-height: 64px;
+    clip: true;
+    VerticalLayout {
+        padding: 10px;
+        input := TextInput {
+            text <=> root.text;
+            single-line: false;
+            wrap: word-wrap;
+            color: Theme.text;
+            font-size: Theme.t-base;
+            font-family: mono ? "monospace" : "Inter";
+            selection-background-color: Theme.accent.with-alpha(0.35);
+            key-pressed(e) => {
+                if (e.text == "\n" && !e.modifiers.shift && !e.modifiers.control) { root.submit(); return accept; }
+                reject
+            }
+        }
+    }
+    if root.text == "" && !input.has-focus: Text {
+        x: 10px; y: 10px;
+        text: placeholder;
+        color: Theme.text-3;
+        font-size: Theme.t-base;
+    }
+    TouchArea { mouse-cursor: MouseCursor.text; clicked => { input.focus(); } z: -1; }
+}
+
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    width: 34px;
+    height: 20px;
+    border-radius: 10px;
+    background: checked ? Theme.accent : Theme.border-strong;
+    opacity: enabled ? 1 : 0.5;
+    animate background { duration: 150ms; }
+    knob := Rectangle {
+        width: 16px;
+        height: 16px;
+        y: 2px;
+        x: checked ? parent.width - self.width - 2px : 2px;
+        border-radius: 8px;
+        background: #ffffff;
+        drop-shadow-blur: 2px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000040;
+        animate x { duration: 150ms; easing: ease-out; }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { checked = !checked; root.toggled(checked); }
+    }
+}
+
+// A row of mutually exclusive choices.
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> current;
+    callback changed(int);
+    height: Theme.control-h;
+    border-radius: Theme.r-sm;
+    background: Theme.sunken;
+    border-width: 1px;
+    border-color: Theme.border;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        for o[i] in options: Rectangle {
+            border-radius: Theme.r-sm - 2px;
+            background: i == current ? Theme.raised : ta.has-hover ? Theme.hover : transparent;
+            drop-shadow-blur: i == current ? 2px : 0px;
+            drop-shadow-offset-y: 1px;
+            drop-shadow-color: #00000030;
+            animate background { duration: 120ms; }
+            min-width: t.preferred-width + 24px;
+            t := Text {
+                text: o;
+                font-size: Theme.t-sm;
+                font-weight: i == current ? 600 : 500;
+                color: i == current ? Theme.text : Theme.text-2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { current = i; root.changed(i); }
+            }
+        }
+    }
+}
+
+// A drop-down list.
+export component Select inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> current;
+    in property <string> placeholder: "Choose…";
+    callback changed(int);
+    height: Theme.control-h;
+    min-width: 120px;
+    border-radius: Theme.r-sm;
+    background: ta.has-hover ? Theme.hover : Theme.raised;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            text: current >= 0 && current < options.length ? options[current] : placeholder;
+            color: current >= 0 && current < options.length ? Theme.text : Theme.text-3;
+            font-size: Theme.t-base;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Icon { source: @image-url("assets/icons/chevron-right.svg"); width: 14px; height: 14px; transform-rotation: 90deg; }
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { popup.show(); } }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.width;
+        Rectangle {
+            background: Theme.raised;
+            border-radius: Theme.r-md;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 16px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #00000055;
+            VerticalLayout {
+                padding: 4px;
+                for o[i] in options: Rectangle {
+                    height: 30px;
+                    border-radius: Theme.r-sm - 2px;
+                    background: ita.has-hover ? Theme.hover : i == current ? Theme.selected : transparent;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        Text { text: o; color: Theme.text; font-size: Theme.t-base; vertical-alignment: center; overflow: elide; }
+                        if i == current: VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Icon { source: @image-url("assets/icons/check.svg"); width: 14px; height: 14px; tint: Theme.accent; }
+                        }
+                    }
+                    ita := TouchArea { clicked => { current = i; root.changed(i); } }
+                }
+            }
+        }
+    }
+}
+
+// A bordered surface.
+export component Panel inherits Rectangle {
+    background: Theme.raised;
+    border-radius: Theme.r-lg;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+// A message strip: tone 1 info, 2 good, 3 warn, 4 bad.
+export component Notice inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 1;
+    in property <string> action;
+    callback act();
+    border-radius: Theme.r-md;
+    background: tone == 2 ? Theme.good-soft : tone == 3 ? Theme.warn-soft : tone == 4 ? Theme.bad-soft : Theme.accent-soft;
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Icon {
+                source: tone == 4 ? @image-url("assets/icons/shield-x.svg") : tone == 2 ? @image-url("assets/icons/check.svg") : tone == 3 ? @image-url("assets/icons/clock.svg") : @image-url("assets/icons/sparkles.svg");
+                tint: tone == 2 ? Theme.good : tone == 3 ? Theme.warn : tone == 4 ? Theme.bad : Theme.accent;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.t-base;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        if action != "": Button { text: action; small: true; clicked => { root.act(); } }
+    }
+}
+
+// A code to send to someone: shown in full, with a copy button.
+export component CodeBox inherits Rectangle {
+    in property <string> code;
+    callback copy(string);
+    property <bool> copied;
+    height: 40px;
+    border-radius: Theme.r-md;
+    background: Theme.sunken;
+    border-width: 1px;
+    border-color: Theme.border;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 4px;
+        spacing: 8px;
+        Text {
+            text: code;
+            font-family: "monospace";
+            font-size: Theme.t-sm;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Button {
+                small: true;
+                kind: 2;
+                has-icon: true;
+                icon: copied ? @image-url("assets/icons/check.svg") : @image-url("assets/icons/copy.svg");
+                text: copied ? "Copied" : "Copy";
+                clicked => { root.copy(code); copied = true; }
+            }
+        }
+    }
+    changed code => { copied = false; }
+}
+
+// Label on the left, control(s) on the right; for settings forms.
+export component FormRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> help;
+    in property <length> control-width: 300px;
+    spacing: 24px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        horizontal-stretch: 1;
+        Text { text: label; color: Theme.text; font-size: Theme.t-base; font-weight: 500; wrap: word-wrap; }
+        if help != "": Text { text: help; color: Theme.text-2; font-size: Theme.t-sm; wrap: word-wrap; }
+    }
+    HorizontalLayout {
+        width: control-width;
+        alignment: end;
+        spacing: 8px;
+        @children
+    }
+}
+
+// A thin bar showing a share of something (budget used, live watts).
+export component Meter inherits Rectangle {
+    in property <float> value; // 0..1
+    in property <color> fill: Theme.accent;
+    // Over 1 means over a budget (red); shares of a total never are.
+    in property <bool> warn-full: true;
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.border;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(value, 0, 1);
+        height: parent.height;
+        border-radius: 2px;
+        background: warn-full && value >= 1 ? Theme.bad : fill;
+        animate width { duration: 400ms; easing: ease-out; }
+    }
+}
+
+// Clickable row background (lists).
+export component RowArea inherits Rectangle {
+    callback clicked;
+    border-radius: Theme.r-sm;
+    background: ta.has-hover ? Theme.hover : transparent;
+    ta := TouchArea { clicked => { root.clicked(); } }
+}

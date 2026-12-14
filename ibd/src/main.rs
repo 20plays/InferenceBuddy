@@ -2,6 +2,7 @@ mod client;
 mod config;
 mod energy;
 mod friends;
+mod groups;
 mod history;
 mod schedule;
 mod usage;
@@ -336,6 +337,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let backoff: client::Backoff = Default::default();
 
     shared.paused.store(cfg.owner.paused, std::sync::atomic::Ordering::SeqCst);
+    *shared.person_name.lock().unwrap() = cfg.profile.name.clone();
     *shared.mode.lock().unwrap() = cfg.owner.mode;
     let runtime_key = cfg.owner.runtime.clone().filter(|_| cfg.owner.enabled);
     let mut load_wait = Duration::from_secs(60);
@@ -393,6 +395,8 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         owner: shared,
         home: home.to_path_buf(),
         token: identity::control_token(home)?,
+        started: Arc::new(config::Settings::of(&cfg)),
+        model_test: Default::default(),
         idle_test: idle_test_tx.map(Arc::new),
     };
     client::spawn_presence(state.clone());

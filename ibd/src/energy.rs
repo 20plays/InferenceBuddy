@@ -174,6 +174,19 @@ impl Meter {
         self.state.lock().unwrap().days.range(from..).map(|(_, d)| d.shared_wh()).sum()
     }
 
+    /// Each of the last `n` days (oldest first): date, shared Wh, own machines' Wh.
+    pub fn days(&self, n: i64) -> Vec<(String, f64, f64)> {
+        let st = self.state.lock().unwrap();
+        (0..n)
+            .rev()
+            .map(|i| {
+                let d = (chrono::Local::now() - chrono::Duration::days(i)).format("%Y-%m-%d").to_string();
+                let day = st.days.get(&d).cloned().unwrap_or_default();
+                (d, day.shared_wh(), day.own_wh)
+            })
+            .collect()
+    }
+
     pub fn save(&self) {
         let json = {
             let mut s = self.state.lock().unwrap();

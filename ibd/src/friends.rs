@@ -27,6 +27,8 @@ use crate::{
 pub struct OwnSync {
     pub friends: Vec<Friend>,
     pub rosters: Vec<Roster>,
+    #[serde(default)]
+    pub groups: Vec<crate::groups::Group>,
 }
 
 /// Who a machine belongs to.
@@ -106,7 +108,7 @@ impl Inner {
 }
 
 #[derive(Clone, Debug)]
-pub struct FriendBook(Arc<RwLock<Inner>>, Arc<tokio::sync::watch::Sender<u64>>);
+pub struct FriendBook(Arc<RwLock<Inner>>, Arc<tokio::sync::watch::Sender<u64>>, crate::groups::Groups);
 
 impl FriendBook {
     pub fn load(home: &Path, me: Roster, my_id: EndpointId) -> Result<Self> {
@@ -123,7 +125,7 @@ impl FriendBook {
             rosters,
             devices: Vec::new(),
         };
-        let book = Self(Arc::new(RwLock::new(inner)), Arc::new(tokio::sync::watch::channel(0).0));
+        let book = Self(Arc::new(RwLock::new(inner)), Arc::new(tokio::sync::watch::channel(0).0), crate::groups::Groups::load(home));
         book.0.write().unwrap().rebuild();
         Ok(book)
     }
@@ -145,6 +147,130 @@ impl FriendBook {
         let f = config::Friends { friends: g.friends.clone() };
         if let Err(e) = config::save_friends(&g.home, &f) {
             warn!("could not save friends: {e:#}");
+        }
+    }
+
+    pub fn groups(&self) -> &crate::groups::Groups {
+        &self.2
+    }
+
+    /// The friend entry with this key (person id or old machine id).
+    pub fn entry(&self, key: &str) -> Option<Friend> {
+        self.0.read().unwrap().friends.iter().find(|f| !f.removed && f.key() == Some(key)).cloned()
+    }
+
+    /// Known machine list of a person (ours included).
+    pub fn roster_of(&self, person: &str) -> Option<Roster> {
+        let g = self.0.read().unwrap();
+        if person == g.me.person { Some(g.me.clone()) } else { g.rosters.get(person).cloned() }
+    }
+
+    /// What we tell a friend about the groups we share with them.
+    pub fn shares_for(&self, person: &str) -> Vec<crate::groups::Share> {
+        self.2
+            .all()
+            .into_iter()
+            // Members, and (after leaving) everyone still listed, so they hear we left.
+            .filter(|g| g.doc.members.iter().any(|m| m.person == person))
+            .filter(|g| !g.left || g.doc.is_member(person))
+            .map(|g| {
+                let rosters = g.doc.active().iter().filter_map(|m| self.roster_of(&m.person)).collect();
+                // Someone removed only hears that they were: no code, no machine lists.
+                if !g.doc.is_member(person) {
+                    return crate::groups::Share { token: String::new(), doc: g.doc, rosters: Vec::new() };
+                }
+                crate::groups::Share { token: if g.left { String::new() } else { g.token.clone() }, doc: g.doc, rosters }
+            })
+            .collect()
+    }
+
+    /// A friend sent group lists: merge the ones they are (or were) in, then make the
+    /// friend list match.
+    pub fn note_shares(&self, from_person: &str, shares: &[crate::groups::Share]) {
+        let me = self.me().person;
+        let mut changed = false;
+        let mut rosters = Vec::new();
+        for sh in shares {
+            if !sh.doc.members.iter().any(|m| m.person == from_person) {
+                continue;
+            }
+            if self.2.merge(sh, &me).is_some() {
+                changed = true;
+            }
+            rosters.extend(sh.rosters.iter().cloned());
+        }
+        if changed || !rosters.is_empty() {
+            self.reconcile_groups(&rosters);
+        }
+    }
+
+    /// Make friends match the groups: every member of a group we're in is a friend; a
+    /// friend who came only through groups goes when no group is shared any more.
+    pub fn reconcile_groups(&self, rosters: &[Roster]) {
+        let me = self.me().person;
+        let joined = self.2.joined();
+        let mut g = self.0.write().unwrap();
+        let mut changed = false;
+        for r in rosters {
+            if r.verify() && r.person != me && g.rosters.get(&r.person).is_none_or(|o| r.version > o.version) {
+                g.rosters.insert(r.person.clone(), r.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            g.save_rosters();
+        }
+        let now = crate::history::now();
+        let mut fchanged = false;
+        // Everyone we share a group with, and their name there.
+        let mut want: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+        for grp in &joined {
+            for m in grp.doc.active() {
+                if m.person == me {
+                    continue;
+                }
+                let e = want.entry(m.person.clone()).or_insert_with(|| (m.name.clone(), Vec::new()));
+                e.1.push(grp.doc.id.clone());
+            }
+        }
+        for f in g.friends.iter_mut() {
+            let Some(p) = f.person.clone() else { continue };
+            let groups = want.get(&p).map(|w| w.1.clone()).unwrap_or_default();
+            if f.groups != groups {
+                if !f.direct && groups.is_empty() && !f.removed {
+                    f.removed = true;
+                } else if !groups.is_empty() && f.removed {
+                    // Back in a group with us: a friend again (through the group).
+                    f.removed = false;
+                    f.direct = false;
+                }
+                f.groups = groups;
+                f.updated = now;
+                fchanged = true;
+            }
+        }
+        for (p, (name, groups)) in want {
+            if g.friends.iter().any(|f| f.person.as_deref() == Some(&p)) {
+                continue;
+            }
+            let taken = |n: &str| g.friends.iter().any(|f| !f.removed && f.name == n);
+            let mut n = if name.trim().is_empty() { "friend".to_string() } else { name.trim().to_string() };
+            let mut i = 2;
+            while taken(&n) {
+                n = format!("{} {i}", name.trim());
+                i += 1;
+            }
+            info!(friend = %n, "new friend through a group");
+            g.friends.push(Friend { name: n, person: Some(p), id: None, updated: now, removed: false, direct: false, groups });
+            fchanged = true;
+        }
+        if fchanged {
+            Self::save_friends(&g);
+        }
+        if changed || fchanged {
+            g.rebuild();
+            drop(g);
+            self.changed();
         }
     }
 
@@ -291,8 +417,9 @@ impl FriendBook {
             name = format!("{}-{i}", name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'));
             i += 1;
         }
+        let groups = g.friends.iter().find(|f| f.person.as_deref() == Some(&r.person)).map(|f| f.groups.clone()).unwrap_or_default();
         g.friends.retain(|f| f.person.as_deref() != Some(&r.person));
-        g.friends.push(Friend { name: name.clone(), person: Some(r.person.clone()), id: None, updated: now, removed: false });
+        g.friends.push(Friend { name: name.clone(), person: Some(r.person.clone()), id: None, updated: now, removed: false, direct: true, groups });
         let newer = g.rosters.get(&r.person).is_none_or(|old| r.version > old.version);
         if newer {
             g.rosters.insert(r.person.clone(), r.clone());
@@ -308,11 +435,15 @@ impl FriendBook {
     /// What our other machines need: every friend entry (with removals) and rosters.
     pub fn sync_payload(&self) -> OwnSync {
         let g = self.0.read().unwrap();
-        OwnSync { friends: g.friends.clone(), rosters: g.rosters.values().cloned().collect() }
+        OwnSync { friends: g.friends.clone(), rosters: g.rosters.values().cloned().collect(), groups: self.2.all() }
     }
 
     /// Merge what one of our own machines sent: per person, the newest entry wins.
-    pub fn merge_own(&self, OwnSync { friends, rosters }: OwnSync) {
+    pub fn merge_own(&self, OwnSync { friends, rosters, groups }: OwnSync) {
+        let me = self.me().person;
+        if self.2.merge_own(&groups, &me) {
+            self.reconcile_groups(&[]);
+        }
         let mut g = self.0.write().unwrap();
         let mut changed = false;
         for f in friends {

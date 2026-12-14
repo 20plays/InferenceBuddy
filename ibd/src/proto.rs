@@ -105,6 +105,12 @@ pub struct Info {
     /// The sender's machines, signed by their person key.
     #[serde(default)]
     pub roster: Option<crate::identity::Roster>,
+    /// Groups shared with the receiver: their signed member lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::groups::Share>,
+    /// The name this person gave themselves.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person_name: String,
     /// Only between our own machines: our friend list, so changes reach every machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_sync: Option<crate::friends::OwnSync>,

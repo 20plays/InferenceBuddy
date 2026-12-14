@@ -46,7 +46,7 @@ pub struct OwnerShared {
     /// The owner paused sharing with friends (owner.paused; own machines still get in).
     pub paused: AtomicBool,
     /// When sharing is allowed (energy.hours); empty = any time.
-    pub hours: crate::schedule::Schedule,
+    hours: std::sync::RwLock<crate::schedule::Schedule>,
     /// The model is loaded (energy is being counted).
     pub loaded: AtomicBool,
     /// Bumped whenever the status changes, so presence can be pushed to friends.
@@ -70,6 +70,8 @@ pub struct OwnerShared {
     wake: tokio::sync::Notify,
     /// The controller won't load the model again until ibd restarts.
     pub stay_off: AtomicBool,
+    /// The name this person gave themselves (profile.name).
+    pub person_name: Mutex<String>,
 }
 
 impl OwnerShared {
@@ -101,7 +103,7 @@ impl OwnerShared {
             meter,
             energy: std::sync::RwLock::new(energy),
             paused: AtomicBool::new(false),
-            hours,
+            hours: std::sync::RwLock::new(hours),
             loaded: AtomicBool::new(false),
             changes: watch::channel(0).0,
             privacy: Mutex::new(None),
@@ -114,6 +116,7 @@ impl OwnerShared {
             own_until: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
             stay_off: AtomicBool::new(false),
+            person_name: Mutex::new(String::new()),
         }))
     }
 
@@ -124,7 +127,8 @@ impl OwnerShared {
         }
         let e = self.energy();
         let t = crate::history::now();
-        if !self.hours.is_empty() && self.hours.spans(t, t + 1).is_empty() {
+        let hours = self.hours.read().unwrap();
+        if !hours.is_empty() && hours.spans(t, t + 1).is_empty() {
             return Some("outside sharing hours".into());
         }
         if let Some(b) = e.daily_budget_kwh
@@ -150,11 +154,12 @@ impl OwnerShared {
     /// Apply changed settings from the app: energy rules, pause, unload timer. The
     /// sharing mode needs a restart (it decides how idleness is watched).
     pub fn apply_settings(&self, cfg: &crate::config::Config) {
-        let mut e = cfg.energy.clone();
-        // Sharing hours aren't edited from the app; keep the ones ibd started with.
-        e.hours = self.energy.read().unwrap().hours.clone();
-        *self.energy.write().unwrap() = e;
+        if let Ok(h) = crate::schedule::Schedule::new(&cfg.energy.hours) {
+            *self.hours.write().unwrap() = h;
+        }
+        *self.energy.write().unwrap() = cfg.energy.clone();
         self.paused.store(cfg.owner.paused, Ordering::SeqCst);
+        *self.person_name.lock().unwrap() = cfg.profile.name.clone();
         *self.unload_after.lock().unwrap() = Duration::from_secs(cfg.owner.unload_after_s);
         self.wake.notify_one();
         self.changes.send_modify(|n| *n += 1);
@@ -256,6 +261,8 @@ impl OwnerShared {
             }),
             snoop_reports: self.snoops.first_hand(),
             own_sync: None,
+            groups: Vec::new(),
+            person_name: self.person_name.lock().unwrap().clone(),
         }
     }
 
@@ -638,14 +645,16 @@ impl Handler {
         let head: ReqHead = proto::read_head(&mut recv).await?;
         let mut body = recv.read_to_end(proto::MAX_BODY).await?;
         self.backoff.lock().unwrap().remove(&peer);
-        if head.path == proto::PRESENCE_PATH {
-            if let Ok(info) = serde_json::from_slice::<proto::Info>(&body) {
+        if head.path == proto::PRESENCE_PATH
+            && let Ok(info) = serde_json::from_slice::<proto::Info>(&body) {
                 self.presence.record(peer, info);
             }
-        }
         if head.path == proto::INFO_PATH || head.path == proto::PRESENCE_PATH {
             let mut info = if who.own { self.shared.info_for_own() } else { self.shared.info() };
             info.your_usage = self.shared.ledger.served_to(&who.key);
+            if !who.own {
+                info.groups = self.friends.shares_for(&who.key);
+            }
             let json = serde_json::to_vec(&info)?;
             let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None };
             proto::write_head(&mut send, &rh).await?;

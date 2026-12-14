@@ -1,387 +1,60 @@
-//! InferenceBuddy app window. It shows and controls the ibd running on this machine,
-//! through ibd's local /ib/ routes; ibd does all the work and keeps running when the
-//! window closes. Headless machines don't need this: they're managed with the `ibd` CLI.
+//! InferenceBuddy app window. It starts the ibd background service when it isn't running,
+//! then shows and controls it through ibd's local /ib/ routes. ibd does the work and keeps
+//! running when the window closes. Headless machines run ibd alone.
 
-use std::{path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
+mod api;
+mod editor;
+mod service;
+mod view;
+
+use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
 
 use serde_json::{Value, json};
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 
 slint::include_modules!();
 
-/// Where ibd keeps its files: --home, $IBD_HOME, or ~/.local/share/inferencebuddy
-/// (the same rule as ibd).
-fn home() -> PathBuf {
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        if a == "--home" {
-            if let Some(h) = args.next() {
-                return h.into();
-            }
-        } else if let Some(h) = a.strip_prefix("--home=") {
-            return h.into();
-        }
-    }
-    std::env::var_os("IBD_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::data_dir().unwrap_or_else(|| "/tmp".into()).join("inferencebuddy"))
-}
-
-/// ibd's local address, from its config.toml (client.listen).
-fn ibd_address(home: &std::path::Path) -> String {
-    std::fs::read_to_string(home.join("config.toml"))
-        .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok())
-        .and_then(|t| t.get("client")?.get("listen")?.as_str().map(String::from))
-        .unwrap_or_else(|| "127.0.0.1:11500".into())
-}
-
-struct Api {
-    base: String,
-    home: PathBuf,
-    agent: ureq::Agent,
-}
-
-impl Api {
-    /// ibd's control.token (mode 0600), read each time in case ibd made a new one.
-    fn token(&self) -> String {
-        std::fs::read_to_string(self.home.join("control.token")).unwrap_or_default().trim().to_string()
-    }
-
-    fn get(&self, path: &str) -> Result<Value, String> {
-        let mut r = self
-            .agent
-            .get(format!("{}{path}", self.base))
-            .header("x-ibd-token", self.token())
-            .call()
-            .map_err(|e| e.to_string())?;
-        let ok = r.status().is_success();
-        let v = r.body_mut().read_json::<Value>().map_err(|e| e.to_string())?;
-        if ok { Ok(v) } else { Err(v["error"]["message"].as_str().unwrap_or("ibd refused").to_string()) }
-    }
-
-    /// POST; Ok(reply) on 2xx, Err(ibd's message) otherwise.
-    fn post(&self, path: &str, body: Value) -> Result<Value, String> {
-        let mut r = self
-            .agent
-            .post(format!("{}{path}", self.base))
-            .header("x-ibd-token", self.token())
-            .send_json(&body)
-            .map_err(|e| e.to_string())?;
-        let ok = r.status().is_success();
-        let v = r.body_mut().read_json::<Value>().unwrap_or(Value::Null);
-        if ok {
-            Ok(v)
-        } else {
-            Err(v["error"]["message"].as_str().unwrap_or("ibd refused").to_string())
-        }
-    }
-}
+use api::Api;
+use view::model;
 
 enum Cmd {
+    Navigate(i32),
     TogglePause,
     Invite(String),
     Join(String, String),
     RemoveFriend(String),
-    Link,
+    SetCap(String, String, String),
+    CreateGroup(String),
+    GroupNewCode(String),
+    GroupLeave(String),
+    GroupRemove(String, String),
+    MakeLink,
     RemoveMachine(String),
-    Save(SettingsForm),
-    ReloadSettings,
+    SaveSettings(Value),
+    EditProfile(String),
+    NewProfile,
+    SaveProfile(editor::Form, bool),
+    DeleteProfile(String),
+    UseProfile(String),
+    TestProfile(editor::Form),
+    SetAutostart(bool),
+    Restart,
+    Stop,
+    Retry,
+    RefreshLog,
+    FinishWelcome(String, bool),
 }
 
-struct SettingsForm {
-    mode: i32,
-    unload_min: String,
-    price: String,
-    currency: String,
-    daily: String,
-    weekly: String,
-    friend_kwh: String,
-    friend_tokens: String,
+thread_local! {
+    /// The chat's messages (UI thread only; the streaming thread updates it through the event loop).
+    static CHAT: Rc<VecModel<ChatMsg>> = Rc::new(VecModel::default());
 }
 
-fn main() -> Result<(), slint::PlatformError> {
-    let home = home();
-    let api = Api {
-        base: format!("http://{}", ibd_address(&home)),
-        home: home.clone(),
-        agent: ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .into(),
-    };
-    let ui = AppWindow::new()?;
-
-    let (tx, rx) = mpsc::channel::<Cmd>();
-    let weak = ui.as_weak();
-    std::thread::spawn(move || worker(api, rx, weak));
-
-    let t = tx.clone();
-    ui.on_toggle_pause(move || drop(t.send(Cmd::TogglePause)));
-    let t = tx.clone();
-    ui.on_make_invite(move |name| drop(t.send(Cmd::Invite(name.into()))));
-    let t = tx.clone();
-    ui.on_join(move |code, name| drop(t.send(Cmd::Join(code.into(), name.into()))));
-    let t = tx.clone();
-    ui.on_remove_friend(move |name| drop(t.send(Cmd::RemoveFriend(name.into()))));
-    let t = tx.clone();
-    ui.on_make_link(move || drop(t.send(Cmd::Link)));
-    let t = tx.clone();
-    ui.on_remove_machine(move |name| drop(t.send(Cmd::RemoveMachine(name.into()))));
-    let t = tx.clone();
-    ui.on_reload_settings(move || drop(t.send(Cmd::ReloadSettings)));
-    let t = tx.clone();
-    let w = ui.as_weak();
-    ui.on_save_settings(move || {
-        let Some(ui) = w.upgrade() else { return };
-        drop(t.send(Cmd::Save(SettingsForm {
-            mode: ui.get_mode_index(),
-            unload_min: ui.get_unload_min().into(),
-            price: ui.get_price().into(),
-            currency: ui.get_currency().into(),
-            daily: ui.get_daily_budget().into(),
-            weekly: ui.get_weekly_budget().into(),
-            friend_kwh: ui.get_friend_kwh().into(),
-            friend_tokens: ui.get_friend_tokens().into(),
-        })));
-    });
-    // Keep the clipboard alive: on Wayland the copied text goes away with it.
-    let clip = Rc::new(std::cell::RefCell::new(arboard::Clipboard::new().ok()));
-    ui.on_copy(move |text| {
-        if let Some(c) = clip.borrow_mut().as_mut() {
-            let _ = c.set_text(text.to_string());
-        }
-    });
-    // For checking the screens in a test display: IBAPP_SNAPSHOT=<dir> saves each page as
-    // a PNG there and quits.
-    if let Some(dir) = std::env::var_os("IBAPP_SNAPSHOT") {
-        snapshots(&ui, PathBuf::from(dir));
-    }
-    ui.run()
-}
-
-fn snapshots(ui: &AppWindow, dir: PathBuf) {
-    let w = ui.as_weak();
-    let step = Rc::new(std::cell::Cell::new(0));
-    let timer = Box::leak(Box::new(slint::Timer::default()));
-    timer.start(slint::TimerMode::Repeated, Duration::from_millis(1500), move || {
-        let Some(ui) = w.upgrade() else { return };
-        let i = step.get();
-        step.set(i + 1);
-        if i == 0 {
-            return; // let the first poll arrive
-        }
-        let page = i - 1;
-        if page > 0
-            && let Ok(img) = ui.window().take_snapshot()
-        {
-            let f = std::fs::File::create(dir.join(format!("page{}.png", page - 1))).unwrap();
-            let mut e = png::Encoder::new(f, img.width(), img.height());
-            e.set_color(png::ColorType::Rgba);
-            e.set_depth(png::BitDepth::Eight);
-            e.write_header().unwrap().write_image_data(img.as_bytes()).unwrap();
-        }
-        // Pages, then a few actions: pause toggle, invite, machine code, a mode change.
-        match page {
-            0..=3 => ui.set_page(page),
-            4 => {
-                ui.set_page(4);
-                ui.invoke_reload_settings();
-            }
-            5.. if !cfg!(debug_assertions) => {
-                let _ = slint::quit_event_loop();
-            }
-            5 => {
-                ui.set_page(0);
-                ui.invoke_toggle_pause();
-            }
-            6 => {
-                ui.set_page(1);
-                ui.invoke_make_invite("carol".into());
-            }
-            7 => {
-                ui.set_page(3);
-                ui.invoke_make_link();
-                ui.set_pending_remove("machine:homeserver".into());
-            }
-            8 => {
-                ui.set_page(4);
-                ui.set_mode_index(2);
-                ui.set_weekly_budget("abc".into());
-                ui.invoke_save_settings();
-            }
-            9 => {
-                ui.set_weekly_budget("".into());
-                ui.invoke_save_settings();
-                ui.invoke_copy("copied-by-ibapp".into());
-            }
-            10 => {
-                ui.set_page(3);
-                ui.set_pending_remove("".into());
-                ui.invoke_remove_machine("homeserver".into());
-            }
-            _ => {
-                let _ = slint::quit_event_loop();
-            }
-        }
-    });
-}
-
-/// Polls ibd every 2 s and runs the window's commands, off the UI thread.
-fn worker(api: Api, rx: mpsc::Receiver<Cmd>, ui: slint::Weak<AppWindow>) {
-    let mut load_settings = true;
-    loop {
-        let snap = Snapshot::fetch(&api);
-        let settings = if load_settings { api.get("/ib/settings").ok() } else { None };
-        // Keep asking until the form has been filled once (Save stays off until then).
-        load_settings = settings.is_none();
-        let ui2 = ui.clone();
-        if ui
-            .upgrade_in_event_loop(move |w| {
-                if let Some(s) = settings {
-                    fill_settings(&w, &s);
-                }
-                show(&w, snap);
-            })
-            .is_err()
-        {
-            return; // window closed
-        }
-        let cmd = match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(c) => c,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        };
-        run_cmd(&api, cmd, &ui2, &mut load_settings);
-    }
-}
-
-fn run_cmd(api: &Api, cmd: Cmd, ui: &slint::Weak<AppWindow>, load_settings: &mut bool) {
-    let set = |f: Box<dyn FnOnce(&AppWindow) + Send>| {
-        let _ = ui.upgrade_in_event_loop(move |w| f(&w));
-    };
-    match cmd {
-        Cmd::TogglePause => {
-            if let Ok(cur) = api.get("/ib/settings") {
-                let mut s = cur["settings"].clone();
-                s["paused"] = json!(!s["paused"].as_bool().unwrap_or(false));
-                let _ = api.post("/ib/settings", s);
-            }
-        }
-        Cmd::Invite(name) => {
-            let r = api.post("/ib/invite", json!({"name": name}));
-            set(Box::new(move |w| match r {
-                Ok(v) => {
-                    w.set_invite_code(v["code"].as_str().unwrap_or("").into());
-                    w.set_people_message("".into());
-                }
-                Err(e) => msg_people(w, &e, true),
-            }));
-        }
-        Cmd::Join(code, name) => {
-            let name = name.trim().to_string();
-            let r = api.post("/ib/join", json!({"code": code.trim(), "name": (!name.is_empty()).then_some(name)}));
-            set(Box::new(move |w| match r {
-                Ok(v) => msg_people(w, v["message"].as_str().unwrap_or("Done."), false),
-                Err(e) => msg_people(w, &e, true),
-            }));
-        }
-        Cmd::RemoveFriend(name) => {
-            let r = api.post("/ib/friend/remove", json!({"name": name}));
-            set(Box::new(move |w| match r {
-                Ok(_) => msg_people(w, &format!("Removed {name} from all your machines."), false),
-                Err(e) => msg_people(w, &e, true),
-            }));
-        }
-        Cmd::Link => {
-            let r = api.post("/ib/device/link", json!({}));
-            set(Box::new(move |w| match r {
-                Ok(v) => {
-                    w.set_link_code(v["code"].as_str().unwrap_or("").into());
-                    w.set_machines_message("".into());
-                }
-                Err(e) => msg_machines(w, &e, true),
-            }));
-        }
-        Cmd::RemoveMachine(name) => {
-            let r = api.post("/ib/device/remove", json!({"name": name}));
-            set(Box::new(move |w| match r {
-                Ok(v) => msg_machines(w, v["message"].as_str().unwrap_or("Removed."), false),
-                Err(e) => msg_machines(w, &e, true),
-            }));
-        }
-        Cmd::Save(form) => {
-            let r = settings_body(api, &form).and_then(|b| api.post("/ib/settings", b));
-            set(Box::new(move |w| match r {
-                Ok(v) => {
-                    fill_settings(w, &v);
-                    w.set_settings_message("Saved.".into());
-                    w.set_settings_message_bad(false);
-                }
-                Err(e) => {
-                    w.set_settings_message(e.into());
-                    w.set_settings_message_bad(true);
-                }
-            }));
-        }
-        Cmd::ReloadSettings => *load_settings = true,
-    }
-}
-
-fn msg_people(w: &AppWindow, m: &str, bad: bool) {
-    w.set_people_message(m.into());
-    w.set_people_message_bad(bad);
-}
-
-fn msg_machines(w: &AppWindow, m: &str, bad: bool) {
-    w.set_machines_message(m.into());
-    w.set_machines_message_bad(bad);
-}
-
+const DAYS: [&str; 3] = ["daily", "weekdays", "weekends"];
 const MODES: [&str; 3] = ["idle", "always", "on_demand"];
 
-fn settings_body(api: &Api, f: &SettingsForm) -> Result<Value, String> {
-    fn num(field: &str, s: &str) -> Result<Option<f64>, String> {
-        let s = s.trim().replace(',', ".");
-        if s.is_empty() {
-            return Ok(None);
-        }
-        match s.parse::<f64>() {
-            Ok(v) if v >= 0.0 => Ok(Some(v)),
-            _ => Err(format!("{field}: \"{s}\" isn't a number (leave it empty for no limit)")),
-        }
-    }
-    // Keep the pause state as it is now; the Overview button changes it.
-    let paused = api.get("/ib/settings")?["settings"]["paused"].as_bool().unwrap_or(false);
-    let unload = num("Unload after", &f.unload_min)?.unwrap_or(10.0);
-    Ok(json!({
-        "mode": MODES[f.mode.clamp(0, 2) as usize],
-        "paused": paused,
-        "unload_after_s": (unload * 60.0).round().max(60.0) as u64,
-        "price_per_kwh": num("Price", &f.price)?,
-        "currency": if f.currency.trim().is_empty() { "$" } else { f.currency.trim() },
-        "daily_budget_kwh": num("Daily budget", &f.daily)?,
-        "weekly_budget_kwh": num("Weekly budget", &f.weekly)?,
-        "friend_daily_kwh": num("Energy per friend", &f.friend_kwh)?,
-        "friend_daily_tokens": num("Tokens per friend", &f.friend_tokens)?.map(|t| t.round() as u64),
-    }))
-}
-
-/// Put ibd's saved settings into the form (only when asked: not while the user types).
-fn fill_settings(w: &AppWindow, v: &Value) {
-    let s = &v["settings"];
-    let opt = |k: &str| s[k].as_f64().map_or(String::new(), trim_num);
-    w.set_mode_index(MODES.iter().position(|m| s["mode"] == *m).unwrap_or(0) as i32);
-    w.set_unload_min(trim_num(s["unload_after_s"].as_f64().unwrap_or(600.0) / 60.0).into());
-    w.set_price(opt("price_per_kwh").into());
-    w.set_currency(s["currency"].as_str().unwrap_or("$").into());
-    w.set_daily_budget(opt("daily_budget_kwh").into());
-    w.set_weekly_budget(opt("weekly_budget_kwh").into());
-    w.set_friend_kwh(opt("friend_daily_kwh").into());
-    w.set_friend_tokens(opt("friend_daily_tokens").into());
-    w.set_settings_message("".into());
-    w.set_settings_loaded(true);
+fn num(s: &str) -> Option<f64> {
+    s.trim().replace(',', ".").parse::<f64>().ok().filter(|x| *x >= 0.0)
 }
 
 fn trim_num(x: f64) -> String {
@@ -389,251 +62,847 @@ fn trim_num(x: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// One poll of ibd. Connected = /ib/status answered; the rest may fail on their own
-/// (e.g. a typo in config.toml breaks only settings).
-struct Snapshot {
-    status: Value,
-    friends: Value,
-    usage: Value,
-    settings: Value,
-}
-
-impl Snapshot {
-    fn fetch(api: &Api) -> Result<Self, String> {
-        let status = api.get("/ib/status")?;
-        Ok(Self {
-            status,
-            friends: api.get("/ib/friends").unwrap_or(Value::Null),
-            usage: api.get("/ib/usage").unwrap_or(Value::Null),
-            settings: api.get("/ib/settings").unwrap_or_else(|e| json!({"error": e})),
-        })
-    }
-}
-
-fn kwh(wh: f64) -> String {
-    if wh > 0.0 && wh < 10.0 { format!("{wh:.1} Wh") } else if wh < 1000.0 { format!("{wh:.0} Wh") } else { format!("{:.2} kWh", wh / 1000.0) }
-}
-
-fn short(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.1}M", n as f64 / 1e6),
-    }
-}
-
-fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
-    ModelRc::new(VecModel::from(v))
-}
-
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
-/// What a machine is doing, from its presence info.
-fn machine_state(online: bool, info: &Value) -> String {
-    if !online {
-        "offline".into()
-    } else if info["available"].as_bool() == Some(true) {
-        "sharing".into()
-    } else if info["on_demand"].as_bool() == Some(true) {
-        "loads the model when asked".into()
-    } else {
-        info["status"].as_str().unwrap_or("online").to_string()
+fn windows_to_json(m: &ModelRc<WinRow>) -> Value {
+    json!(
+        m.iter()
+            .map(|w| json!({"days": DAYS[w.days.clamp(0, 2) as usize], "from": w.from.as_str(), "to": w.to.as_str()}))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn windows_from_json(v: &Value) -> Vec<WinRow> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| WinRow {
+            days: DAYS.iter().position(|d| w["days"] == *d).unwrap_or(0) as i32,
+            from: w["from"].as_str().unwrap_or("").into(),
+            to: w["to"].as_str().unwrap_or("").into(),
+        })
+        .collect()
+}
+
+/// Put ibd's saved settings into the forms (on load, and after saving; not while typing).
+fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecModel<WinRow>) {
+    let s = &v["settings"];
+    let opt = |k: &str| s[k].as_f64().map_or(String::new(), trim_num);
+    let mins = |k: &str, d: f64| trim_num(s[k].as_f64().unwrap_or(d) / 60.0);
+    w.set_share_enabled(s["enabled"].as_bool() == Some(true) && s["runtime"].is_string());
+    w.set_mode_index(MODES.iter().position(|m| s["mode"] == *m).unwrap_or(0) as i32);
+    w.set_unload_min(mins("unload_after_s", 600.0).into());
+    w.set_idle_min(mins("idle_after_s", 300.0).into());
+    w.set_strict_idle(s["idle_mode"] == "strict");
+    w.set_keep_min(mins("keep_serving_s", 0.0).into());
+    w.set_finish_s(s["finish_running_s"].as_u64().unwrap_or(10).to_string().into());
+    w.set_session_min(mins("session_max_s", 600.0).into());
+    w.set_gpu_max(s["gpu_busy_max"].as_u64().map_or(String::new(), |g| g.to_string()).into());
+    sched.set_vec(windows_from_json(&s["schedule"]));
+    hours.set_vec(windows_from_json(&s["hours"]));
+    w.set_s_name(s["name"].as_str().unwrap_or("").into());
+    w.set_s_price(opt("price_per_kwh").into());
+    w.set_s_currency(s["currency"].as_str().unwrap_or("$").into());
+    w.set_s_extra(trim_num(s["extra_watts"].as_f64().unwrap_or(0.0)).into());
+    w.set_s_daily(opt("daily_budget_kwh").into());
+    w.set_s_weekly(opt("weekly_budget_kwh").into());
+    w.set_s_fkwh(opt("friend_daily_kwh").into());
+    w.set_s_ftokens(opt("friend_daily_tokens").into());
+}
+
+/// The whole settings object from the forms, on top of what ibd last sent.
+fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &ModelRc<WinRow>) -> Result<Value, String> {
+    if !base.is_object() {
+        return Err("Settings haven't loaded yet; try again in a moment.".into());
+    }
+    let mut s = base.clone();
+    let field = |name: &str, v: SharedString| -> Result<Option<f64>, String> {
+        if v.trim().is_empty() {
+            return Ok(None);
+        }
+        num(&v).map(Some).ok_or(format!("{name}: \"{v}\" isn't a number (leave it empty for none)"))
+    };
+    let secs = |name: &str, v: SharedString, default: f64| -> Result<u64, String> { Ok((field(name, v)?.unwrap_or(default) * 60.0).round() as u64) };
+    s["enabled"] = json!(w.get_share_enabled());
+    s["mode"] = json!(MODES[w.get_mode_index().clamp(0, 2) as usize]);
+    s["unload_after_s"] = json!(secs("Unload after", w.get_unload_min(), 10.0)?.max(60));
+    s["idle_after_s"] = json!(secs("Away after", w.get_idle_min(), 5.0)?.max(30));
+    s["idle_mode"] = json!(if w.get_strict_idle() { "strict" } else { "input" });
+    s["keep_serving_s"] = json!(secs("Keep taking requests", w.get_keep_min(), 0.0)?);
+    s["finish_running_s"] = json!(field("Finish running requests", w.get_finish_s())?.unwrap_or(10.0).round() as u64);
+    s["session_max_s"] = json!(secs("Longest request", w.get_session_min(), 10.0)?.max(30));
+    s["gpu_busy_max"] = json!(field("GPU busy", w.get_gpu_max())?.map(|g| g.min(100.0).round() as u64));
+    s["schedule"] = windows_to_json(sched);
+    s["hours"] = windows_to_json(hours);
+    s["name"] = json!(w.get_s_name().trim());
+    s["price_per_kwh"] = json!(field("Price", w.get_s_price())?);
+    s["currency"] = json!(if w.get_s_currency().trim().is_empty() { "$".to_string() } else { w.get_s_currency().trim().to_string() });
+    s["extra_watts"] = json!(field("Rest of the computer", w.get_s_extra())?.unwrap_or(0.0));
+    s["daily_budget_kwh"] = json!(field("Daily budget", w.get_s_daily())?);
+    s["weekly_budget_kwh"] = json!(field("Weekly budget", w.get_s_weekly())?);
+    s["friend_daily_kwh"] = json!(field("Energy per friend", w.get_s_fkwh())?);
+    s["friend_daily_tokens"] = json!(field("Tokens per friend", w.get_s_ftokens())?.map(|t| t.round() as u64));
+    Ok(s)
+}
+
+fn editor_form(w: &AppWindow) -> editor::Form {
+    editor::Form {
+        kind: w.get_ed_kind(),
+        key: w.get_ed_key().into(),
+        name: w.get_ed_name().into(),
+        server: w.get_ed_server().into(),
+        model_file: w.get_ed_model_file().into(),
+        ctx: w.get_ed_ctx().into(),
+        port: w.get_ed_port().into(),
+        command: w.get_ed_command().into(),
+        folder: w.get_ed_folder().into(),
+        endpoint: w.get_ed_endpoint().into(),
+        aliases: w.get_ed_aliases().into(),
+        env: w.get_ed_env().into(),
+        api_env: w.get_ed_api_env().into(),
+        read: w.get_ed_read().into(),
+        write: w.get_ed_write().into(),
+        hooks: w.get_ed_hooks().into(),
+        timeout: w.get_ed_timeout().into(),
     }
 }
 
-fn show(w: &AppWindow, snap: Result<Snapshot, String>) {
-    let Snapshot { status, friends, usage, settings } = match snap {
-        Ok(s) => s,
-        Err(e) => {
-            w.set_connected(false);
-            // Running but refusing us (e.g. no access to control.token) vs not running.
-            w.set_connect_hint(if e.contains("token") || e.contains("only programs") {
-                format!("ibd refused the app: {e}")
-            } else {
-                "systemctl --user start ibd     (or run: ibd run)".into()
-            }.into());
+fn set_editor(w: &AppWindow, f: &editor::Form) {
+    w.set_ed_kind(f.kind);
+    w.set_ed_key(f.key.clone().into());
+    w.set_ed_name(f.name.clone().into());
+    w.set_ed_server(f.server.clone().into());
+    w.set_ed_model_file(f.model_file.clone().into());
+    w.set_ed_ctx(f.ctx.clone().into());
+    w.set_ed_port(f.port.clone().into());
+    w.set_ed_command(f.command.clone().into());
+    w.set_ed_folder(f.folder.clone().into());
+    w.set_ed_endpoint(f.endpoint.clone().into());
+    w.set_ed_aliases(f.aliases.clone().into());
+    w.set_ed_env(f.env.clone().into());
+    w.set_ed_api_env(f.api_env.clone().into());
+    w.set_ed_read(f.read.clone().into());
+    w.set_ed_write(f.write.clone().into());
+    w.set_ed_hooks(f.hooks.clone().into());
+    w.set_ed_timeout(f.timeout.clone().into());
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let (home, default_home) = api::home();
+    let api = Api::new(home.clone());
+    let ui = AppWindow::new()?;
+    if let Ok(t) = std::env::var("IBAPP_THEME") {
+        Theme::get(&ui).set_dark(t != "light");
+    }
+    ui.set_endpoint(format!("{}/v1", api.base).into());
+
+    let sched = Rc::new(VecModel::<WinRow>::default());
+    let hours = Rc::new(VecModel::<WinRow>::default());
+    ui.set_schedule(sched.clone().into());
+    ui.set_hours(hours.clone().into());
+    let chat = CHAT.with(Rc::clone);
+    ui.set_chat_msgs(chat.clone().into());
+    // What ibd last sent as settings (forms are saved on top of it).
+    let base = Rc::new(RefCell::new(Value::Null));
+
+    let (tx, rx) = mpsc::channel::<Cmd>();
+    let svc = service::Service { home: home.clone(), default_home };
+    {
+        // The worker hands loaded settings back to this thread through a channel.
+        let (stx, srx) = mpsc::channel::<Value>();
+        let weak = ui.as_weak();
+        std::thread::spawn(move || worker(api, svc, rx, weak, stx));
+        let (w2, sched, hours, base) = (ui.as_weak(), sched.clone(), hours.clone(), base.clone());
+        let timer = Box::leak(Box::new(slint::Timer::default()));
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
+            while let Ok(v) = srx.try_recv() {
+                if let Some(w) = w2.upgrade() {
+                    fill_forms(&w, &v, &sched, &hours);
+                }
+                *base.borrow_mut() = v["settings"].clone();
+            }
+        });
+    }
+
+    let send = {
+        let tx = tx.clone();
+        move |c: Cmd| drop(tx.send(c))
+    };
+    macro_rules! on {
+        ($setter:ident, |$($a:ident),*| $cmd:expr) => {{
+            let s = send.clone();
+            ui.$setter(move |$($a),*| s($cmd));
+        }};
+    }
+    {
+        let (s, w) = (send.clone(), ui.as_weak());
+        ui.on_navigate(move |p| {
+            if let Some(w) = w.upgrade() {
+                w.set_page(p);
+                w.set_pending_remove("".into());
+            }
+            s(Cmd::Navigate(p));
+        });
+    }
+    on!(on_toggle_pause, | | Cmd::TogglePause);
+    on!(on_invite, |n| Cmd::Invite(n.into()));
+    on!(on_join, |c, n| Cmd::Join(c.into(), n.into()));
+    on!(on_remove_friend, |n| Cmd::RemoveFriend(n.into()));
+    on!(on_set_cap, |n, k, t| Cmd::SetCap(n.into(), k.into(), t.into()));
+    on!(on_create_group, |n| Cmd::CreateGroup(n.into()));
+    on!(on_group_new_code, |i| Cmd::GroupNewCode(i.into()));
+    on!(on_group_leave, |i| Cmd::GroupLeave(i.into()));
+    on!(on_group_remove, |i, p| Cmd::GroupRemove(i.into(), p.into()));
+    on!(on_make_link, | | Cmd::MakeLink);
+    on!(on_remove_machine, |n| Cmd::RemoveMachine(n.into()));
+    on!(on_edit_profile, |k| Cmd::EditProfile(k.into()));
+    on!(on_new_profile, | | Cmd::NewProfile);
+    on!(on_delete_profile, |k| Cmd::DeleteProfile(k.into()));
+    on!(on_use_profile, |k| Cmd::UseProfile(k.into()));
+    on!(on_set_autostart, |v| Cmd::SetAutostart(v));
+    on!(on_restart_ibd, | | Cmd::Restart);
+    on!(on_stop_ibd, | | Cmd::Stop);
+    on!(on_retry_start, | | Cmd::Retry);
+    on!(on_refresh_log, | | Cmd::RefreshLog);
+    on!(on_finish_welcome, |n, share| Cmd::FinishWelcome(n.into(), share));
+    {
+        let (s, w, base, sched2, hours2) = (send.clone(), ui.as_weak(), base.clone(), sched.clone(), hours.clone());
+        let save = move || {
+            let Some(w) = w.upgrade() else { return };
+            match read_forms(&w, &base.borrow(), &sched2.clone().into(), &hours2.clone().into()) {
+                Ok(v) => s(Cmd::SaveSettings(v)),
+                Err(e) => {
+                    w.set_toast(e.into());
+                    w.set_toast_tone(4);
+                }
+            }
+        };
+        let save2 = save.clone();
+        ui.on_save_sharing(save);
+        ui.on_save_settings(save2);
+    }
+    {
+        let (sched, hours) = (sched.clone(), hours.clone());
+        ui.on_edit_window(move |which, row, field, value| {
+            let m = if which == 0 { &sched } else { &hours };
+            if let Some(mut r) = m.row_data(row as usize) {
+                match field {
+                    0 => r.days = value.parse().unwrap_or(0),
+                    1 => r.from = value,
+                    _ => r.to = value,
+                }
+                m.set_row_data(row as usize, r);
+            }
+        });
+    }
+    {
+        let (sched, hours) = (sched.clone(), hours.clone());
+        ui.on_add_window(move |which| {
+            let m = if which == 0 { &sched } else { &hours };
+            m.push(WinRow { days: 0, from: "23:00".into(), to: "08:00".into() });
+        });
+    }
+    {
+        let (sched, hours) = (sched.clone(), hours.clone());
+        ui.on_remove_window(move |which, row| {
+            let m = if which == 0 { &sched } else { &hours };
+            if (row as usize) < m.row_count() {
+                m.remove(row as usize);
+            }
+        });
+    }
+    {
+        let (s, w) = (send.clone(), ui.as_weak());
+        ui.on_save_profile(move |use_it| {
+            if let Some(w) = w.upgrade() {
+                s(Cmd::SaveProfile(editor_form(&w), use_it));
+            }
+        });
+    }
+    {
+        let (s, w) = (send.clone(), ui.as_weak());
+        ui.on_test_profile(move || {
+            if let Some(w) = w.upgrade() {
+                s(Cmd::TestProfile(editor_form(&w)));
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_pick_gguf(move |i| {
+            if let Some(w) = w.upgrade()
+                && let Some(p) = w.get_gguf_options().row_data(i as usize)
+            {
+                w.set_ed_model_file(p.clone());
+                if w.get_ed_name().is_empty()
+                    && let Some(stem) = std::path::Path::new(p.as_str()).file_stem()
+                {
+                    w.set_ed_name(stem.to_string_lossy().replace(['-', '_'], " ").into());
+                }
+            }
+        });
+    }
+    // Chat: streamed in a thread; the conversation lives only in this window's memory.
+    {
+        let (w, chat, base_api) = (ui.as_weak(), chat.clone(), Api::new(home.clone()));
+        ui.on_chat_send(move || {
+            let Some(ui) = w.upgrade() else { return };
+            let text = ui.get_chat_input().trim().to_string();
+            let Some(m) = ui.get_chat_models().row_data(ui.get_chat_model().max(0) as usize) else { return };
+            if text.is_empty() || ui.get_chat_busy() {
+                return;
+            }
+            ui.set_chat_input("".into());
+            chat.push(ChatMsg { role: 0, text: text.clone().into(), meta: "".into() });
+            let history: Vec<Value> = chat
+                .iter()
+                .filter(|c| c.role != 2)
+                .map(|c| json!({"role": if c.role == 0 { "user" } else { "assistant" }, "content": c.text.as_str()}))
+                .collect();
+            chat.push(ChatMsg { role: 1, text: "…".into(), meta: "".into() });
+            ui.set_chat_busy(true);
+            ui.set_chat_tick(ui.get_chat_tick() + 1);
+            let w = w.clone();
+            let mut api = base_api.clone();
+            api.refresh();
+            let model_name = m.to_string();
+            std::thread::spawn(move || {
+                let push = |w: &slint::Weak<AppWindow>, msg: ChatMsg, done: bool| {
+                    let _ = w.upgrade_in_event_loop(move |ui| {
+                        CHAT.with(|vm| {
+                            let n = vm.row_count();
+                            if n > 0 {
+                                vm.set_row_data(n - 1, msg);
+                            }
+                        });
+                        if done {
+                            ui.set_chat_busy(false);
+                        }
+                        ui.set_chat_tick(ui.get_chat_tick() + 1);
+                    });
+                };
+                let mut acc = String::new();
+                let mut last = std::time::Instant::now();
+                let r = api.chat(&model_name, history, |piece| {
+                    acc.push_str(piece);
+                    if last.elapsed() > Duration::from_millis(50) {
+                        last = std::time::Instant::now();
+                        push(&w, ChatMsg { role: 1, text: acc.clone().into(), meta: "".into() }, false);
+                    }
+                });
+                match r {
+                    Ok((toks, span, ttft)) => {
+                        let speed = if span > 0.0 && toks > 1 { format!(" · {:.0} tok/s", (toks - 1) as f64 / span) } else { String::new() };
+                        push(&w, ChatMsg { role: 1, text: acc.into(), meta: format!("{model_name} · first token {ttft:.2} s{speed}").into() }, true);
+                    }
+                    Err(e) => {
+                        let (text, meta) = if acc.is_empty() { (capitalize(&e), String::new()) } else { (acc, format!("Stopped: {e}")) };
+                        push(&w, ChatMsg { role: 2, text: text.into(), meta: meta.into() }, true);
+                    }
+                }
+            });
+        });
+    }
+    {
+        let chat = chat.clone();
+        ui.on_chat_new(move || chat.set_vec(Vec::new()));
+    }
+    // Keep the clipboard alive: on Wayland the copied text goes away with it.
+    let clip = Rc::new(RefCell::new(arboard::Clipboard::new().ok()));
+    {
+        let w = ui.as_weak();
+        ui.on_copy(move |text| {
+            if let Some(c) = clip.borrow_mut().as_mut() {
+                let _ = c.set_text(text.to_string());
+            }
+            if let Some(w) = w.upgrade() {
+                w.set_toast("Copied.".into());
+                w.set_toast_tone(2);
+            }
+        });
+    }
+    // Toasts go away after a few seconds.
+    {
+        let w = ui.as_weak();
+        let last = Rc::new(RefCell::new((SharedString::new(), std::time::Instant::now())));
+        let t = Box::leak(Box::new(slint::Timer::default()));
+        t.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
+            let Some(w) = w.upgrade() else { return };
+            let cur = w.get_toast();
+            let mut l = last.borrow_mut();
+            if cur != l.0 {
+                *l = (cur, std::time::Instant::now());
+            } else if !l.0.is_empty() && l.1.elapsed() > Duration::from_secs(if w.get_toast_tone() == 4 { 9 } else { 4 }) {
+                w.set_toast("".into());
+            }
+        });
+    }
+    if cfg!(debug_assertions)
+        && let Some(dir) = std::env::var_os("IBAPP_SNAPSHOT")
+    {
+        snapshots(&ui, dir.into(), tx.clone());
+    }
+    ui.run()
+}
+
+struct Worker {
+    api: Api,
+    svc: service::Service,
+    ui: slint::Weak<AppWindow>,
+    settings_tx: mpsc::Sender<Value>,
+    page: i32,
+    connected: bool,
+    started_at: Option<std::time::Instant>,
+    profiles: Value,
+    editing: Value,
+    extra_args: Vec<String>,
+}
+
+impl Worker {
+    fn ui(&self, f: impl FnOnce(&AppWindow) + Send + 'static) {
+        let _ = self.ui.upgrade_in_event_loop(move |w| f(&w));
+    }
+
+    fn toast(&self, msg: impl Into<String>, tone: i32) {
+        let m: String = msg.into();
+        self.ui(move |w| {
+            w.set_toast(m.into());
+            w.set_toast_tone(tone);
+        });
+    }
+
+    fn result(&self, r: Result<Value, String>, ok: impl FnOnce(&Value) -> String) {
+        match r {
+            Ok(v) => {
+                let m = ok(&v);
+                if !m.is_empty() {
+                    self.toast(capitalize(&m), 2);
+                }
+            }
+            Err(e) => self.toast(capitalize(&e), 4),
+        }
+    }
+
+    fn load_settings(&self) {
+        if let Ok(v) = self.api.get("/ib/settings") {
+            let _ = self.settings_tx.send(v);
+        }
+    }
+
+    fn load_runtimes(&mut self) {
+        let Ok(v) = self.api.get("/ib/runtimes") else { return };
+        self.profiles = v.clone();
+        let active = v["active"].as_str().unwrap_or("").to_string();
+        let rows: Vec<(String, String, String, String, bool)> = v["profiles"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, p)| {
+                let (kind, sum) = editor::summary(p);
+                (k.clone(), p["name"].as_str().unwrap_or(k).to_string(), kind, sum, *k == active)
+            })
+            .collect();
+        let gguf: Vec<String> = v["gguf"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        self.ui(move |w| {
+            w.set_profiles(model(
+                rows.into_iter()
+                    .map(|(key, name, kind, summary, active)| ProfileRow { key: key.into(), name: name.into(), kind: kind.into(), summary: summary.into(), active })
+                    .collect(),
+            ));
+            w.set_gguf_options(model(gguf.into_iter().map(SharedString::from).collect()));
+        });
+    }
+
+    fn open_editor(&mut self, key: Option<&str>) {
+        let (form, extra, original) = match key.and_then(|k| self.profiles["profiles"].get(k).map(|p| (k, p.clone()))) {
+            Some((k, p)) => {
+                let (f, e) = editor::from_profile(k, &p);
+                (f, e, p)
+            }
+            None => {
+                let has_llama = self.profiles["gguf"].as_array().is_some_and(|a| !a.is_empty()) || self.profiles["llama_server"].is_string();
+                let f = editor::Form {
+                    kind: if has_llama { 0 } else { 1 },
+                    server: self.profiles["llama_server"].as_str().unwrap_or("").into(),
+                    ctx: "8192".into(),
+                    port: "18080".into(),
+                    endpoint: "http://127.0.0.1:18080".into(),
+                    timeout: "300".into(),
+                    ..Default::default()
+                };
+                (f, Vec::new(), Value::Null)
+            }
+        };
+        self.editing = original;
+        self.extra_args = extra;
+        let is_new = key.is_none();
+        let gguf: Vec<String> = self.profiles["gguf"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        self.ui(move |w| {
+            set_editor(w, &form);
+            w.set_gguf_index(gguf.iter().position(|g| *g == form.model_file).map_or(-1, |i| i as i32));
+            w.set_ed_new(is_new);
+            w.set_ed_advanced(false);
+            w.set_test_state(0);
+            w.set_editor_open(true);
+        });
+    }
+
+    fn poll(&mut self) {
+        let status = match self.api.get("/ib/status") {
+            Ok(s) => s,
+            Err(e) => {
+                if self.connected {
+                    self.connected = false;
+                    self.started_at = None;
+                }
+                self.not_running(&e);
+                return;
+            }
+        };
+        if !self.connected {
+            self.connected = true;
+            self.load_settings();
+            self.load_runtimes();
+            let auto = self.svc.autostart();
+            let how = self.svc.how();
+            self.ui(move |w| {
+                w.set_autostart(auto.unwrap_or(false));
+                w.set_autostart_available(auto.is_some());
+                w.set_service_how(how.into());
+            });
+        }
+        let get = |p: &str| self.api.get(p).unwrap_or(Value::Null);
+        let models: Vec<String> = get("/v1/models")["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models };
+        let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
+        let test = if self.page == 5 { self.api.get("/ib/runtime/test").ok() } else { None };
+        self.ui(move |w| {
+            w.set_conn(1);
+            view::show(w, &snap);
+            if welcome && w.get_page() != 9 {
+                w.set_page(9);
+            }
+            if let Some(t) = test.filter(|t| t.as_object().is_some_and(|o| !o.is_empty())) {
+                w.set_test_state(if t["running"] == true { 1 } else if t["ok"] == true { 2 } else { 3 });
+                let models = t["models"].as_array().map(|a| a.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                let msg = t["message"].as_str().unwrap_or("").to_string();
+                w.set_test_msg(if models.is_empty() { msg } else { format!("{msg} It serves: {models}.") }.into());
+            }
+        });
+    }
+
+    /// ibd didn't answer: start it (once), wait for it, then say what's wrong.
+    fn not_running(&mut self, err: &str) {
+        let refused = err.contains("token") || err.contains("only programs");
+        let first = self.started_at.is_none();
+        let started = *self.started_at.get_or_insert_with(std::time::Instant::now);
+        if first && !refused
+            && let Err(e) = self.svc.start() {
+                let log = self.svc.log(40);
+                self.ui(move |w| {
+                    w.set_conn(2);
+                    w.set_conn_detail(e.into());
+                    w.set_conn_log(log.into());
+                });
+                return;
+            }
+        if !refused && started.elapsed() < Duration::from_secs(45) {
+            self.api.refresh();
+            let base = format!("{}/v1", self.api.base);
+            self.ui(move |w| {
+                w.set_conn(0);
+                w.set_endpoint(base.into());
+            });
             return;
         }
-    };
-    w.set_connected(true);
-    w.set_settings_error(settings["error"].as_str().unwrap_or("").into());
-    let o = &status["owner"];
-    let info = &o["info"];
-    let set = &settings["settings"];
-    let e = &usage["energy"];
-
-    // Overview.
-    let can_share = settings["sharing"].as_bool() == Some(true);
-    let paused = set["paused"].as_bool() == Some(true);
-    let available = info["available"].as_bool() == Some(true);
-    let st = info["status"].as_str().unwrap_or("");
-    w.set_can_share(can_share);
-    w.set_paused(paused);
-    w.set_sharing_on(can_share && available);
-    let (title, detail) = if !can_share {
-        ("Not sharing this machine".to_string(), "You can use friends' machines. To share this one too, set owner.runtime in config.toml.".to_string())
-    } else if paused {
-        ("Paused".into(), "Friends can't use this machine until you resume. Your own machines still can.".into())
-    } else if available {
-        ("Sharing".into(), capitalize(st))
-    } else {
-        ("Not sharing right now".into(), capitalize(st))
-    };
-    w.set_status_title(title.into());
-    w.set_status_detail(detail.into());
-    w.set_power_now(format!("{:.0} W", o["sharing_watts"].as_f64().unwrap_or(0.0)).into());
-    w.set_power_note(match o["gpu_watts"].as_f64() {
-        Some(g) => format!("GPU draws {g:.0} W in total"),
-        None => "GPU power unknown".into(),
-    }.into());
-    let sp = &o["speed"];
-    match sp["tok_per_sec"].as_f64() {
-        Some(t) => {
-            w.set_speed(format!("{t:.0} tok/s").into());
-            let est = if sp["estimated"].as_u64().unwrap_or(0) > 0 { ", some estimated" } else { "" };
-            w.set_speed_note(format!("over {} replies{est}", sp["replies"].as_u64().unwrap_or(0)).into());
-        }
-        None => {
-            w.set_speed("–".into());
-            w.set_speed_note("measured once friends use it".into());
-        }
+        let log = self.svc.log(40);
+        let detail = if refused { format!("The service refused this app: {err}") } else { "It didn't come up. Here's what it logged:".into() };
+        self.ui(move |w| {
+            w.set_conn(2);
+            w.set_conn_detail(detail.into());
+            w.set_conn_log(log.into());
+        });
     }
-    w.set_first_token(sp["ttft_secs"].as_f64().filter(|_| sp["replies"].as_u64().unwrap_or(0) > 0)
-        .map_or("–".into(), |t| format!("{t:.2} s")).into());
-    let price = e["price_per_kwh"].as_f64();
-    let cur = e["currency"].as_str().unwrap_or("$").to_string();
-    let cost = |wh: f64| price.map(|p| {
-        let c = wh / 1000.0 * p;
-        if c > 0.0 && c < 0.005 { format!("under {cur}0.01") } else { format!("{cur}{c:.2}") }
-    });
-    let today = e["today_wh"].as_f64().unwrap_or(0.0);
-    let week = e["week_wh"].as_f64().unwrap_or(0.0);
-    w.set_today_energy(kwh(today).into());
-    let mut notes = Vec::new();
-    if let Some(c) = cost(today) { notes.push(c); }
-    if let Some(b) = e["daily_budget_kwh"].as_f64() { notes.push(format!("budget {}", kwh(b * 1000.0))); }
-    let own_wh = e["today_own_wh"].as_f64().unwrap_or(0.0);
-    if own_wh > 0.0 { notes.push(format!("+{} for your own machines", kwh(own_wh))); }
-    w.set_today_note(notes.join(" · ").into());
-    w.set_week_energy(kwh(week).into());
-    let mut notes = Vec::new();
-    if let Some(c) = cost(week) { notes.push(c); }
-    if let Some(b) = e["weekly_budget_kwh"].as_f64() { notes.push(format!("budget {}", kwh(b * 1000.0))); }
-    w.set_week_note(notes.join(" · ").into());
-    let live: Vec<LiveUse> = o["live"].as_array().into_iter().flatten().map(|l| LiveUse {
-        name: l["name"].as_str().unwrap_or("?").into(),
-        detail: format!("{} request(s) · {:.0} W", l["requests"].as_u64().unwrap_or(0), l["watts"].as_f64().unwrap_or(0.0)).into(),
-    }).collect();
-    w.set_live(model(live));
-    match o["privacy"].as_str() {
-        Some(p) => {
-            w.set_privacy_ok(!p.contains("missing"));
-            w.set_privacy(if p.contains("missing") {
-                format!("{p}. Friends won't use this machine until this is fixed.")
-            } else {
-                format!("All checks pass: {p}.")
-            }.into());
-        }
-        None => {
-            w.set_privacy_ok(false);
-            w.set_privacy("Checked when this machine shares.".into());
+
+    fn save_reply(&self, r: &Result<Value, String>) {
+        if let Ok(v) = r {
+            let _ = self.settings_tx.send(v.clone());
         }
     }
 
-    // Friends (grouped by person) and our own machines.
-    let mut rows: Vec<MachineRow> = Vec::new();
-    let mut own: Vec<MachineRow> = Vec::new();
-    let mut last_key = String::new();
-    for f in friends.as_array().into_iter().flatten() {
-        let online = f["online"].as_bool() == Some(true);
-        let i = &f["info"];
-        let models = i["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", ");
-        let key = f["key"].as_str().unwrap_or("").to_string();
-        let snoop = f["snoop"].as_array().map_or(0, |a| a.len());
-        let row = |person: String| MachineRow {
-            person: person.into(),
-            machine: f["machine"].as_str().unwrap_or("?").into(),
-            own: f["own"].as_bool() == Some(true),
-            online,
-            state: machine_state(online, i).into(),
-            models: models.clone().into(),
-            warning: SharedString::new(),
-            this_machine: false,
-        };
-        if f["own"].as_bool() == Some(true) {
-            own.push(row(String::new()));
-            continue;
+    fn run_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Navigate(p) => {
+                self.page = p;
+                if p == 5 || p == 6 {
+                    self.load_settings();
+                }
+                if p == 5 {
+                    self.load_runtimes();
+                }
+            }
+            Cmd::TogglePause => {
+                if let Ok(cur) = self.api.get("/ib/settings") {
+                    let mut s = cur["settings"].clone();
+                    let now = !s["paused"].as_bool().unwrap_or(false);
+                    s["paused"] = json!(now);
+                    let r = self.api.post("/ib/settings", s);
+                    self.result(r, |_| if now { "Paused. Friends can't use this machine until you resume.".into() } else { "Sharing again.".into() });
+                }
+            }
+            Cmd::Invite(name) => match self.api.post("/ib/invite", json!({"name": name})) {
+                Ok(v) => {
+                    let c = v["code"].as_str().unwrap_or("").to_string();
+                    self.ui(move |w| w.set_invite_code(c.into()));
+                }
+                Err(e) => self.toast(capitalize(&e), 4),
+            },
+            Cmd::Join(code, name) => {
+                let name = name.trim().to_string();
+                self.toast("Connecting…", 1);
+                let r = self.api.post("/ib/join", json!({"code": code.trim(), "name": (!name.is_empty()).then_some(name)}));
+                self.result(r, |v| v["message"].as_str().unwrap_or("Done.").to_string());
+            }
+            Cmd::RemoveFriend(name) => {
+                let r = self.api.post("/ib/friend/remove", json!({"name": name}));
+                self.result(r, |_| format!("Removed {name} from all your machines."));
+            }
+            Cmd::SetCap(name, kwh, tokens) => {
+                let Ok(cur) = self.api.get("/ib/settings") else { return };
+                let mut s = cur["settings"].clone();
+                let mut caps: Vec<Value> = s["friend_caps"].as_array().cloned().unwrap_or_default();
+                caps.retain(|c| c["name"] != name.as_str());
+                let (k, t) = (num(&kwh), num(&tokens).map(|t| t.round() as u64));
+                if (!kwh.trim().is_empty() && k.is_none()) || (!tokens.trim().is_empty() && t.is_none()) {
+                    return self.toast("The limit must be a number (leave it empty for the default).", 4);
+                }
+                if k.is_some() || t.is_some() {
+                    caps.push(json!({"name": name, "daily_kwh": k, "daily_tokens": t}));
+                }
+                s["friend_caps"] = json!(caps);
+                let r = self.api.post("/ib/settings", s);
+                self.save_reply(&r);
+                self.result(r, |_| format!("Saved {name}'s daily limit."));
+            }
+            Cmd::CreateGroup(name) => {
+                let r = self.api.post("/ib/group/create", json!({"name": name}));
+                self.result(r, |v| v["message"].as_str().unwrap_or("").to_string() + ". Share its code to bring people in.");
+            }
+            Cmd::GroupNewCode(id) => {
+                let r = self.api.post("/ib/group/new-code", json!({"id": id}));
+                self.result(r, |v| v["message"].as_str().unwrap_or("").to_string());
+            }
+            Cmd::GroupLeave(id) => {
+                let r = self.api.post("/ib/group/leave", json!({"id": id}));
+                self.result(r, |v| v["message"].as_str().unwrap_or("").to_string());
+            }
+            Cmd::GroupRemove(id, person) => {
+                let r = self.api.post("/ib/group/remove", json!({"id": id, "person": person}));
+                self.result(r, |v| v["message"].as_str().unwrap_or("").to_string());
+            }
+            Cmd::MakeLink => match self.api.post("/ib/device/link", json!({})) {
+                Ok(v) => {
+                    let c = v["code"].as_str().unwrap_or("").to_string();
+                    self.ui(move |w| w.set_link_code(c.into()));
+                }
+                Err(e) => self.toast(capitalize(&e), 4),
+            },
+            Cmd::RemoveMachine(name) => {
+                let r = self.api.post("/ib/device/remove", json!({"name": name}));
+                self.result(r, |v| v["message"].as_str().unwrap_or("Removed.").to_string());
+            }
+            Cmd::SaveSettings(s) => {
+                let r = self.api.post("/ib/settings", s);
+                self.save_reply(&r);
+                self.result(r, |_| "Saved.".into());
+            }
+            Cmd::EditProfile(k) => self.open_editor(Some(&k)),
+            Cmd::NewProfile => {
+                self.load_runtimes();
+                self.open_editor(None);
+            }
+            Cmd::SaveProfile(form, use_it) => {
+                let p = match editor::to_profile(&form, &self.editing, &self.extra_args) {
+                    Ok(p) => p,
+                    Err(e) => return self.toast(e, 4),
+                };
+                let key = if form.key.is_empty() { editor::slug(&form.name) } else { form.key.clone() };
+                let r = self.api.post("/ib/runtime/save", json!({"key": key, "profile": p, "use_it": use_it}));
+                let ok = r.is_ok();
+                self.save_reply(&r);
+                self.result(r, |_| if use_it { format!("Saved. This machine shares {}.", form.name) } else { "Saved.".into() });
+                if ok {
+                    self.load_runtimes();
+                    self.ui(|w| w.set_editor_open(false));
+                }
+            }
+            Cmd::DeleteProfile(k) => {
+                let r = self.api.post("/ib/runtime/delete", json!({"key": k}));
+                let ok = r.is_ok();
+                self.save_reply(&r);
+                self.result(r, |_| "Deleted.".into());
+                if ok {
+                    self.load_runtimes();
+                    self.ui(|w| w.set_editor_open(false));
+                }
+            }
+            Cmd::UseProfile(k) => {
+                let Ok(cur) = self.api.get("/ib/settings") else { return };
+                let mut s = cur["settings"].clone();
+                s["runtime"] = json!(k);
+                s["enabled"] = json!(true);
+                let r = self.api.post("/ib/settings", s);
+                self.save_reply(&r);
+                self.result(r, |_| "Saved.".into());
+                self.load_runtimes();
+            }
+            Cmd::TestProfile(form) => {
+                let p = match editor::to_profile(&form, &self.editing, &self.extra_args) {
+                    Ok(p) => p,
+                    Err(e) => return self.toast(e, 4),
+                };
+                let key = if form.key.is_empty() { editor::slug(&form.name) } else { form.key.clone() };
+                match self.api.post("/ib/runtime/test", json!({"key": key, "profile": p})) {
+                    Ok(_) => self.ui(|w| w.set_test_state(1)),
+                    Err(e) => self.ui(move |w| {
+                        w.set_test_state(3);
+                        w.set_test_msg(capitalize(&e).into());
+                    }),
+                }
+            }
+            Cmd::SetAutostart(on) => match self.svc.set_autostart(on) {
+                Ok(()) => self.toast(if on { "InferenceBuddy starts when you log in." } else { "It won't start at login any more." }, 2),
+                Err(e) => self.toast(e, 4),
+            },
+            Cmd::Restart => {
+                self.toast("Restarting the service…", 1);
+                match self.svc.restart() {
+                    Ok(()) => {
+                        self.connected = false;
+                        self.started_at = Some(std::time::Instant::now());
+                        self.ui(|w| w.set_conn(0));
+                    }
+                    Err(e) => self.toast(e, 4),
+                }
+            }
+            Cmd::Stop => match self.svc.stop() {
+                Ok(()) => {
+                    self.connected = false;
+                    // Don't start it again on our own: say it's stopped.
+                    self.started_at = Some(std::time::Instant::now() - Duration::from_secs(3600));
+                    self.ui(|w| {
+                        w.set_conn(2);
+                        w.set_conn_detail("Stopped. Friends can't use this machine and you can't use theirs until it runs again.".into());
+                        w.set_conn_log("".into());
+                    });
+                }
+                Err(e) => self.toast(e, 4),
+            },
+            Cmd::Retry => {
+                self.started_at = None;
+                self.ui(|w| w.set_conn(0));
+            }
+            Cmd::RefreshLog => {
+                let l = self.svc.log(120);
+                self.ui(move |w| w.set_log_text(l.into()));
+            }
+            Cmd::FinishWelcome(name, share) => {
+                let Ok(cur) = self.api.get("/ib/settings") else { return };
+                let mut s = cur["settings"].clone();
+                s["name"] = json!(name.trim());
+                match self.api.post("/ib/settings", s) {
+                    Ok(v) => {
+                        let _ = self.settings_tx.send(v);
+                        self.page = if share { 5 } else { 2 };
+                        let p = self.page;
+                        if share {
+                            self.load_runtimes();
+                        }
+                        self.ui(move |w| w.set_page(p));
+                        if share && self.profiles["profiles"].as_object().is_none_or(|m| m.is_empty()) {
+                            self.open_editor(None);
+                        }
+                    }
+                    Err(e) => self.toast(capitalize(&e), 4),
+                }
+            }
         }
-        let mut r = row(if key != last_key { f["name"].as_str().unwrap_or("?").to_string() } else { String::new() });
-        if key != last_key && snoop > 0 {
-            r.warning = "A debugger was seen on one of their machines while it held friends' prompts. ibd won't send them prompts for 30 days.".into();
-        }
-        last_key = key;
-        rows.push(r);
     }
-    w.set_friends(model(rows));
-    let me = status["id"].as_str().unwrap_or("");
-    let mut machines = Vec::new();
-    for d in info["roster"]["devices"].as_array().into_iter().flatten() {
-        let name = d["name"].as_str().unwrap_or("?");
-        if d["id"].as_str() == Some(me) {
-            machines.insert(0, MachineRow {
-                machine: format!("{name} (this machine)").into(),
-                online: true,
-                state: if can_share { capitalize(st) } else { "not shared".into() }.into(),
-                this_machine: true,
-                ..Default::default()
-            });
-        } else if let Some(r) = own.iter().find(|r| r.machine == name) {
-            machines.push(r.clone());
-        } else {
-            machines.push(MachineRow { machine: name.into(), state: "not seen yet".into(), ..Default::default() });
+}
+
+fn worker(api: Api, svc: service::Service, rx: mpsc::Receiver<Cmd>, ui: slint::Weak<AppWindow>, settings_tx: mpsc::Sender<Value>) {
+    let mut wk = Worker { api, svc, ui, settings_tx, page: 0, connected: false, started_at: None, profiles: Value::Null, editing: Value::Null, extra_args: Vec::new() };
+    loop {
+        wk.poll();
+        let wait = if wk.connected { Duration::from_secs(2) } else { Duration::from_millis(700) };
+        match rx.recv_timeout(wait) {
+            Ok(c) => {
+                wk.run_cmd(c);
+                // Several clicks in a row: run them all before the next poll.
+                while let Ok(c) = rx.try_recv() {
+                    wk.run_cmd(c);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if wk.ui.upgrade_in_event_loop(|_| {}).is_err() {
+            return;
         }
     }
-    w.set_machines(model(machines));
-    w.set_first_machine(settings["first_machine"].as_bool() == Some(true));
+}
 
-    // Usage.
-    let urow = |r: &Value, served: bool| {
-        let t = &r["totals"];
-        let g = |k: &str| t[k].as_u64().unwrap_or(0);
-        let wh = t["energy_wh"].as_f64().unwrap_or(0.0);
-        let dt = t["decode_secs"].as_f64().unwrap_or(0.0);
-        let n = g("ttft_count");
-        let est = if g("estimated_requests") > 0 { " ~" } else { "" };
-        UsageRow {
-            name: r["name"].as_str().unwrap_or("?").into(),
-            requests: g("requests").to_string().into(),
-            tokens: format!("{}{est}", short(g("prompt_tokens") + g("completion_tokens"))).into(),
-            speed: if served && dt > 0.0 { format!("{:.0} tok/s", g("decode_tokens") as f64 / dt) } else { "–".into() }.into(),
-            first: if served && n > 0 { format!("{:.2} s", t["ttft_secs"].as_f64().unwrap_or(0.0) / n as f64) } else { "–".into() }.into(),
-            energy: match cost(wh) {
-                Some(c) if served => format!("{} ({c})", kwh(wh)),
-                _ => kwh(wh),
-            }.into(),
+/// For checking the screens in a test display: IBAPP_SNAPSHOT=<dir> saves pages as PNGs
+/// there, then quits. IBAPP_SNAPSHOT_PAGES picks pages (e.g. "0,2,5").
+fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
+    let pages: Vec<i32> = std::env::var("IBAPP_SNAPSHOT_PAGES")
+        .ok()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![0, 1, 2, 3, 4, 5, 6]);
+    let w = ui.as_weak();
+    let step = Rc::new(std::cell::Cell::new(0usize));
+    let timer = Box::leak(Box::new(slint::Timer::default()));
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(1800), move || {
+        let Some(ui) = w.upgrade() else { return };
+        let i = step.get();
+        step.set(i + 1);
+        if i < 3 {
+            return; // let ibd start and the first polls arrive
         }
-    };
-    let rows = |k: &str, served: bool| model(usage[k].as_array().into_iter().flatten().map(|r| urow(r, served)).collect::<Vec<_>>());
-    w.set_served(rows("served", true));
-    w.set_used(rows("used", false));
-    let sm = &usage["summary"];
-    let tok = |x: &Value| short(x["prompt_tokens"].as_u64().unwrap_or(0) + x["completion_tokens"].as_u64().unwrap_or(0));
-    w.set_usage_summary(format!(
-        "Friends have used {} tokens on your machine, and you've used {} on theirs (your own machines not counted). Today: {} shared, {} for your own machines, {} standby.",
-        tok(&sm["served"]), tok(&sm["used"]), kwh(today), kwh(own_wh), kwh(e["today_standby_wh"].as_f64().unwrap_or(0.0)),
-    ).into());
-
-    // Settings note: a changed mode waits for a restart.
-    let running = settings["running_mode"].as_str().unwrap_or("");
-    let saved = set["mode"].as_str().unwrap_or("");
-    w.set_mode_note(if can_share && running != saved {
-        "The new mode applies when ibd restarts (systemctl --user restart ibd).".into()
-    } else if !can_share {
-        "This machine isn't shared (no owner.runtime in config.toml), so the mode doesn't apply yet.".into()
-    } else {
-        SharedString::new()
+        let k = i - 3;
+        if k > 0
+            && let Ok(img) = ui.window().take_snapshot()
+        {
+            let name = format!("page{}.png", pages.get(k - 1).copied().unwrap_or(99));
+            if let Ok(f) = std::fs::File::create(dir.join(name)) {
+                let mut e = png::Encoder::new(f, img.width(), img.height());
+                e.set_color(png::ColorType::Rgba);
+                e.set_depth(png::BitDepth::Eight);
+                if let Ok(mut wr) = e.write_header() {
+                    let _ = wr.write_image_data(img.as_bytes());
+                }
+            }
+        }
+        match pages.get(k) {
+            Some(p) => {
+                ui.set_page(*p);
+                let _ = tx.send(Cmd::Navigate(*p));
+                if *p == 5 && std::env::var_os("IBAPP_SNAPSHOT_EDITOR").is_some() {
+                    let _ = tx.send(Cmd::NewProfile);
+                }
+                if *p == 1
+                    && let Ok(text) = std::env::var("IBAPP_SNAPSHOT_CHAT")
+                {
+                    ui.set_chat_input(text.into());
+                    ui.invoke_chat_send();
+                }
+            }
+            None => {
+                let _ = slint::quit_event_loop();
+            }
+        }
     });
 }

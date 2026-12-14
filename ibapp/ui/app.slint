@@ -1,527 +1,1190 @@
-import { Button, LineEdit, ComboBox, ScrollView, Palette, Switch } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Label, Muted, Faint, Num, PageTitle, SectionTitle, Divider, Dot, Avatar, Badge, Button, Field, TextArea, Toggle, Segmented, Select, Panel, Notice, CodeBox, FormRow, Meter, RowArea } from "components.slint";
+import "./assets/fonts/InterVariable.ttf";
 
-export struct LiveUse { name: string, detail: string }
-export struct MachineRow {
-    person: string,      // empty on a person's second, third... machine
-    machine: string,
-    own: bool,
-    online: bool,
-    state: string,
-    models: string,
-    warning: string,
-    this-machine: bool,
+export { Theme }
+
+export struct LiveUse { name: string, initials: string, hue: int, detail: string, watts: string, frac: float }
+export struct PoolRow { person: string, initials: string, hue: int, machine: string, state: int, state-text: string, models: string, speed: string, own: bool }
+export struct FriendRow {
+    name: string, key: string, initials: string, hue: int, state: int, state-text: string,
+    machines: string, groups: string, direct: bool, used: string, warning: string, cap-kwh: string, cap-tokens: string,
 }
-export struct UsageRow { name: string, requests: string, tokens: string, speed: string, first: string, energy: string }
+export struct MemberRow { person: string, name: string, initials: string, hue: int, online: bool, you: bool }
+export struct GroupRow { id: string, name: string, code: string, members: [MemberRow], count: string }
+export struct MachineRow { name: string, state: int, state-text: string, this-machine: bool }
+export struct UsageRow { name: string, initials: string, hue: int, requests: string, tokens: string, speed: string, first: string, energy: string }
+export struct DayBar { label: string, frac: float, value: string, today: bool }
+export struct WinRow { days: int, from: string, to: string }
+export struct ProfileRow { key: string, name: string, kind: string, summary: string, active: bool }
+export struct ChatMsg { role: int, text: string, meta: string }
 
-component Label inherits Text {
-    color: Palette.foreground;
-    font-size: 13px;
-    vertical-alignment: center;
-}
-
-component Dim inherits Text {
-    color: Palette.foreground.with-alpha(0.62);
-    font-size: 12px;
-    vertical-alignment: center;
-    wrap: word-wrap;
-}
-
-component Heading inherits Text {
-    color: Palette.foreground;
-    font-size: 20px;
-    font-weight: 600;
-}
-
-component Section inherits Text {
-    color: Palette.foreground;
-    font-size: 14px;
-    font-weight: 600;
-}
-
-component Card inherits Rectangle {
-    background: Palette.alternate-background;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: Palette.border.with-alpha(0.5);
+// One entry in the sidebar.
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> active;
+    in property <string> badge;
+    callback clicked;
+    height: 32px;
+    border-radius: Theme.r-sm;
+    background: active ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: 100ms; }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 10px;
+        VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: icon; tint: active ? Theme.text : Theme.text-2; } }
+        Text { text: root.text; color: active ? Theme.text : Theme.text-2; font-size: Theme.t-base; font-weight: active ? 600 : 500; vertical-alignment: center; }
+        if badge != "": VerticalLayout { alignment: center; horizontal-stretch: 0; Badge { text: badge; tone: 3; } }
+    }
 }
 
-// One number with what it means, e.g. "71 tok/s" over "average speed".
-component Stat inherits Card {
+// The metrics strip on Home: one figure.
+component Metric inherits VerticalLayout {
     in property <string> value;
     in property <string> label;
     in property <string> note;
-    min-width: 150px;
-    VerticalLayout {
-        padding: 14px;
-        spacing: 2px;
-        Text { text: value; font-size: 22px; font-weight: 600; color: Palette.foreground; }
-        Label { text: label; }
-        Dim { text: note; }
-    }
+    in property <float> bar: -1;
+    spacing: 6px;
+    padding: 16px;
+    padding-left: 18px;
+    horizontal-stretch: 1;
+    Faint { text: label; }
+    Text { text: value; color: Theme.text; font-size: Theme.t-2xl; font-weight: 600; letter-spacing: -0.4px; }
+    if bar >= 0: Meter { value: bar; }
+    Faint { text: note; overflow: elide; }
 }
 
-component NavItem inherits Rectangle {
-    in property <string> text;
-    in property <bool> active;
-    callback clicked;
-    height: 34px;
-    border-radius: 6px;
-    background: active ? Palette.accent-background.with-alpha(0.18) : touch.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
-    touch := TouchArea { clicked => { root.clicked(); } }
-    Text {
-        x: 12px;
-        text: root.text;
-        color: Palette.foreground;
-        font-size: 13px;
-        font-weight: active ? 600 : 400;
-        vertical-alignment: center;
-        height: parent.height;
-    }
-}
-
-component Dot inherits Rectangle {
-    in property <bool> on;
-    width: 8px;
-    height: 8px;
-    border-radius: 4px;
-    background: on ? #3ba55c : Palette.foreground.with-alpha(0.3);
-}
-
-component RowDot inherits VerticalLayout {
-    in property <bool> on;
-    alignment: center;
-    Dot { on: root.on; }
-}
-
-component Message inherits Dim {
-    in property <bool> bad;
-    color: bad ? #d9534f : Palette.foreground.with-alpha(0.75);
-}
-
-// A code to send to someone, with a copy button.
-component CodeBox inherits Card {
-    in property <string> code;
-    in property <string> hint;
-    callback copy(string);
-    in-out property <string> copied-text: "Copy";
-    VerticalLayout {
-        padding: 12px;
+component SchedEditor inherits VerticalLayout {
+    in property <[WinRow]> rows;
+    in property <string> empty;
+    callback edit(int, int, string); // row, field (0 days, 1 from, 2 to), value
+    callback add();
+    callback remove(int);
+    spacing: 8px;
+    if rows.length == 0: Faint { text: empty; }
+    for w[i] in rows: HorizontalLayout {
         spacing: 8px;
-        HorizontalLayout {
-            spacing: 8px;
-            LineEdit { text: code; read-only: true; font-size: 12px; }
-            Button {
-                text: copied-text;
-                clicked => { root.copy(code); copied-text = "Copied"; }
-            }
+        Select {
+            width: 160px;
+            options: ["Every day", "Weekdays", "Weekends"];
+            current: w.days;
+            changed(v) => { root.edit(i, 0, v); }
         }
-        Dim { text: hint; }
+        Field { width: 90px; text: w.from; placeholder: "23:00"; edited => { root.edit(i, 1, self.text); } }
+        Faint { text: "to"; }
+        Field { width: 90px; text: w.to; placeholder: "08:00"; edited => { root.edit(i, 2, self.text); } }
+        Button { kind: 2; small: true; has-icon: true; icon: @image-url("assets/icons/x.svg"); clicked => { root.remove(i); } }
+        Rectangle { }
     }
-}
-
-component SettingRow inherits HorizontalLayout {
-    in property <string> label;
-    spacing: 12px;
-    alignment: start;
-    Label { text: label; width: 300px; }
-    HorizontalLayout { width: 320px; @children }
+    HorizontalLayout {
+        alignment: start;
+        Button { text: "Add a time"; small: true; has-icon: true; icon: @image-url("assets/icons/plus.svg"); clicked => { root.add(); } }
+    }
 }
 
 component UsageTable inherits VerticalLayout {
     in property <[UsageRow]> rows;
-    in property <string> empty;
-    spacing: 6px;
-    if rows.length == 0: Dim { text: empty; }
-    if rows.length > 0: HorizontalLayout {
-        spacing: 10px;
-        Dim { text: "Who"; width: 170px; }
-        Dim { text: "Replies"; width: 70px; }
-        Dim { text: "Tokens"; width: 90px; }
-        Dim { text: "Speed"; width: 80px; }
-        Dim { text: "1st token"; width: 80px; }
-        Dim { text: "Energy"; }
+    in property <bool> speed;
+    if rows.length > 0: Panel {
+        VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            HorizontalLayout {
+                height: 34px;
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                Faint { text: "Who"; horizontal-stretch: 1; }
+                Faint { text: "Replies"; width: 64px; horizontal-alignment: right; }
+                Faint { text: "Tokens"; width: 72px; horizontal-alignment: right; }
+                if speed: Faint { text: "Speed"; width: 80px; horizontal-alignment: right; }
+                if speed: Faint { text: "1st token"; width: 70px; horizontal-alignment: right; }
+                Faint { text: "Energy"; width: 150px; horizontal-alignment: right; }
+            }
+            for r in rows: VerticalLayout {
+                Divider { }
+                HorizontalLayout {
+                    height: 44px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        VerticalLayout { alignment: center; Avatar { initials: r.initials; hue: r.hue; size: 24px; } }
+                        Label { text: r.name; font-weight: 500; }
+                    }
+                    Num { text: r.requests; width: 64px; horizontal-alignment: right; }
+                    Num { text: r.tokens; width: 72px; horizontal-alignment: right; }
+                    if speed: Num { text: r.speed; width: 80px; horizontal-alignment: right; }
+                    if speed: Num { text: r.first; width: 70px; horizontal-alignment: right; }
+                    Num { text: r.energy; width: 150px; horizontal-alignment: right; }
+                }
+            }
+        }
     }
-    for r in rows: HorizontalLayout {
-        spacing: 10px;
-        Label { text: r.name; width: 170px; }
-        Label { text: r.requests; width: 70px; }
-        Label { text: r.tokens; width: 90px; }
-        Label { text: r.speed; width: 80px; }
-        Label { text: r.first; width: 80px; }
-        Label { text: r.energy; }
-    }
+}
+
+// Page heading with a description.
+component Heading inherits VerticalLayout {
+    in property <string> title;
+    in property <string> sub;
+    spacing: 4px;
+    horizontal-stretch: 1;
+    PageTitle { text: title; }
+    if sub != "": Muted { text: sub; }
 }
 
 export component AppWindow inherits Window {
     title: "InferenceBuddy";
-    preferred-width: 980px;
-    preferred-height: 660px;
-    min-width: 760px;
-    min-height: 520px;
-    background: Palette.background;
+    preferred-width: 1180px;
+    preferred-height: 780px;
+    min-width: 920px;
+    min-height: 600px;
+    background: Theme.bg;
+    default-font-family: "Inter";
+    default-font-size: 13px;
 
-    in-out property <int> page: 0;
+    // ---- shell
+    in-out property <int> page: 0; // 0 home, 1 chat, 2 people, 3 machines, 4 usage, 5 model, 6 settings, 9 welcome
+    in property <int> conn: 0; // 0 starting, 1 connected, 2 failed
+    in property <string> conn-detail;
+    in property <string> conn-log;
+    in property <string> me-name;
+    in property <string> me-initials;
+    in property <int> me-hue;
+    in property <string> endpoint;
+    in property <string> restart-needed;
+    in property <string> toast;
+    in property <int> toast-tone;
 
-    // Connection to ibd.
-    in property <bool> connected;
-    in property <string> connect-hint;
-
-    // Overview.
+    // ---- home
+    in property <int> sharing-state; // 0 not set up, 1 sharing, 2 paused, 3 waiting, 4 problem
     in property <string> status-title;
     in property <string> status-detail;
-    in property <bool> sharing-on;
-    in property <bool> paused;
-    in property <bool> can-share;
     in property <string> power-now;
     in property <string> power-note;
     in property <string> speed;
     in property <string> speed-note;
-    in property <string> first-token;
-    in property <string> today-energy;
+    in property <string> ttft;
+    in property <string> ttft-note;
+    in property <string> today;
     in property <string> today-note;
-    in property <string> week-energy;
-    in property <string> week-note;
-    in property <string> privacy;
-    in property <bool> privacy-ok;
+    in property <float> today-frac: -1;
     in property <[LiveUse]> live;
+    in property <[PoolRow]> pool;
+    in property <bool> privacy-ok;
+    in property <string> privacy-text;
 
-    // People and machines.
-    in property <[MachineRow]> friends;
-    in property <[MachineRow]> machines;
-    in property <bool> first-machine;
+    // ---- people
+    in property <[FriendRow]> friends;
+    in property <[GroupRow]> groups;
     in property <string> invite-code;
-    in property <string> link-code;
-    in property <string> people-message;
-    in property <bool> people-message-bad;
-    in property <string> machines-message;
-    in property <bool> machines-message-bad;
-
-    // Usage.
-    in property <[UsageRow]> served;
-    in property <[UsageRow]> used;
-    in property <string> usage-summary;
-
-    // Settings (text fields: empty = no limit).
-    in-out property <int> mode-index;
-    in-out property <string> unload-min;
-    in-out property <string> price;
-    in-out property <string> currency;
-    in-out property <string> daily-budget;
-    in-out property <string> weekly-budget;
-    in-out property <string> friend-kwh;
-    in-out property <string> friend-tokens;
-    in property <string> mode-note;
-    in property <string> settings-message;
-    in property <bool> settings-message-bad;
-    in property <bool> settings-loaded;
-    in property <string> settings-error;
-    // A Remove button clicked once: "friend:<name>" or "machine:<name>". The second click removes.
+    in-out property <string> open-friend;
     in-out property <string> pending-remove;
 
+    // ---- machines
+    in property <[MachineRow]> machines;
+    in property <bool> first-machine;
+    in property <string> link-code;
+
+    // ---- usage
+    in property <string> usage-summary;
+    in property <[DayBar]> days;
+    in property <[UsageRow]> served;
+    in property <[UsageRow]> used;
+
+    // ---- model and sharing
+    in-out property <bool> share-enabled;
+    in property <[ProfileRow]> profiles;
+    in-out property <int> mode-index;
+    in-out property <string> unload-min;
+    in-out property <string> idle-min;
+    in-out property <bool> strict-idle;
+    in-out property <string> keep-min;
+    in-out property <string> finish-s;
+    in-out property <string> session-min;
+    in-out property <string> gpu-max;
+    in property <[WinRow]> schedule;
+    in-out property <bool> editor-open;
+    in-out property <int> ed-kind; // 0 llama.cpp, 1 own command, 2 already running
+    in-out property <string> ed-key;
+    in-out property <bool> ed-new;
+    in-out property <string> ed-name;
+    in-out property <string> ed-server;
+    in property <[string]> gguf-options;
+    in-out property <int> gguf-index: -1;
+    in-out property <string> ed-model-file;
+    in-out property <string> ed-ctx;
+    in-out property <string> ed-port;
+    in-out property <string> ed-command;
+    in-out property <string> ed-folder;
+    in-out property <string> ed-endpoint;
+    in-out property <string> ed-aliases;
+    in-out property <string> ed-env;
+    in-out property <string> ed-api-env;
+    in-out property <string> ed-read;
+    in-out property <string> ed-write;
+    in-out property <string> ed-hooks;
+    in-out property <string> ed-timeout;
+    in-out property <bool> ed-advanced;
+    in property <int> test-state; // 0 none, 1 running, 2 ok, 3 failed
+    in property <string> test-msg;
+
+    // ---- settings
+    in-out property <string> s-name;
+    in-out property <string> s-price;
+    in-out property <string> s-currency;
+    in-out property <string> s-extra;
+    in-out property <string> s-daily;
+    in-out property <string> s-weekly;
+    in-out property <string> s-fkwh;
+    in-out property <string> s-ftokens;
+    in property <[WinRow]> hours;
+    in-out property <bool> autostart;
+    in property <bool> autostart-available;
+    in property <string> service-how;
+    in property <string> log-text;
+    in-out property <bool> show-log;
+
+    // ---- chat
+    in property <[string]> chat-models;
+    in-out property <int> chat-model: 0;
+    in property <[ChatMsg]> chat-msgs;
+    in property <bool> chat-busy;
+    in-out property <string> chat-input;
+
+    // ---- welcome
+    in-out property <string> w-name;
+
+    callback navigate(int);
     callback toggle-pause();
-    callback make-invite(string);
+    callback copy(string);
+    callback invite(string);
     callback join(string, string);
     callback remove-friend(string);
+    callback set-cap(string, string, string);
+    callback create-group(string);
+    callback group-new-code(string);
+    callback group-leave(string);
+    callback group-remove(string, string);
     callback make-link();
     callback remove-machine(string);
+    callback save-sharing();
+    callback edit-window(int, int, int, string); // which (0 schedule, 1 hours), row, field, value
+    callback add-window(int);
+    callback remove-window(int, int);
+    callback edit-profile(string);
+    callback new-profile();
+    callback save-profile(bool);
+    callback delete-profile(string);
+    callback use-profile(string);
+    callback test-profile();
+    callback pick-gguf(int);
     callback save-settings();
-    callback reload-settings();
-    callback copy(string);
+    callback set-autostart(bool);
+    callback restart-ibd();
+    callback stop-ibd();
+    callback retry-start();
+    callback refresh-log();
+    callback finish-welcome(string, bool);
+    callback chat-send();
+    callback chat-new();
+    // Bumped by the app when the chat changes: scroll to the bottom.
+    in property <int> chat-tick;
 
     HorizontalLayout {
-        // Sidebar.
+        // ================= sidebar
         Rectangle {
-            width: 190px;
-            background: Palette.alternate-background;
+            width: 232px;
+            background: Theme.sidebar;
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.border; }
             VerticalLayout {
                 padding: 12px;
-                spacing: 4px;
-                alignment: start;
-                Text {
-                    text: "InferenceBuddy";
-                    font-size: 15px;
-                    font-weight: 700;
-                    color: Palette.foreground;
-                }
+                padding-top: 16px;
+                spacing: 2px;
                 HorizontalLayout {
-                    padding-bottom: 14px;
-                    spacing: 6px;
-                    alignment: start;
-                    RowDot { on: connected && sharing-on; }
-                    Dim { text: !connected ? "ibd not running" : paused ? "Paused" : sharing-on ? "Sharing" : "Not sharing now"; }
-                }
-                NavItem { text: "Overview"; active: page == 0; clicked => { page = 0; pending-remove = ""; } }
-                NavItem { text: "Friends"; active: page == 1; clicked => { page = 1; pending-remove = ""; } }
-                NavItem { text: "Usage"; active: page == 2; clicked => { page = 2; pending-remove = ""; } }
-                NavItem { text: "Your machines"; active: page == 3; clicked => { page = 3; pending-remove = ""; } }
-                NavItem { text: "Settings"; active: page == 4; clicked => { page = 4; pending-remove = ""; reload-settings(); } }
-            }
-        }
-
-        // Content.
-        if !connected: VerticalLayout {
-            padding: 32px;
-            spacing: 10px;
-            alignment: start;
-            Heading { text: "ibd isn't running"; }
-            Dim { text: "The app shows and controls the ibd service on this machine. Start it, and this window connects by itself:"; }
-            Card {
-                height: 44px;
-                Text {
-                    x: 12px;
-                    text: connect-hint;
-                    font-family: "monospace";
-                    font-size: 13px;
-                    color: Palette.foreground;
-                    vertical-alignment: center;
-                    height: parent.height;
-                }
-            }
-        }
-
-        if connected && page == 0: ScrollView {
-            VerticalLayout {
-                padding: 28px;
-                spacing: 18px;
-                alignment: start;
-                HorizontalLayout {
-                    spacing: 16px;
+                    padding-left: 6px;
+                    padding-bottom: 18px;
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; Avatar { initials: me-initials; hue: me-hue; size: 30px; } }
                     VerticalLayout {
+                        alignment: center;
+                        Text { text: "InferenceBuddy"; color: Theme.text; font-size: Theme.t-md; font-weight: 600; }
+                        Faint { text: me-name == "" ? "Not set up yet" : me-name; overflow: elide; }
+                    }
+                }
+                NavItem { text: "Home"; icon: @image-url("assets/icons/house.svg"); active: page == 0; clicked => { navigate(0); } }
+                NavItem { text: "Chat"; icon: @image-url("assets/icons/message-circle.svg"); active: page == 1; clicked => { navigate(1); } }
+                NavItem { text: "People"; icon: @image-url("assets/icons/users.svg"); active: page == 2; clicked => { navigate(2); } }
+                NavItem { text: "Your machines"; icon: @image-url("assets/icons/server.svg"); active: page == 3; clicked => { navigate(3); } }
+                NavItem { text: "Usage"; icon: @image-url("assets/icons/chart-column.svg"); active: page == 4; clicked => { navigate(4); } }
+                Rectangle { height: 14px; }
+                Text { text: "Sharing"; color: Theme.text-3; font-size: Theme.t-xs; font-weight: 600; height: 24px; x: 10px; vertical-alignment: center; }
+                NavItem { text: "Model & schedule"; icon: @image-url("assets/icons/cpu.svg"); active: page == 5; badge: sharing-state == 0 ? "Set up" : ""; clicked => { navigate(5); } }
+                NavItem { text: "Settings"; icon: @image-url("assets/icons/settings.svg"); active: page == 6; clicked => { navigate(6); } }
+                Rectangle { vertical-stretch: 1; }
+                // Live sharing state, with pause.
+                Panel {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; Dot { state: conn != 1 ? 0 : sharing-state == 1 ? 3 : sharing-state == 4 ? 4 : sharing-state == 3 ? 1 : 0; } }
+                            Text {
+                                text: conn != 1 ? "Starting…" : sharing-state == 1 ? "Sharing" : sharing-state == 2 ? "Paused" : sharing-state == 0 ? "Not sharing" : sharing-state == 4 ? "Needs attention" : "Ready";
+                                color: Theme.text; font-size: Theme.t-base; font-weight: 600; vertical-alignment: center;
+                            }
+                            if conn == 1 && sharing-state != 0: VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Toggle { checked: sharing-state != 2; toggled => { toggle-pause(); } }
+                            }
+                        }
+                        Faint { text: conn != 1 ? "Connecting to the service" : sharing-state == 0 ? "Using friends' machines only" : power-now + " for friends now"; overflow: elide; }
+                    }
+                }
+                Rectangle { height: 10px; }
+                VerticalLayout {
+                    padding-left: 6px;
+                    spacing: 2px;
+                    Faint { text: "Address for other AI apps"; font-size: Theme.t-xs; }
+                    HorizontalLayout {
                         spacing: 4px;
-                        horizontal-stretch: 1;
-                        Heading { text: status-title; }
-                        Dim { text: status-detail; }
+                        Text { text: endpoint; color: Theme.text-2; font-size: Theme.t-xs; font-family: "monospace"; vertical-alignment: center; overflow: elide; }
+                        Button { kind: 2; small: true; has-icon: true; icon: @image-url("assets/icons/copy.svg"); clicked => { copy(endpoint); } }
                     }
-                    if can-share: VerticalLayout {
-                        alignment: start;
-                        horizontal-stretch: 0;
-                        Button {
-                        horizontal-stretch: 0;
-                        text: paused ? "Resume sharing" : "Pause sharing";
-                        primary: paused;
-                        clicked => { toggle-pause(); }
-                    }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 12px;
-                    Stat { value: power-now; label: "friends' power draw now"; note: power-note; }
-                    Stat { value: speed; label: "average speed"; note: speed-note; }
-                    Stat { value: first-token; label: "average time to first token"; }
-                }
-                HorizontalLayout {
-                    spacing: 12px;
-                    Stat { value: today-energy; label: "shared today"; note: today-note; }
-                    Stat { value: week-energy; label: "shared in the last 7 days"; note: week-note; }
-                }
-                Section { text: "Using your machine now"; }
-                if live.length == 0: Dim { text: "Nobody right now."; }
-                for u in live: HorizontalLayout {
-                    spacing: 12px;
-                    Label { text: u.name; width: 180px; }
-                    Dim { text: u.detail; }
-                }
-                Section { text: "Privacy setup"; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    RowDot { on: privacy-ok; }
-                    Dim { text: privacy; }
                 }
             }
         }
 
-        if connected && page == 1: ScrollView {
-            VerticalLayout {
-                padding: 28px;
-                spacing: 14px;
-                alignment: start;
-                Heading { text: "Friends"; }
-                Card {
+        // ================= content
+        VerticalLayout {
+            horizontal-stretch: 1;
+            if conn == 1 && restart-needed != "": Rectangle {
+                height: 44px;
+                background: Theme.warn-soft;
+                HorizontalLayout {
+                    padding-left: 32px;
+                    padding-right: 24px;
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/refresh-cw.svg"); tint: Theme.warn; } }
+                    Text { text: "Changes to " + restart-needed + " apply after a restart. Requests already running finish first."; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Restart now"; small: true; clicked => { restart-ibd(); } } }
+                }
+            }
+            if toast != "": Rectangle {
+                height: 40px;
+                background: toast-tone == 4 ? Theme.bad-soft : toast-tone == 2 ? Theme.good-soft : Theme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 32px;
+                    padding-right: 24px;
+                    spacing: 10px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: toast-tone == 4 ? @image-url("assets/icons/shield-x.svg") : @image-url("assets/icons/check.svg"); tint: toast-tone == 4 ? Theme.bad : toast-tone == 2 ? Theme.good : Theme.accent; } }
+                    Text { text: toast; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                }
+            }
+
+            // ---- not connected
+            if conn != 1: VerticalLayout {
+                alignment: center;
+                padding: 48px;
+                HorizontalLayout {
+                    alignment: center;
                     VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        Section { text: "Invite a friend"; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            invite-name := LineEdit { placeholder-text: "What you'll call them"; }
-                            Button {
-                                horizontal-stretch: 0;
-                                text: "Make invite code";
-                                enabled: invite-name.text != "";
-                                clicked => { make-invite(invite-name.text); }
+                        width: 520px;
+                        spacing: 12px;
+                        PageTitle { text: conn == 0 ? "Starting InferenceBuddy…" : "InferenceBuddy didn't start"; horizontal-alignment: center; }
+                        Muted { text: conn == 0 ? "The background service shares your machine and connects you to friends. It keeps running when you close this window." : conn-detail; horizontal-alignment: center; }
+                        if conn == 2: HorizontalLayout { alignment: center; Button { text: "Try again"; kind: 1; clicked => { retry-start(); } } }
+                        if conn == 2 && conn-log != "": Panel {
+                            height: 220px;
+                            ScrollView {
+                                Text { x: 12px; y: 10px; width: parent.width - 24px; text: conn-log; color: Theme.text-2; font-family: "monospace"; font-size: Theme.t-xs; wrap: word-wrap; }
                             }
                         }
-                        if invite-code != "": CodeBox {
-                            code: invite-code;
-                            hint: "Send this to them in any chat. It works once, for 24 hours, while ibd runs here. They paste it under \"Got a code?\" in their app, or run: ibd join <code> <your name>";
-                            copy(c) => { copy(c); }
-                        }
-                        Section { text: "Got a code?"; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            join-code := LineEdit { placeholder-text: "Paste the code"; }
-                            join-name := LineEdit { placeholder-text: "What you'll call them"; width: 200px; }
-                            Button {
-                                horizontal-stretch: 0;
-                                text: "Join";
-                                enabled: join-code.text != "";
-                                clicked => { join(join-code.text, join-name.text); }
-                            }
-                        }
-                        if people-message != "": Message { text: people-message; bad: people-message-bad; }
                     }
                 }
-                if friends.length == 0: Dim { text: "No friends yet. Invite someone above."; }
-                for f in friends: VerticalLayout {
-                    spacing: 4px;
-                    if f.person != "": HorizontalLayout {
-                        padding-top: 8px;
-                        spacing: 8px;
-                        Section { text: f.person; }
-                        Rectangle { horizontal-stretch: 1; }
-                        if pending-remove == "friend:" + f.person: Dim { text: "Remove from all your machines?"; }
-                        Button {
+            }
+
+            // ---- welcome
+            if conn == 1 && page == 9: VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    VerticalLayout {
+                        width: 460px;
+                        spacing: 22px;
+                        VerticalLayout {
+                            spacing: 8px;
+                            PageTitle { text: "Welcome to InferenceBuddy"; font-size: Theme.t-2xl; }
+                            Muted { text: "Share your AI machine with friends while you're away, and use theirs. Prompts stay private: every machine runs the model locked down and checks nobody is watching it."; }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Label { text: "What should friends call you?"; font-weight: 500; }
+                            Field { text <=> w-name; placeholder: "Your name"; }
+                        }
+                        VerticalLayout {
+                            spacing: 8px;
+                            Button { text: "Share this machine too"; kind: 1; enabled: w-name != ""; has-icon: true; icon: @image-url("assets/icons/zap.svg"); clicked => { finish-welcome(w-name, true); } }
+                            Button { text: "Only use friends' machines for now"; enabled: w-name != ""; clicked => { finish-welcome(w-name, false); } }
+                            Faint { text: "You can change this any time under Model & schedule."; horizontal-alignment: center; }
+                        }
+                    }
+                }
+            }
+
+            // ---- home
+            if conn == 1 && page == 0: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    spacing: 28px;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Heading { title: status-title; sub: status-detail; }
+                        VerticalLayout {
+                            alignment: start;
                             horizontal-stretch: 0;
-                            text: pending-remove == "friend:" + f.person ? "Yes, remove" : "Remove";
-                            clicked => {
-                                if pending-remove == "friend:" + f.person {
-                                    pending-remove = "";
-                                    remove-friend(f.person);
-                                } else {
-                                    pending-remove = "friend:" + f.person;
+                            if sharing-state == 0: Button { text: "Set up sharing"; kind: 1; has-icon: true; icon: @image-url("assets/icons/zap.svg"); clicked => { navigate(5); } }
+                            if sharing-state != 0: Button {
+                                text: sharing-state == 2 ? "Resume sharing" : "Pause sharing";
+                                kind: sharing-state == 2 ? 1 : 0;
+                                has-icon: true;
+                                icon: sharing-state == 2 ? @image-url("assets/icons/play.svg") : @image-url("assets/icons/pause.svg");
+                                clicked => { toggle-pause(); }
+                            }
+                        }
+                    }
+                    Panel {
+                        HorizontalLayout {
+                            Metric { label: "Friends' power draw now"; value: power-now; note: power-note; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Metric { label: "Average speed"; value: speed; note: speed-note; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Metric { label: "Time to first token"; value: ttft; note: ttft-note; }
+                            Rectangle { width: 1px; background: Theme.border; }
+                            Metric { label: "Shared today"; value: today; note: today-note; bar: today-frac; }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 6px;
+                        SectionTitle { text: "Using your machine now"; height: 28px; }
+                        if live.length == 0: Faint { text: sharing-state == 1 ? "Nobody right now. Requests show up here while they run." : "Nobody: your machine isn't taking requests right now."; height: 24px; }
+                        for u in live: HorizontalLayout {
+                            height: 40px;
+                            spacing: 12px;
+                            VerticalLayout { alignment: center; Avatar { initials: u.initials; hue: u.hue; } }
+                            Label { text: u.name; width: 160px; font-weight: 500; }
+                            Muted { text: u.detail; width: 140px; }
+                            VerticalLayout { alignment: center; horizontal-stretch: 1; Meter { value: u.frac; fill: Theme.good; warn-full: false; } }
+                            Num { text: u.watts; width: 64px; horizontal-alignment: right; }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            SectionTitle { text: "Your pool"; }
+                            Rectangle { }
+                            Faint { text: "Machines you can use"; horizontal-stretch: 0; }
+                        }
+                        if pool.length == 0: Panel {
+                            HorizontalLayout {
+                                padding: 20px;
+                                spacing: 16px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Label { text: "No friends yet"; font-weight: 600; }
+                                    Muted { text: "Invite a friend or join a group with a code. Their machines show up here."; }
+                                }
+                                VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Invite or join"; kind: 1; has-icon: true; icon: @image-url("assets/icons/user-plus.svg"); clicked => { navigate(2); } } }
+                            }
+                        }
+                        if pool.length > 0: Panel {
+                            VerticalLayout {
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                for p[i] in pool: VerticalLayout {
+                                    if i > 0: Divider { }
+                                    HorizontalLayout {
+                                        height: 50px;
+                                        padding-left: 16px;
+                                        padding-right: 16px;
+                                        spacing: 12px;
+                                        VerticalLayout { alignment: center; Avatar { initials: p.initials; hue: p.hue; size: 26px; } }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            width: 190px;
+                                            Label { text: p.machine; font-weight: 500; overflow: elide; }
+                                            Faint { text: p.own ? "Yours" : p.person; overflow: elide; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            width: 230px;
+                                            VerticalLayout { alignment: center; Dot { state: p.state; } }
+                                            Muted { text: p.state-text; overflow: elide; wrap: no-wrap; }
+                                        }
+                                        Muted { text: p.models; overflow: elide; wrap: no-wrap; horizontal-stretch: 1; }
+                                        Num { text: p.speed; width: 80px; horizontal-alignment: right; color: Theme.text-2; }
+                                    }
                                 }
                             }
                         }
                     }
-                    if f.warning != "": Message { text: f.warning; bad: true; }
                     HorizontalLayout {
                         spacing: 10px;
-                        padding-left: 4px;
-                        RowDot { on: f.online; }
-                        Label { text: f.machine; width: 150px; }
-                        Dim { text: f.state; width: 220px; }
-                        Dim { text: f.models; }
+                        VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: privacy-ok ? @image-url("assets/icons/shield-check.svg") : @image-url("assets/icons/shield-x.svg"); tint: privacy-ok ? Theme.good : Theme.text-3; } }
+                        Muted { text: privacy-text; }
                     }
                 }
             }
-        }
 
-        if connected && page == 2: ScrollView {
-            VerticalLayout {
-                padding: 28px;
-                spacing: 12px;
-                alignment: start;
-                Heading { text: "Usage"; }
-                Dim { text: usage-summary; }
-                Section { text: "On your machine"; }
-                UsageTable { rows: served; empty: "Nobody has used your machine yet."; }
-                Section { text: "You on theirs"; }
-                UsageTable { rows: used; empty: "You haven't used anyone's machine yet."; }
-            }
-        }
-
-        if connected && page == 3: ScrollView {
-            VerticalLayout {
-                padding: 28px;
-                spacing: 14px;
-                alignment: start;
-                Heading { text: "Your machines"; }
-                Dim { text: "Your machines use each other freely: no allowances or budgets, and they're tried before friends' machines."; }
-                for m in machines: HorizontalLayout {
-                    spacing: 10px;
-                    RowDot { on: m.online; }
-                    Label { text: m.machine; width: 170px; }
-                    Dim { text: m.state; horizontal-stretch: 1; }
-                    if pending-remove == "machine:" + m.machine: Dim { text: "Friends will refuse it; adding it back needs a new code."; }
-                    if first-machine && !m.this-machine: Button {
-                        horizontal-stretch: 0;
-                        text: pending-remove == "machine:" + m.machine ? "Yes, remove" : "Remove";
-                        clicked => {
-                            if pending-remove == "machine:" + m.machine {
-                                pending-remove = "";
-                                remove-machine(m.machine);
-                            } else {
-                                pending-remove = "machine:" + m.machine;
+            // ---- chat
+            if conn == 1 && page == 1: VerticalLayout {
+                HorizontalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    padding-bottom: 16px;
+                    spacing: 12px;
+                    PageTitle { text: "Chat"; vertical-alignment: center; }
+                    Rectangle { }
+                    if chat-models.length > 0: Select { width: 240px; options: chat-models; current <=> chat-model; }
+                    Button { text: "New chat"; has-icon: true; icon: @image-url("assets/icons/square-pen.svg"); clicked => { chat-new(); } }
+                }
+                Divider { }
+                Rectangle {
+                    height: 0px;
+                    property <int> tick: chat-tick;
+                    changed tick => { chat-sv.content-y = min(0px, chat-sv.visible-height - chat-sv.content-height); }
+                }
+                chat-sv := ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 32px;
+                        spacing: 18px;
+                        alignment: start;
+                        if chat-msgs.length == 0: VerticalLayout {
+                            padding-top: 80px;
+                            spacing: 6px;
+                            Text { text: chat-models.length == 0 ? "No model is available right now" : "Ask your pool anything"; color: Theme.text; font-size: Theme.t-lg; font-weight: 600; horizontal-alignment: center; }
+                            Muted { text: chat-models.length == 0 ? "When a friend's machine (or one of yours) is sharing, its models appear here." : "Your message goes to a friend's machine, privately. Nothing is saved: closing the app clears the chat."; horizontal-alignment: center; }
+                        }
+                        for m in chat-msgs: HorizontalLayout {
+                            alignment: m.role == 0 ? end : start;
+                            Rectangle {
+                                max-width: 640px;
+                                border-radius: Theme.r-lg;
+                                background: m.role == 0 ? Theme.accent-soft : m.role == 2 ? Theme.bad-soft : transparent;
+                                VerticalLayout {
+                                    padding: m.role == 1 ? 0px : 12px;
+                                    padding-left: m.role == 1 ? 0px : 14px;
+                                    padding-right: m.role == 1 ? 0px : 14px;
+                                    spacing: 6px;
+                                    Text { text: m.text; color: Theme.text; font-size: Theme.t-md; wrap: word-wrap; }
+                                    if m.meta != "": Faint { text: m.meta; }
+                                }
                             }
                         }
                     }
                 }
-                Card {
+                HorizontalLayout {
+                    padding: 24px;
+                    padding-top: 12px;
+                    spacing: 10px;
+                    TextArea { horizontal-stretch: 1; text <=> chat-input; placeholder: "Message your pool  (Enter sends, Shift+Enter for a new line)"; submit => { chat-send(); } }
                     VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        Section { text: "Add a machine"; }
-                        if first-machine: HorizontalLayout { alignment: start; Button {
-                            text: "Make a code for a new machine";
-                            clicked => { make-link(); }
-                        } }
-                        if !first-machine: Dim { text: "Add machines from your first machine: it holds the key that signs your list of machines."; }
-                        if link-code != "": CodeBox {
-                            code: link-code;
-                            hint: "On the new machine, start ibd and run: ibd join <code>   (works once, for 24 hours). Keep it private: it makes a machine yours.";
-                            copy(c) => { copy(c); }
-                        }
-                        if machines-message != "": Message { text: machines-message; bad: machines-message-bad; }
+                        alignment: end;
+                        horizontal-stretch: 0; width: 104px;
+                        Button { kind: 1; has-icon: true; icon: @image-url("assets/icons/send.svg"); text: chat-busy ? "Writing…" : "Send"; enabled: !chat-busy && chat-input != "" && chat-models.length > 0; clicked => { chat-send(); } }
                     }
                 }
             }
-        }
 
-        if connected && page == 4: ScrollView {
-            VerticalLayout {
-                padding: 28px;
-                spacing: 12px;
-                alignment: start;
-                Heading { text: "Settings"; }
-                if settings-error != "": Message { text: "Can't read the settings: " + settings-error; bad: true; }
-                Section { text: "When to share"; }
-                SettingRow {
-                    label: "Mode";
-                    ComboBox {
-                        model: ["While I'm away (desktop)", "Always (server)", "When asked (server)"];
-                        current-index <=> mode-index;
-                    }
-                }
-                if mode-note != "": Message { text: mode-note; bad: false; }
-                if mode-index == 2: SettingRow {
-                    label: "Unload after (minutes without requests)";
-                    LineEdit { text <=> unload-min; input-type: decimal; }
-                }
-                Section { text: "Electricity"; }
-                SettingRow {
-                    label: "Price per kWh";
-                    HorizontalLayout {
-                        spacing: 8px;
-                        LineEdit { text <=> currency; width: 60px; }
-                        LineEdit { text <=> price; input-type: decimal; placeholder-text: "not set"; }
-                    }
-                }
-                SettingRow {
-                    label: "Daily budget (kWh)";
-                    LineEdit { text <=> daily-budget; input-type: decimal; placeholder-text: "no limit"; }
-                }
-                SettingRow {
-                    label: "Weekly budget (kWh)";
-                    LineEdit { text <=> weekly-budget; input-type: decimal; placeholder-text: "no limit"; }
-                }
-                Section { text: "Each friend, per day"; }
-                SettingRow {
-                    label: "Energy (kWh)";
-                    LineEdit { text <=> friend-kwh; input-type: decimal; placeholder-text: "no limit"; }
-                }
-                SettingRow {
-                    label: "Tokens";
-                    LineEdit { text <=> friend-tokens; input-type: number; placeholder-text: "no limit"; }
-                }
-                Dim { text: "Budgets and allowances only keep friends out; your own machines can always use this one. Sharing hours and per-friend limits are in config.toml."; }
-                HorizontalLayout {
-                    spacing: 12px;
+            // ---- people
+            if conn == 1 && page == 2: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    spacing: 28px;
                     alignment: start;
-                    Button { text: "Save"; primary: true; enabled: settings-loaded; clicked => { save-settings(); } }
-                    if settings-message != "": Message { text: settings-message; bad: settings-message-bad; }
+                    Heading { title: "People"; sub: "Friends can use your machine within your limits, and you can use theirs. A group makes everyone in it friends with each other."; }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Panel {
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                SectionTitle { text: "Invite a friend"; }
+                                Muted { text: "A one-time code that works for 24 hours. Send it in any chat."; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    inv := Field { placeholder: "What you'll call them"; accepted => { if (self.text != "") { invite(self.text); } } }
+                                    Button { text: "Make code"; kind: 1; enabled: inv.text != ""; clicked => { invite(inv.text); } }
+                                }
+                                if invite-code != "": CodeBox { code: invite-code; copy(c) => { copy(c); } }
+                            }
+                        }
+                        Panel {
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                SectionTitle { text: "Got a code?"; }
+                                Muted { text: "Paste a friend invite or a group code someone sent you."; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    jc := Field { placeholder: "Paste the code"; mono: true; }
+                                    jn := Field { width: 130px; placeholder: "Their name"; }
+                                    Button { text: "Join"; kind: 1; enabled: jc.text != ""; clicked => { join(jc.text, jn.text); jc.text = ""; jn.text = ""; } }
+                                }
+                                Faint { text: "Their name is only needed for a friend invite."; }
+                            }
+                        }
+                    }
+
+                    // Groups.
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionTitle { text: "Groups"; }
+                            Rectangle { }
+                            gname := Field { width: 200px; placeholder: "New group name"; accepted => { if (self.text != "") { create-group(self.text); self.text = ""; } } }
+                            Button { text: "Create group"; has-icon: true; icon: @image-url("assets/icons/plus.svg"); enabled: gname.text != ""; clicked => { create-group(gname.text); gname.text = ""; } }
+                        }
+                        if groups.length == 0: Faint { text: "No groups yet. Make one for your friend circle and post its code in your group chat: everyone who joins becomes friends with everyone else."; wrap: word-wrap; }
+                        for g in groups: Panel {
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/users.svg"); tint: Theme.accent; } }
+                                    Label { text: g.name; font-weight: 600; font-size: Theme.t-md; horizontal-stretch: 0; }
+                                    Faint { text: g.count; }
+                                    Rectangle { }
+                                    Button { text: "New code"; small: true; kind: 2; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { group-new-code(g.id); } }
+                                    Button {
+                                        text: pending-remove == "leave:" + g.id ? "Really leave?" : "Leave";
+                                        small: true; kind: 3;
+                                        clicked => { if (pending-remove == "leave:" + g.id) { pending-remove = ""; group-leave(g.id); } else { pending-remove = "leave:" + g.id; } }
+                                    }
+                                }
+                                CodeBox { code: g.code; copy(c) => { copy(c); } }
+                                Faint { text: "Anyone in the group can share this code. It keeps working until someone makes a new one. Click a person to remove them."; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    for m in g.members: Rectangle {
+                                        height: 30px;
+                                        width: mrow.preferred-width + 14px;
+                                        border-radius: 15px;
+                                        background: mta.has-hover && !m.you ? Theme.hover : Theme.sunken;
+                                        border-width: 1px;
+                                        border-color: pending-remove == "member:" + g.id + m.person ? Theme.bad : Theme.border;
+                                        mrow := HorizontalLayout {
+                                            x: 4px;
+                                            spacing: 6px;
+                                            VerticalLayout { alignment: center; Avatar { initials: m.initials; hue: m.hue; size: 22px; } }
+                                            Text { text: m.you ? m.name + " (you)" : m.name; color: Theme.text; font-size: Theme.t-sm; vertical-alignment: center; }
+                                            if !m.you: VerticalLayout { alignment: center; Dot { state: m.online ? 3 : 0; } }
+                                            if pending-remove == "member:" + g.id + m.person: Text { text: "Remove?"; color: Theme.bad; font-size: Theme.t-sm; font-weight: 600; vertical-alignment: center; }
+                                        }
+                                        mta := TouchArea {
+                                            enabled: !m.you;
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                if (pending-remove == "member:" + g.id + m.person) { pending-remove = ""; group-remove(g.id, m.person); }
+                                                else { pending-remove = "member:" + g.id + m.person; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Friends.
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Friends"; }
+                        if friends.length == 0: Faint { text: "Nobody yet."; }
+                        if friends.length > 0: Panel {
+                            VerticalLayout {
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                for f[i] in friends: VerticalLayout {
+                                    if i > 0: Divider { }
+                                    RowArea {
+                                        height: 56px;
+                                        clicked => { open-friend = open-friend == f.name ? "" : f.name; }
+                                        HorizontalLayout {
+                                            padding-left: 16px;
+                                            padding-right: 12px;
+                                            spacing: 12px;
+                                            VerticalLayout { alignment: center; Avatar { initials: f.initials; hue: f.hue; } }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                width: 200px;
+                                                Label { text: f.name; font-weight: 600; }
+                                                Faint { text: f.machines; overflow: elide; }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                width: 210px;
+                                                VerticalLayout { alignment: center; Dot { state: f.state; } }
+                                                Muted { text: f.state-text; overflow: elide; wrap: no-wrap; }
+                                            }
+                                            Muted { text: f.used; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+                                            if f.groups != "": VerticalLayout { alignment: center; Badge { text: f.groups; tone: 1; } }
+                                            if f.warning != "": VerticalLayout { alignment: center; Badge { text: "Snooping reported"; tone: 4; } }
+                                            VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/chevron-right.svg"); transform-rotation: open-friend == f.name ? 90deg : 0deg; animate transform-rotation { duration: 120ms; } } }
+                                        }
+                                    }
+                                    if open-friend == f.name: VerticalLayout {
+                                        padding: 16px;
+                                        padding-top: 4px;
+                                        padding-left: 56px;
+                                        spacing: 10px;
+                                        if f.warning != "": Notice { text: f.warning; tone: 4; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Muted { text: "Their daily limit on your machine"; horizontal-stretch: 0; wrap: no-wrap; }
+                                            ck := Field { width: 110px; text: f.cap-kwh; placeholder: "default"; suffix: "kWh"; input-type: decimal; }
+                                            ct := Field { width: 130px; text: f.cap-tokens; placeholder: "default"; suffix: "tokens"; input-type: number; }
+                                            Button { text: "Save limit"; small: true; clicked => { set-cap(f.name, ck.text, ct.text); } }
+                                            Rectangle { }
+                                            if f.groups == "" || f.direct: Button {
+                                                text: pending-remove == "friend:" + f.name ? "Really remove?" : "Remove friend";
+                                                small: true; kind: 3;
+                                                clicked => { if (pending-remove == "friend:" + f.name) { pending-remove = ""; remove-friend(f.name); } else { pending-remove = "friend:" + f.name; } }
+                                            }
+                                        }
+                                        if f.groups != "": Faint { text: "You're in a group together, so they stay a friend while you share it. To part ways, remove them from the group."; wrap: word-wrap; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- your machines
+            if conn == 1 && page == 3: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    spacing: 28px;
+                    alignment: start;
+                    Heading { title: "Your machines"; sub: "Your machines use each other freely, with no limits, and they're tried before friends' machines."; }
+                    Panel {
+                        VerticalLayout {
+                            padding-top: 4px;
+                            padding-bottom: 4px;
+                            for m[i] in machines: VerticalLayout {
+                                if i > 0: Divider { }
+                                HorizontalLayout {
+                                    height: 52px;
+                                    padding-left: 16px;
+                                    padding-right: 12px;
+                                    spacing: 12px;
+                                    VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/server.svg"); } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        width: 220px;
+                                        Label { text: m.name; font-weight: 500; }
+                                        if m.this-machine: Faint { text: "This machine"; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        horizontal-stretch: 1;
+                                        VerticalLayout { alignment: center; Dot { state: m.state; } }
+                                        Muted { text: m.state-text; wrap: no-wrap; overflow: elide; }
+                                    }
+                                    if first-machine && !m.this-machine: VerticalLayout {
+                                        alignment: center;
+                                        Button {
+                                            text: pending-remove == "machine:" + m.name ? "Really remove? Friends will refuse it" : "Remove";
+                                            small: true; kind: 3;
+                                            clicked => { if (pending-remove == "machine:" + m.name) { pending-remove = ""; remove-machine(m.name); } else { pending-remove = "machine:" + m.name; } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Panel {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            SectionTitle { text: "Add a machine"; }
+                            if first-machine: Muted { text: "Make a code here. On the new machine, install InferenceBuddy and paste the code under People → Got a code. On a server without a screen, run: ibd join <code>. The code works once, for 24 hours; keep it private, since it makes a machine yours."; }
+                            if !first-machine: Muted { text: "Add machines from your first machine: it holds the key that signs your list of machines."; }
+                            if first-machine: HorizontalLayout { alignment: start; Button { text: "Make a machine code"; kind: 1; has-icon: true; icon: @image-url("assets/icons/link.svg"); clicked => { make-link(); } } }
+                            if link-code != "": CodeBox { code: link-code; copy(c) => { copy(c); } }
+                        }
+                    }
+                }
+            }
+
+            // ---- usage
+            if conn == 1 && page == 4: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    spacing: 28px;
+                    alignment: start;
+                    Heading { title: "Usage"; sub: usage-summary; }
+                    Panel {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+                            SectionTitle { text: "Electricity shared, last 7 days"; }
+                            HorizontalLayout {
+                                height: 150px;
+                                spacing: 14px;
+                                for d in days: VerticalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+                                    Text { text: d.value; color: Theme.text-3; font-size: Theme.t-xs; horizontal-alignment: center; }
+                                    Rectangle {
+                                        height: max(2px, 96px * d.frac);
+                                        border-radius: 4px;
+                                        background: d.today ? Theme.accent : Theme.accent.with-alpha(0.4);
+                                        animate height { duration: 300ms; easing: ease-out; }
+                                    }
+                                    Text { text: d.label; color: d.today ? Theme.text : Theme.text-3; font-size: Theme.t-sm; horizontal-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "On your machine"; }
+                        if served.length == 0: Faint { text: "Nobody has used your machine yet."; }
+                        UsageTable { rows: served; speed: true; }
+                    }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "You, on theirs"; }
+                        if used.length == 0: Faint { text: "You haven't used anyone's machine yet."; }
+                        UsageTable { rows: used; speed: false; }
+                    }
+                }
+            }
+
+            // ---- model & schedule
+            if conn == 1 && page == 5: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    spacing: 28px;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Heading { title: "Model & schedule"; sub: "Which AI model this machine shares with friends, and when."; }
+                        VerticalLayout {
+                            alignment: start;
+                            horizontal-stretch: 0;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                height: Theme.control-h;
+                                Label { text: "Share this machine"; }
+                                VerticalLayout { alignment: center; Toggle { checked <=> share-enabled; toggled => { save-sharing(); } } }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            SectionTitle { text: "Model"; }
+                            Rectangle { }
+                            if !editor-open && profiles.length > 0: Button { text: "Add a model"; has-icon: true; icon: @image-url("assets/icons/plus.svg"); clicked => { new-profile(); } }
+                        }
+                        if profiles.length == 0 && !editor-open: Panel {
+                            HorizontalLayout {
+                                padding: 20px;
+                                spacing: 16px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Label { text: "No model set up yet"; font-weight: 600; }
+                                    Muted { text: "Point InferenceBuddy at a model file (it runs it with llama.cpp), or at the script you already use to start your model."; }
+                                }
+                                VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Set up a model"; kind: 1; clicked => { new-profile(); } } }
+                            }
+                        }
+                        if profiles.length > 0: Panel {
+                            VerticalLayout {
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                for p[i] in profiles: VerticalLayout {
+                                    if i > 0: Divider { }
+                                    HorizontalLayout {
+                                        height: 58px;
+                                        padding-left: 16px;
+                                        padding-right: 12px;
+                                        spacing: 12px;
+                                        VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/cpu.svg"); tint: p.active ? Theme.accent : Theme.text-2; } }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Label { text: p.name; font-weight: 600; horizontal-stretch: 0; }
+                                                if p.active: VerticalLayout { alignment: center; Badge { text: share-enabled ? "Shared" : "Selected"; tone: share-enabled ? 2 : 0; } }
+                                                Rectangle { }
+                                            }
+                                            Faint { text: p.kind + " · " + p.summary; overflow: elide; }
+                                        }
+                                        if !p.active: VerticalLayout { alignment: center; Button { text: "Use this"; small: true; clicked => { use-profile(p.key); } } }
+                                        VerticalLayout { alignment: center; Button { text: "Edit"; small: true; kind: 2; clicked => { edit-profile(p.key); } } }
+                                    }
+                                }
+                            }
+                        }
+                        if editor-open: Panel {
+                            VerticalLayout {
+                                padding: 20px;
+                                padding-top: 16px;
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    padding-bottom: 6px;
+                                    SectionTitle { text: ed-new ? "Add a model" : "Edit " + ed-name; }
+                                    Rectangle { }
+                                    Button { kind: 2; small: true; has-icon: true; icon: @image-url("assets/icons/x.svg"); clicked => { editor-open = false; } }
+                                }
+                                FormRow {
+                                    label: "How it runs";
+                                    control-width: 440px;
+                                    Segmented { options: ["Model file", "My own command", "Already running"]; current <=> ed-kind; }
+                                }
+                                Divider { }
+                                FormRow { label: "Name"; help: "What friends see."; control-width: 440px; Field { text <=> ed-name; placeholder: "e.g. Qwen 35B"; } }
+                                if ed-kind == 0: Divider { }
+                                if ed-kind == 0: FormRow {
+                                    label: "Model file";
+                                    help: gguf-options.length > 0 ? "GGUF files found in your home folder." : "No .gguf files found in your home folder; type the full path.";
+                                    control-width: 440px;
+                                    if gguf-options.length > 0: Select { options: gguf-options; current <=> gguf-index; changed(i) => { pick-gguf(i); } }
+                                    if gguf-options.length == 0: Field { text <=> ed-model-file; placeholder: "/home/you/models/model.gguf"; mono: true; }
+                                }
+                                if ed-kind == 0: Divider { }
+                                if ed-kind == 0: FormRow {
+                                    label: "llama-server program";
+                                    help: ed-server == "" ? "Not found. Install llama.cpp, or type where llama-server is." : "Runs the model file.";
+                                    control-width: 440px;
+                                    Field { text <=> ed-server; placeholder: "/usr/bin/llama-server"; mono: true; }
+                                }
+                                if ed-kind == 0: Divider { }
+                                if ed-kind == 0: FormRow {
+                                    label: "Context length and port"; help: "How many tokens it keeps in mind, and a free local port.";
+                                    control-width: 440px;
+                                    Field { text <=> ed-ctx; input-type: number; placeholder: "8192"; suffix: "tokens"; }
+                                    Field { text <=> ed-port; input-type: number; placeholder: "18080"; width: 110px; }
+                                }
+                                if ed-kind == 1: Divider { }
+                                if ed-kind == 1: FormRow {
+                                    label: "Start command";
+                                    help: "The script or program that starts your model server. It runs locked down and is stopped when sharing ends.";
+                                    control-width: 440px;
+                                    Field { text <=> ed-command; placeholder: "~/AI/run-model.sh --port 18080"; mono: true; }
+                                }
+                                if ed-kind != 0: Divider { }
+                                if ed-kind != 0: FormRow {
+                                    label: "Server address";
+                                    help: "Where its OpenAI-compatible API answers.";
+                                    control-width: 440px;
+                                    Field { text <=> ed-endpoint; placeholder: "http://127.0.0.1:18080"; mono: true; }
+                                }
+                                if ed-kind == 2: Notice { tone: 3; text: "A model server you started yourself can't be locked down, so it fails the privacy checks: friends' machines won't send it prompts. Your own machines can still use it."; }
+                                Divider { }
+                                FormRow { label: "Other names"; help: "Model names friends may ask for, comma separated."; control-width: 440px; Field { text <=> ed-aliases; placeholder: "qwen, qwen-35b"; } }
+                                HorizontalLayout {
+                                    padding-top: 8px;
+                                    alignment: start;
+                                    Button { kind: 2; small: true; text: ed-advanced ? "Hide advanced options" : "Advanced options"; clicked => { ed-advanced = !ed-advanced; } }
+                                }
+                                if ed-advanced && ed-kind == 1: FormRow { label: "Working folder"; control-width: 440px; Field { text <=> ed-folder; placeholder: "Folder the command runs in"; mono: true; } }
+                                if ed-advanced && ed-kind != 2: FormRow { label: "Environment"; help: "KEY=value, comma separated."; control-width: 440px; Field { text <=> ed-env; placeholder: "PORT=18080, HIP_VISIBLE_DEVICES=0"; mono: true; } }
+                                if ed-advanced && ed-kind == 1: FormRow { label: "API key variable"; help: "If your server reads an API key from an environment variable, name it: a fresh secret is set at each start so other programs can't use it."; control-width: 440px; Field { text <=> ed-api-env; placeholder: "e.g. LLAMA_API_KEY"; mono: true; } }
+                                if ed-advanced && ed-kind != 2: FormRow { label: "Extra folders it may read"; help: "Comma separated. The model's and command's folders are included already."; control-width: 440px; Field { text <=> ed-read; mono: true; } }
+                                if ed-advanced && ed-kind != 2: FormRow { label: "Files it may write"; help: "Avoid if you can: anything written there could contain prompts. Files only, comma separated."; control-width: 440px; Field { text <=> ed-write; mono: true; } }
+                                if ed-advanced && ed-kind != 2: FormRow { label: "After it starts, call"; help: "e.g. POST /v1/vram {\"reserve_mib\":2048}. Separate several with ;"; control-width: 440px; Field { text <=> ed-hooks; mono: true; } }
+                                if ed-advanced: FormRow { label: "Wait for it to load"; help: "Give up after this long."; control-width: 440px; Field { text <=> ed-timeout; input-type: number; suffix: "seconds"; } }
+                                if test-state != 0: Notice {
+                                    tone: test-state == 1 ? 1 : test-state == 2 ? 2 : 4;
+                                    text: test-state == 1 ? "Starting the model locked down, the way friends would use it. Big models take a few minutes." : test-msg;
+                                }
+                                HorizontalLayout {
+                                    padding-top: 12px;
+                                    spacing: 8px;
+                                    if !ed-new: Button {
+                                        text: pending-remove == "profile:" + ed-key ? "Really delete?" : "Delete";
+                                        kind: 3;
+                                        clicked => { if (pending-remove == "profile:" + ed-key) { pending-remove = ""; delete-profile(ed-key); } else { pending-remove = "profile:" + ed-key; } }
+                                    }
+                                    Rectangle { }
+                                    Button { text: test-state == 1 ? "Testing…" : "Test it"; enabled: test-state != 1; has-icon: true; icon: @image-url("assets/icons/play.svg"); clicked => { test-profile(); } }
+                                    Button { text: "Save"; clicked => { save-profile(false); } }
+                                    Button { text: "Save and share it"; kind: 1; clicked => { save-profile(true); } }
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "When to share"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px;
+                                padding-right: 20px;
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                FormRow {
+                                    label: "Mode";
+                                    help: mode-index == 0 ? "Load the model when you step away; stop when you come back." : mode-index == 1 ? "For a server: keep the model loaded all the time." : "For a server: load the model when someone asks; unload when it's quiet.";
+                                    control-width: 440px;
+                                    Segmented { options: ["While I'm away", "Always", "When asked"]; current <=> mode-index; }
+                                }
+                                if mode-index == 0: Divider { }
+                                if mode-index == 0: FormRow { label: "Away after"; help: "No keyboard or mouse for this long."; Field { text <=> idle-min; input-type: decimal; suffix: "minutes"; } }
+                                if mode-index == 0: Divider { }
+                                if mode-index == 0: FormRow { label: "Also wait for games and videos"; help: "Don't count as away while an app keeps the screen awake. Some background apps do this too, so sharing may rarely start."; Toggle { checked <=> strict-idle; } }
+                                if mode-index == 0: Divider { }
+                                if mode-index == 0: FormRow { label: "When you come back, keep taking requests for"; help: "0 stops new requests right away."; Field { text <=> keep-min; input-type: decimal; suffix: "minutes"; } }
+                                if mode-index == 0: Divider { }
+                                if mode-index == 0: FormRow { label: "Then let running requests finish for up to"; help: "After that they're cut and the model is unloaded."; Field { text <=> finish-s; input-type: number; suffix: "seconds"; } }
+                                if mode-index == 2: Divider { }
+                                if mode-index == 2: FormRow { label: "Unload after"; help: "With no requests for this long."; Field { text <=> unload-min; input-type: decimal; suffix: "minutes"; } }
+                                Divider { }
+                                FormRow { label: "Longest single request"; Field { text <=> session-min; input-type: decimal; suffix: "minutes"; } }
+                                Divider { }
+                                FormRow { label: "Wait while the GPU is busier than"; help: "Something else is using it (a game, your own model). Leave empty to skip this check."; Field { text <=> gpu-max; input-type: number; suffix: "%"; placeholder: "no check"; } }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionTitle { text: "When you expect to be free"; }
+                        Muted { text: "Friends see this next to how often you really were available."; }
+                        SchedEditor {
+                            rows: schedule;
+                            empty: "No expected times set.";
+                            edit(r, f, v) => { edit-window(0, r, f, v); }
+                            add => { add-window(0); }
+                            remove(r) => { remove-window(0, r); }
+                        }
+                    }
+                    HorizontalLayout { alignment: end; Button { text: "Save"; kind: 1; clicked => { save-sharing(); } } }
+                }
+            }
+
+            // ---- settings
+            if conn == 1 && page == 6: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    spacing: 28px;
+                    alignment: start;
+                    Heading { title: "Settings"; sub: ""; }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "You"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow { label: "Your name"; help: "What friends and groups see."; Field { text <=> s-name; placeholder: "Your name"; } }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Electricity"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow {
+                                    label: "Price per kWh"; help: "To show what sharing costs you.";
+                                    Field { width: 64px; text <=> s-currency; }
+                                    Field { text <=> s-price; input-type: decimal; placeholder: "not set"; }
+                                }
+                                Divider { }
+                                FormRow { label: "Daily budget"; help: "Friends can't use your machine once today's sharing reaches this."; Field { text <=> s-daily; input-type: decimal; placeholder: "no limit"; suffix: "kWh"; } }
+                                Divider { }
+                                FormRow { label: "Weekly budget"; Field { text <=> s-weekly; input-type: decimal; placeholder: "no limit"; suffix: "kWh"; } }
+                                Divider { }
+                                FormRow { label: "Each friend, per day"; help: "Set a different limit for one friend under People."; Field { text <=> s-fkwh; input-type: decimal; placeholder: "no limit"; suffix: "kWh"; } Field { text <=> s-ftokens; input-type: number; placeholder: "no limit"; suffix: "tokens"; } }
+                                Divider { }
+                                FormRow { label: "Rest of the computer"; help: "Only the GPU is measured. Add a rough figure for CPU and memory while requests run."; Field { text <=> s-extra; input-type: number; suffix: "W"; } }
+                            }
+                        }
+                        Faint { text: "Budgets and limits only keep friends out. Your own machines can always use this one."; }
+                    }
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionTitle { text: "Sharing hours"; }
+                        Muted { text: "Only share at these times, for example when electricity is cheap. With none set, any time is fine."; }
+                        SchedEditor {
+                            rows: hours;
+                            empty: "Any time.";
+                            edit(r, f, v) => { edit-window(1, r, f, v); }
+                            add => { add-window(1); }
+                            remove(r) => { remove-window(1, r); }
+                        }
+                    }
+                    HorizontalLayout { alignment: end; Button { text: "Save"; kind: 1; clicked => { save-settings(); } } }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Background service"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow {
+                                    label: "Running " + service-how;
+                                    help: "It shares and connects you to friends even while this window is closed.";
+                                    control-width: 360px;
+                                    Button { text: "Restart"; small: true; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { restart-ibd(); } }
+                                    Button { text: "Stop"; small: true; kind: 3; has-icon: true; icon: @image-url("assets/icons/power.svg"); clicked => { stop-ibd(); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Start when I log in";
+                                    help: autostart-available ? "Recommended, so friends can count on your machine." : "Needs a systemd user session.";
+                                    Toggle { checked <=> autostart; enabled: autostart-available; toggled(v) => { set-autostart(v); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Log";
+                                    help: "What the service has been doing. It never contains prompts.";
+                                    Button { text: show-log ? "Hide" : "Show"; small: true; clicked => { show-log = !show-log; refresh-log(); } }
+                                }
+                                if show-log: Rectangle {
+                                    height: 240px;
+                                    border-radius: Theme.r-md;
+                                    background: Theme.sunken;
+                                    ScrollView {
+                                        Text { x: 12px; y: 10px; width: parent.width - 24px; text: log-text; color: Theme.text-2; font-family: "monospace"; font-size: Theme.t-xs; wrap: word-wrap; }
+                                    }
+                                }
+                                if show-log: Rectangle { height: 12px; }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
-

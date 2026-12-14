@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
+    pub profile: ProfileConfig,
+    #[serde(default)]
     pub owner: OwnerConfig,
     #[serde(default)]
     pub client: ClientConfig,
@@ -24,6 +26,14 @@ pub struct Config {
     pub runtime: BTreeMap<String, RuntimeProfile>,
     #[serde(default)]
     pub energy: EnergyConfig,
+}
+
+/// Who you are to friends.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ProfileConfig {
+    /// The name friends and groups see (they can call you something else).
+    pub name: String,
 }
 
 /// Electricity limits for sharing this machine.
@@ -65,7 +75,7 @@ impl Default for EnergyConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct FriendCap {
     pub name: String,
     pub daily_kwh: Option<f64>,
@@ -128,7 +138,7 @@ pub enum ShareMode {
     OnDemand,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IdleMode {
     #[default]
@@ -168,7 +178,7 @@ impl Default for ClientConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RuntimeProfile {
     pub name: Option<String>,
     /// Extra model names friends may ask for (e.g. "qwen4-35b"); requests using one are
@@ -222,7 +232,7 @@ pub struct RuntimeProfile {
     pub api_key_env: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HttpHook {
     pub method: String,
     pub path: String,
@@ -265,6 +275,12 @@ pub struct Friend {
     /// Removed friends stay as a marker, so the removal reaches your other machines.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// Added directly (an invite), not only through a group.
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub direct: bool,
+    /// Groups we share with them (group ids).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 impl Friend {
@@ -379,74 +395,202 @@ pub fn load_config(home: &Path) -> Result<Config> {
     Ok(cfg)
 }
 
-/// The settings the app can change. Everything else stays in config.toml for hand editing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Everything the app shows on its settings pages (runtime profiles have their own calls).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    pub name: String,
+    pub enabled: bool,
+    pub runtime: Option<String>,
     pub mode: ShareMode,
     pub paused: bool,
     pub unload_after_s: u64,
+    pub idle_after_s: u64,
+    pub idle_mode: IdleMode,
+    pub keep_serving_s: u64,
+    pub finish_running_s: u64,
+    pub session_max_s: u64,
+    pub gpu_busy_max: Option<u8>,
+    pub schedule: Vec<crate::schedule::Window>,
     pub price_per_kwh: Option<f64>,
     pub currency: String,
+    pub extra_watts: f64,
     pub daily_budget_kwh: Option<f64>,
     pub weekly_budget_kwh: Option<f64>,
+    pub hours: Vec<crate::schedule::Window>,
     pub friend_daily_kwh: Option<f64>,
     pub friend_daily_tokens: Option<u64>,
+    pub friend_caps: Vec<FriendCap>,
 }
 
 impl Settings {
     pub fn of(c: &Config) -> Self {
         let (o, e) = (&c.owner, &c.energy);
         Self {
+            name: c.profile.name.clone(),
+            enabled: o.enabled,
+            runtime: o.runtime.clone(),
             mode: o.mode,
             paused: o.paused,
             unload_after_s: o.unload_after_s,
+            idle_after_s: o.idle_after_s,
+            idle_mode: o.idle_mode,
+            keep_serving_s: o.keep_serving_s,
+            finish_running_s: o.finish_running_s,
+            session_max_s: o.session_max_s,
+            gpu_busy_max: o.gpu_busy_max,
+            schedule: o.schedule.clone(),
             price_per_kwh: e.price_per_kwh,
             currency: e.currency.clone(),
+            extra_watts: e.extra_watts,
             daily_budget_kwh: e.daily_budget_kwh,
             weekly_budget_kwh: e.weekly_budget_kwh,
+            hours: e.hours.clone(),
             friend_daily_kwh: e.friend_daily_kwh,
             friend_daily_tokens: e.friend_daily_tokens,
+            friend_caps: e.friends.clone(),
         }
+    }
+
+    /// Settings that only take effect when ibd restarts, if they differ.
+    pub fn restart_needed(&self, running: &Settings) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.enabled != running.enabled || self.runtime != running.runtime {
+            v.push("model");
+        }
+        if self.mode != running.mode {
+            v.push("mode");
+        }
+        if (self.idle_after_s, self.idle_mode, self.keep_serving_s, self.finish_running_s, self.session_max_s, self.gpu_busy_max)
+            != (running.idle_after_s, running.idle_mode, running.keep_serving_s, running.finish_running_s, running.session_max_s, running.gpu_busy_max)
+        {
+            v.push("idle rules");
+        }
+        if self.schedule != running.schedule {
+            v.push("schedule");
+        }
+        if self.extra_watts != running.extra_watts {
+            v.push("extra watts");
+        }
+        v
     }
 }
 
-/// Write the app's settings into config.toml, keeping the file's comments and everything
-/// else in it. Returns the new config; nothing is written if it wouldn't load.
-pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
-    use toml_edit::{DocumentMut, value};
+fn read_doc(home: &Path) -> Result<toml_edit::DocumentMut> {
     let path = home.join("config.toml");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_CONFIG.into());
-    let mut doc: DocumentMut = text.parse().with_context(|| format!("parse {}", path.display()))?;
-    let mode = match s.mode {
-        ShareMode::Idle => "idle",
-        ShareMode::Always => "always",
-        ShareMode::OnDemand => "on_demand",
-    };
-    doc["owner"]["mode"] = value(mode);
-    doc["owner"]["paused"] = value(s.paused);
-    doc["owner"]["unload_after_s"] = value(s.unload_after_s as i64);
-    fn opt<T: Into<toml_edit::Value>>(doc: &mut DocumentMut, key: &str, v: Option<T>) {
+    text.parse().with_context(|| format!("parse {}", path.display()))
+}
+
+/// Write config.toml if it still loads; returns the new config.
+fn write_doc(home: &Path, doc: &toml_edit::DocumentMut) -> Result<Config> {
+    let out = doc.to_string();
+    let cfg: Config = toml::from_str(&out).context("the new settings don't load")?;
+    let tmp = home.join("config.toml.new");
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, home.join("config.toml"))?;
+    Ok(cfg)
+}
+
+/// A serializable value as a toml_edit item (tables as tables).
+fn item<T: Serialize>(v: &T) -> Result<toml_edit::Item> {
+    let text = toml::to_string(&std::collections::BTreeMap::from([("x", v)]))?;
+    let doc: toml_edit::DocumentMut = text.parse()?;
+    doc.get("x").cloned().context("empty value")
+}
+
+fn set_array<T: Serialize>(table: &mut toml_edit::Item, key: &str, rows: &[T]) -> Result<()> {
+    let t = table.as_table_like_mut().context("not a table")?;
+    t.remove(key);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut arr = toml_edit::ArrayOfTables::new();
+    for r in rows {
+        if let toml_edit::Item::Table(tb) = item(r)? {
+            arr.push(tb);
+        } else if let Some(it) = item(r)?.as_inline_table() {
+            arr.push(it.clone().into_table());
+        }
+    }
+    t.insert(key, toml_edit::Item::ArrayOfTables(arr));
+    Ok(())
+}
+
+/// Write the app's settings into config.toml, keeping the file's comments and everything
+/// else in it. Nothing is written if the result wouldn't load.
+pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
+    use toml_edit::value;
+    crate::schedule::Schedule::new(&s.schedule).context("schedule")?;
+    crate::schedule::Schedule::new(&s.hours).context("sharing hours")?;
+    let mut doc = read_doc(home)?;
+    fn opt<T: Into<toml_edit::Value>>(t: &mut toml_edit::Item, key: &str, v: Option<T>) {
         match v {
-            Some(v) => doc["energy"][key] = toml_edit::Item::Value(v.into()),
+            Some(v) => t[key] = toml_edit::Item::Value(v.into()),
             None => {
-                if let Some(t) = doc["energy"].as_table_like_mut() {
+                if let Some(t) = t.as_table_like_mut() {
                     t.remove(key);
                 }
             }
         }
     }
-    opt(&mut doc, "price_per_kwh", s.price_per_kwh);
-    doc["energy"]["currency"] = value(s.currency.as_str());
-    opt(&mut doc, "daily_budget_kwh", s.daily_budget_kwh);
-    opt(&mut doc, "weekly_budget_kwh", s.weekly_budget_kwh);
-    opt(&mut doc, "friend_daily_kwh", s.friend_daily_kwh);
-    opt(&mut doc, "friend_daily_tokens", s.friend_daily_tokens.map(|t| t as i64));
-    let out = doc.to_string();
-    let cfg: Config = toml::from_str(&out).context("the new settings don't load")?;
-    let tmp = home.join("config.toml.new");
-    std::fs::write(&tmp, &out)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(cfg)
+    doc["profile"]["name"] = value(s.name.trim());
+    let o = &mut doc["owner"];
+    o["enabled"] = value(s.enabled);
+    opt(o, "runtime", s.runtime.as_deref());
+    o["mode"] = item(&s.mode)?;
+    o["paused"] = value(s.paused);
+    o["unload_after_s"] = value(s.unload_after_s as i64);
+    o["idle_after_s"] = value(s.idle_after_s as i64);
+    o["idle_mode"] = item(&s.idle_mode)?;
+    o["keep_serving_s"] = value(s.keep_serving_s as i64);
+    o["finish_running_s"] = value(s.finish_running_s as i64);
+    o["session_max_s"] = value(s.session_max_s as i64);
+    opt(o, "gpu_busy_max", s.gpu_busy_max.map(|g| g as i64));
+    set_array(o, "schedule", &s.schedule)?;
+    let e = &mut doc["energy"];
+    opt(e, "price_per_kwh", s.price_per_kwh);
+    e["currency"] = value(s.currency.as_str());
+    e["extra_watts"] = value(s.extra_watts);
+    opt(e, "daily_budget_kwh", s.daily_budget_kwh);
+    opt(e, "weekly_budget_kwh", s.weekly_budget_kwh);
+    opt(e, "friend_daily_kwh", s.friend_daily_kwh);
+    opt(e, "friend_daily_tokens", s.friend_daily_tokens.map(|t| t as i64));
+    set_array(e, "hours", &s.hours)?;
+    set_array(e, "friend", &s.friend_caps)?;
+    write_doc(home, &doc)
+}
+
+/// Add or replace a `[runtime.<key>]` profile.
+pub fn save_runtime(home: &Path, key: &str, p: &RuntimeProfile) -> Result<Config> {
+    anyhow::ensure!(
+        !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "the profile id may only use letters, digits, - and _"
+    );
+    let mut doc = read_doc(home)?;
+    if doc.get("runtime").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc.insert("runtime", toml_edit::Item::Table(t));
+    }
+    let mut it = item(p)?;
+    if let Some(t) = it.as_inline_table() {
+        it = toml_edit::Item::Table(t.clone().into_table());
+    }
+    doc["runtime"][key] = it;
+    write_doc(home, &doc)
+}
+
+pub fn delete_runtime(home: &Path, key: &str) -> Result<Config> {
+    let mut doc = read_doc(home)?;
+    if let Some(t) = doc.get_mut("runtime").and_then(|r| r.as_table_like_mut()) {
+        t.remove(key);
+    }
+    if doc["owner"].get("runtime").and_then(|v| v.as_str()) == Some(key)
+        && let Some(t) = doc["owner"].as_table_like_mut()
+    {
+        t.remove("runtime");
+    }
+    write_doc(home, &doc)
 }
 
 pub fn load_friends(home: &Path) -> Result<Friends> {

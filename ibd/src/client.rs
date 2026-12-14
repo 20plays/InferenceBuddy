@@ -32,18 +32,25 @@ use crate::{
 /// Friends that failed to connect: don't retry before the instant; backoff doubles.
 pub type Backoff = Arc<std::sync::Mutex<HashMap<EndpointId, (Instant, Duration)>>>;
 
+/// One reusable connection per friend machine.
+pub type Conns = Arc<Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>>;
+
 #[derive(Clone)]
 pub struct ClientState {
     pub endpoint: Endpoint,
     pub friends: crate::friends::FriendBook,
     /// One slot per friend, so dialing an offline friend never blocks the others.
-    pub conns: Arc<Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>>,
+    pub conns: Conns,
     pub backoff: Backoff,
     pub presence: crate::presence::PresenceBook,
     pub owner: Arc<OwnerShared>,
     pub home: std::path::PathBuf,
     /// control.token: required on the /ib/ routes.
     pub token: String,
+    /// The settings ibd started with (some only apply at a restart).
+    pub started: Arc<crate::config::Settings>,
+    /// The last "test this model" run.
+    pub model_test: Arc<std::sync::Mutex<serde_json::Value>>,
     /// Only with --force-idle: lets tests flip the idle signal.
     pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
@@ -59,6 +66,16 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/invite", axum::routing::post(invite))
         .route("/ib/friend/remove", axum::routing::post(friend_remove))
         .route("/ib/settings", get(settings_get).post(settings_set))
+        .route("/ib/runtimes", get(runtimes_view))
+        .route("/ib/runtime/save", axum::routing::post(runtime_save))
+        .route("/ib/runtime/delete", axum::routing::post(runtime_delete))
+        .route("/ib/runtime/test", get(runtime_test_state).post(runtime_test))
+        .route("/ib/groups", get(groups_view))
+        .route("/ib/group/create", axum::routing::post(group_create))
+        .route("/ib/group/new-code", axum::routing::post(group_new_code))
+        .route("/ib/group/rename", axum::routing::post(group_rename))
+        .route("/ib/group/remove", axum::routing::post(group_remove))
+        .route("/ib/group/leave", axum::routing::post(group_leave))
         .route("/ib/test/idle/{state}", axum::routing::post(set_idle))
         .route("/v1/models", get(models))
         .fallback(forward)
@@ -144,6 +161,10 @@ async fn friend_remove(State(s): State<ClientState>, Json(b): Json<NameBody>) ->
         let Some(f) = friends.friends.iter_mut().find(|f| f.name == b.name && !f.removed) else {
             bail!("no friend named {}", b.name);
         };
+        if !f.groups.is_empty() {
+            let names: Vec<String> = f.groups.iter().filter_map(|g| s.friends.groups().get(g)).map(|g| g.doc.name).collect();
+            bail!("{} is in your group {}: they stay your friend while you share a group. Remove them from the group instead.", b.name, names.join(", "));
+        }
         f.removed = true;
         f.updated = crate::history::now();
         crate::config::save_friends(&s.home, &friends)
@@ -154,10 +175,272 @@ async fn friend_remove(State(s): State<ClientState>, Json(b): Json<NameBody>) ->
     }
 }
 
+/// Files with this extension under the home folder (a few levels deep), for the model
+/// picker.
+fn find_files(ext: &str, max: usize) -> Vec<String> {
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut stack = vec![(home, 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && name != ".cache" {
+                continue;
+            }
+            if p.is_dir() && depth < 4 && !e.file_type().is_ok_and(|t| t.is_symlink()) {
+                stack.push((p, depth + 1));
+            } else if name.ends_with(ext) && (!name.contains("-of-") || name.contains("-00001-of-")) {
+                out.push(p.to_string_lossy().to_string());
+                if out.len() >= max {
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn which(prog: &str) -> Option<String> {
+    std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p).map(|d| d.join(prog)).find(|f| f.is_file()).map(|f| f.to_string_lossy().to_string())
+    })
+}
+
+/// GET /ib/runtimes: model profiles, which one is used, and what's on this machine.
+async fn runtimes_view(State(s): State<ClientState>) -> Response {
+    let cfg = match crate::config::load_config(&s.home) {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    };
+    let found = tokio::task::spawn_blocking(|| (which("llama-server"), find_files(".gguf", 60))).await.unwrap_or_default();
+    Json(serde_json::json!({
+        "profiles": cfg.runtime,
+        "active": cfg.owner.runtime,
+        "enabled": cfg.owner.enabled,
+        "llama_server": found.0,
+        "gguf": found.1,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct RuntimeBody {
+    key: String,
+    #[serde(default)]
+    profile: Option<crate::config::RuntimeProfile>,
+    /// Make it the model this machine shares.
+    #[serde(default)]
+    use_it: bool,
+}
+
+/// POST /ib/runtime/save {key, profile, use_it}
+async fn runtime_save(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) -> Response {
+    let Some(p) = b.profile else { return err(StatusCode::BAD_REQUEST, "no profile") };
+    let r = crate::config::save_runtime(&s.home, &b.key, &p).and_then(|cfg| {
+        if b.use_it {
+            let mut st = crate::config::Settings::of(&cfg);
+            st.runtime = Some(b.key.clone());
+            st.enabled = true;
+            crate::config::save_settings(&s.home, &st)
+        } else {
+            Ok(cfg)
+        }
+    });
+    match r {
+        Ok(cfg) => Json(settings_json(&s, &cfg)).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// POST /ib/runtime/delete {key}
+async fn runtime_delete(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) -> Response {
+    match crate::config::delete_runtime(&s.home, &b.key) {
+        Ok(cfg) => Json(settings_json(&s, &cfg)).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+async fn runtime_test_state(State(s): State<ClientState>) -> Response {
+    Json(s.model_test.lock().unwrap().clone()).into_response()
+}
+
+/// POST /ib/runtime/test {key, profile?}: start the model once, in the sandbox, check it
+/// answers, then stop it. Not while the shared model is loaded (the GPU is busy).
+async fn runtime_test(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) -> Response {
+    if s.owner.loaded.load(std::sync::atomic::Ordering::SeqCst) {
+        // Testing the model that's running now, unchanged: it answers already.
+        let saved = crate::config::load_config(&s.home).ok().and_then(|c| c.runtime.get(&b.key).cloned());
+        let same = s.started.runtime.as_deref() == Some(b.key.as_str())
+            && (b.profile.is_none() || serde_json::to_value(&b.profile).ok() == saved.map(|p| serde_json::to_value(Some(p)).unwrap_or_default()));
+        if same {
+            let models = s.owner.models.lock().unwrap().clone();
+            *s.model_test.lock().unwrap() = serde_json::json!({"running": false, "ok": true, "key": b.key, "models": models,
+                "message": "It's running now and answering."});
+            return Json(serde_json::json!({"ok": true})).into_response();
+        }
+        return err(
+            StatusCode::CONFLICT,
+            "your shared model is loaded and using the GPU, so this one can't be tried next to it. Use Save and share it to switch (the service restarts with it).",
+        );
+    }
+    let profile = match b.profile {
+        Some(p) => p,
+        None => match crate::config::load_config(&s.home).ok().and_then(|c| c.runtime.get(&b.key).cloned()) {
+            Some(p) => p,
+            None => return err(StatusCode::BAD_REQUEST, "no such model profile"),
+        },
+    };
+    {
+        let mut t = s.model_test.lock().unwrap();
+        if t["running"].as_bool() == Some(true) {
+            return err(StatusCode::CONFLICT, "a test is already running");
+        }
+        *t = serde_json::json!({"running": true, "key": b.key, "started": crate::history::now()});
+    }
+    let state = s.model_test.clone();
+    tokio::spawn(async move {
+        let t0 = Instant::now();
+        let mut rt = crate::runtime::Runtime::new(b.key.clone(), profile);
+        let r = rt.start().await;
+        let secs = t0.elapsed().as_secs_f64();
+        let v = match r {
+            Ok(()) => {
+                let models = rt.models().await;
+                rt.stop().await;
+                serde_json::json!({"running": false, "ok": true, "key": b.key, "secs": secs, "models": models,
+                    "message": format!("Loaded in {secs:.0} s and answered. It was stopped again.")})
+            }
+            Err(e) => {
+                rt.stop().await;
+                serde_json::json!({"running": false, "ok": false, "key": b.key, "secs": secs, "message": format!("It didn't work: {e:#}. Check the program and file paths. For privacy the model server's own output isn't kept.")})
+            }
+        };
+        *state.lock().unwrap() = v;
+    });
+    Json(serde_json::json!({"running": true})).into_response()
+}
+
+/// Our name in groups: profile.name, or the hostname.
+fn my_name(s: &ClientState) -> String {
+    let n = s.owner.person_name.lock().unwrap().clone();
+    if n.trim().is_empty() { crate::identity::hostname() } else { n }
+}
+
+/// After a group change: fix the friend list and tell the members now.
+fn groups_changed(s: &ClientState) {
+    let s = s.clone();
+    tokio::spawn(async move {
+        // Tell everyone first, so a person just removed still hears it from us…
+        let mut set = push_all(&s).await;
+        while set.join_next().await.is_some() {}
+        // …then drop friends who were only friends through the group.
+        s.friends.reconcile_groups(&[]);
+    });
+}
+
+/// GET /ib/groups: our groups, their members and the code to share.
+async fn groups_view(State(s): State<ClientState>) -> Response {
+    let me = s.friends.me().person;
+    let online = |person: &str| {
+        s.friends.devices_of(person).iter().any(|d| s.presence.get(d).is_some_and(|x| x.fresh()))
+    };
+    let rows: Vec<serde_json::Value> = s
+        .friends
+        .groups()
+        .joined()
+        .into_iter()
+        .map(|g| {
+            let members: Vec<_> = g
+                .doc
+                .active()
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "person": m.person,
+                        "name": m.name,
+                        "you": m.person == me,
+                        // What you call them in your friend list.
+                        "friend": s.friends.name_of_key(&m.person),
+                        "online": m.person == me || online(&m.person),
+                    })
+                })
+                .collect();
+            serde_json::json!({"id": g.doc.id, "name": g.doc.name, "code": g.code(s.endpoint.id()), "members": members})
+        })
+        .collect();
+    Json(rows).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct GroupBody {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    person: String,
+}
+
+fn group_reply(s: &ClientState, r: Result<crate::groups::Group>, msg: &str) -> Response {
+    match r {
+        Ok(g) => {
+            groups_changed(s);
+            Json(serde_json::json!({"message": msg.replace("{}", &g.doc.name), "id": g.doc.id, "code": g.code(s.endpoint.id())})).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// POST /ib/group/create {name}
+async fn group_create(State(s): State<ClientState>, Json(b): Json<GroupBody>) -> Response {
+    if b.name.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "give the group a name");
+    }
+    let me = crate::groups::Member { person: s.friends.me().person, name: my_name(&s), since: 0 };
+    let r = s.friends.groups().create(&b.name, &me);
+    group_reply(&s, r, "created {}")
+}
+
+/// POST /ib/group/new-code {id}: the old code stops working.
+async fn group_new_code(State(s): State<ClientState>, Json(b): Json<GroupBody>) -> Response {
+    let r = s.friends.groups().new_code(&b.id);
+    group_reply(&s, r, "new code for {}; the old one no longer works")
+}
+
+/// POST /ib/group/rename {id, name}
+async fn group_rename(State(s): State<ClientState>, Json(b): Json<GroupBody>) -> Response {
+    if b.name.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "give the group a name");
+    }
+    let r = s.friends.groups().rename(&b.id, &b.name);
+    group_reply(&s, r, "renamed to {}")
+}
+
+/// POST /ib/group/remove {id, person}: take someone out of the group, for everyone.
+async fn group_remove(State(s): State<ClientState>, Json(b): Json<GroupBody>) -> Response {
+    let me = s.friends.me().person;
+    if b.person == me {
+        return err(StatusCode::BAD_REQUEST, "to take yourself out, leave the group");
+    }
+    let r = s.friends.groups().remove(&b.id, &b.person, &me);
+    group_reply(&s, r, "removed them from {}")
+}
+
+/// POST /ib/group/leave {id}
+async fn group_leave(State(s): State<ClientState>, Json(b): Json<GroupBody>) -> Response {
+    let me = s.friends.me().person;
+    let r = s.friends.groups().remove(&b.id, &me, &me);
+    group_reply(&s, r, "you left {}")
+}
+
 fn settings_json(s: &ClientState, cfg: &crate::config::Config) -> serde_json::Value {
     serde_json::json!({
         "settings": crate::config::Settings::of(cfg),
-        // The mode in use; a different one in the file applies when ibd restarts.
+        // Changed settings that apply when ibd restarts.
+        "restart_needed": crate::config::Settings::of(cfg).restart_needed(&s.started),
         "running_mode": s.owner.mode(),
         "sharing": cfg.owner.enabled && cfg.owner.runtime.is_some(),
         "first_machine": crate::identity::person_key(&s.home).is_some(),
@@ -396,8 +679,19 @@ async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task:
     let mut set = tokio::task::JoinSet::new();
     let Ok(body) = serde_json::to_vec(&s.owner.info()) else { return set };
     let Ok(own_body) = serde_json::to_vec(&s.owner.info_for_own()) else { return set };
+    let info = s.owner.info();
     for (peer, id) in s.friends.snapshot() {
-        let body = if peer.own { own_body.clone() } else { body.clone() };
+        // Friends also get the groups they share with us.
+        let shares = if peer.own { Vec::new() } else { s.friends.shares_for(&peer.key) };
+        let body = if peer.own {
+            own_body.clone()
+        } else if shares.is_empty() {
+            body.clone()
+        } else {
+            let mut i = info.clone();
+            i.groups = shares;
+            serde_json::to_vec(&i).unwrap_or_else(|_| body.clone())
+        };
         if only.as_ref().is_some_and(|o| !o.contains(&id)) {
             continue;
         }
@@ -443,6 +737,8 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
                 "machine": f.device,
                 "own": f.own,
                 "key": f.key,
+                "direct": s.friends.entry(&f.key).is_none_or(|e| e.direct),
+                "groups": s.friends.entry(&f.key).map(|e| e.groups).unwrap_or_default(),
                 "id": id.to_string(),
                 "online": seen.as_ref().is_some_and(|x| x.fresh()),
                 "last_seen": seen.as_ref().map(|x| x.unix),
@@ -505,6 +801,9 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
             "daily_budget_kwh": e.daily_budget_kwh,
             "weekly_budget_kwh": e.weekly_budget_kwh,
         },
+        "days": s.owner.meter.days(7).into_iter()
+            .map(|(d, wh, own)| serde_json::json!({"date": d, "wh": wh, "own_wh": own}))
+            .collect::<Vec<_>>(),
     }))
     .into_response()
 }

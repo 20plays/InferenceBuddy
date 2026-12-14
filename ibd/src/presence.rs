@@ -50,6 +50,11 @@ impl PresenceBook {
         if let Some(r) = &info.roster {
             self.1.friends().note_roster(Some(&id), r);
         }
+        if !info.groups.is_empty()
+            && let Some(p) = self.1.friends().peer(&id).filter(|p| !p.own)
+        {
+            self.1.friends().note_shares(&p.key, &info.groups);
+        }
         if let Some(sync) = info.own_sync.take()
             && self.1.friends().peer(&id).is_some_and(|p| p.own)
         {

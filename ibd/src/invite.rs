@@ -35,6 +35,8 @@ const MAX_MSG: usize = 256 * 1024;
 pub enum Kind {
     Friend,
     Device,
+    /// A group code (reusable; see groups.rs).
+    Group,
 }
 
 /// What the code says.
@@ -54,7 +56,7 @@ impl Code {
         let mut b = Vec::with_capacity(89);
         b.push(match self.kind {
             Kind::Friend => 0,
-            Kind::Device => 1,
+            Kind::Device | Kind::Group => 1,
         });
         b.extend_from_slice(self.person.as_bytes());
         b.extend_from_slice(self.device.as_bytes());
@@ -152,6 +154,11 @@ struct JoinReq {
     roster: Option<Roster>,
     /// Device invites: what to call the new machine.
     device_name: Option<String>,
+    /// Group codes: which group, and the name the joiner goes by.
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    person_name: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -159,6 +166,10 @@ struct JoinResp {
     error: Option<String>,
     roster: Option<Roster>,
     sync: Option<OwnSync>,
+    #[serde(default)]
+    group: Option<crate::groups::Group>,
+    #[serde(default)]
+    rosters: Vec<Roster>,
 }
 
 /// Answers `ibd join` from other machines.
@@ -170,8 +181,9 @@ pub struct JoinHandler {
 
 impl ProtocolHandler for JoinHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        // Strangers get nothing unless an invite is open.
-        if !any_pending(&self.home) {
+        // Strangers get nothing unless an invite is open or we're in a group (group codes
+        // are reusable).
+        if !any_pending(&self.home) && self.friends.groups().joined().is_empty() {
             conn.close(1u32.into(), b"no open invites");
             return Ok(());
         }
@@ -200,6 +212,18 @@ impl ProtocolHandler for JoinHandler {
 impl JoinHandler {
     fn handle(&self, peer: EndpointId, req: JoinReq) -> Result<JoinResp> {
         let token: [u8; 16] = hex::decode(&req.token).ok().and_then(|b| b.try_into().ok()).context("bad request")?;
+        if req.kind == Kind::Group {
+            let r = req.roster.context("bad request")?;
+            ensure!(r.verify() && r.has(&peer), "your machine list isn't validly signed");
+            let gid = req.group.context("bad request")?;
+            ensure!(self.friends.groups().get(&gid).is_some(), "this group code doesn't work: the machine that made it isn't in that group any more");
+            let name = req.person_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "friend".into());
+            let g = self.friends.groups().admit(&gid, &token, crate::groups::Member { person: r.person.clone(), name, since: 0 })?;
+            self.friends.reconcile_groups(std::slice::from_ref(&r));
+            info!(group = %g.doc.name, "someone joined a group with its code");
+            let rosters = g.doc.active().iter().filter_map(|m| self.friends.roster_of(&m.person)).collect();
+            return Ok(JoinResp { roster: Some(self.friends.me()), group: Some(g), rosters, ..Default::default() });
+        }
         let Some(p) = take(&self.home, &token) else {
             info!(peer = %peer.fmt_short(), "refused a join with an unknown, used or expired invite");
             bail!("this invite doesn't work: it was already used, it expired, or it was cancelled");
@@ -213,6 +237,7 @@ impl JoinHandler {
                 info!(friend = %name, "new friend joined with an invite");
                 Ok(JoinResp { roster: Some(self.friends.me()), ..Default::default() })
             }
+            Kind::Group => bail!("bad request"),
             Kind::Device => {
                 let key = crate::identity::person_key(&self.home)
                     .context("only your first machine can add machines")?;
@@ -240,6 +265,9 @@ pub async fn join(
     code: &str,
     name: Option<String>,
 ) -> Result<String> {
+    if code.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).starts_with(crate::groups::CODE_PREFIX) {
+        return join_group(endpoint, home, friends, code).await;
+    }
     let code = Code::decode(code)?;
     ensure!(code.expires > crate::history::now(), "this invite expired; ask for a new one");
     let me = friends.me();
@@ -247,19 +275,71 @@ pub async fn join(
     let req = match code.kind {
         Kind::Friend => {
             ensure!(name.as_ref().is_some_and(|n| !n.trim().is_empty()), "give them a name: ibd join <code> <name>");
-            JoinReq { token: hex::encode(code.token), kind: code.kind, roster: Some(me.clone()), device_name: None }
+            JoinReq { token: hex::encode(code.token), kind: code.kind, roster: Some(me.clone()), device_name: None, group: None, person_name: None }
         }
+        Kind::Group => bail!("not an invite code"),
         Kind::Device => {
             ensure!(
                 friends.people().is_empty() && me.devices.len() == 1,
                 "this machine already has friends or other machines; only a fresh install can join your machines"
             );
             let device_name = name.clone().unwrap_or_else(crate::identity::hostname);
-            JoinReq { token: hex::encode(code.token), kind: code.kind, roster: None, device_name: Some(device_name) }
+            JoinReq { token: hex::encode(code.token), kind: code.kind, roster: None, device_name: Some(device_name), group: None, person_name: None }
         }
     };
+    let resp = ask(endpoint, code.device, &req).await?;
+    let r = resp.roster.context("no machine list in the answer")?;
+    ensure!(
+        r.verify() && r.person == code.person.to_string() && r.has(&code.device),
+        "the answer isn't validly signed by the person who made the invite"
+    );
+    match code.kind {
+        Kind::Friend => {
+            let used = friends.add(name.as_deref().unwrap_or_default(), &r)?;
+            Ok(format!("you and {used} are now friends ({} machine(s)).", r.devices.len()))
+        }
+        Kind::Group => unreachable!(),
+        Kind::Device => {
+            ensure!(r.has(&endpoint.id()), "the new machine list doesn't include this machine");
+            crate::identity::adopt_roster(home, &r)?;
+            friends.adopt(r.clone());
+            if let Some(sync) = resp.sync {
+                friends.merge_own(sync);
+            }
+            Ok(format!("this machine is now one of yours ({} machines).", r.devices.len()))
+        }
+    }
+}
+
+/// Join a group with its code: the member's machine named in it lets us in.
+async fn join_group(endpoint: &iroh::Endpoint, home: &Path, friends: &FriendBook, code: &str) -> Result<String> {
+    let code = crate::groups::GroupCode::decode(code)?;
+    let me = friends.me();
+    if let Some(g) = friends.groups().get(&code.group).filter(|g| !g.left) {
+        bail!("you're already in {}", g.doc.name);
+    }
+    let person_name = crate::config::load_config(home).map(|c| c.profile.name).unwrap_or_default();
+    let person_name = if person_name.trim().is_empty() { crate::identity::hostname() } else { person_name };
+    let req = JoinReq {
+        token: hex::encode(code.token),
+        kind: Kind::Group,
+        roster: Some(me.clone()),
+        device_name: None,
+        group: Some(code.group.clone()),
+        person_name: Some(person_name),
+    };
+    let resp = ask(endpoint, code.contact, &req).await?;
+    let g = resp.group.context("no group in the answer")?;
+    ensure!(g.doc.id == code.group && g.doc.is_member(&me.person), "the answer doesn't let us in");
+    friends.groups().adopt(g.clone())?;
+    friends.reconcile_groups(&resp.rosters);
+    Ok(format!("you joined {} ({} people).", g.doc.name, g.doc.active().len()))
+}
+
+/// Send a join request to a machine and read its answer.
+async fn ask(endpoint: &iroh::Endpoint, device: EndpointId, req: &JoinReq) -> Result<JoinResp> {
     let _ = tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await;
-    let conn = tokio::time::timeout(Duration::from_secs(20), endpoint.connect(code.device, ALPN))
+    let conn = tokio::time::timeout(Duration::from_secs(20), endpoint.connect(device, ALPN))
         .await
         .context("couldn't reach the machine that made the invite (is its ibd running?)")?
         .context("couldn't reach the machine that made the invite")?;
@@ -272,7 +352,7 @@ pub async fn join(
     };
     let resp: JoinResp = tokio::time::timeout(Duration::from_secs(20), async {
         let (mut send, mut recv) = conn.open_bi().await?;
-        send.write_all(&serde_json::to_vec(&req)?).await?;
+        send.write_all(&serde_json::to_vec(req)?).await?;
         send.finish()?;
         let body = recv.read_to_end(MAX_MSG).await?;
         anyhow::Ok(serde_json::from_slice(&body)?)
@@ -284,26 +364,7 @@ pub async fn join(
     if let Some(e) = resp.error {
         bail!("{e}");
     }
-    let r = resp.roster.context("no machine list in the answer")?;
-    ensure!(
-        r.verify() && r.person == code.person.to_string() && r.has(&code.device),
-        "the answer isn't validly signed by the person who made the invite"
-    );
-    match code.kind {
-        Kind::Friend => {
-            let used = friends.add(name.as_deref().unwrap_or_default(), &r)?;
-            Ok(format!("you and {used} are now friends ({} machine(s)).", r.devices.len()))
-        }
-        Kind::Device => {
-            ensure!(r.has(&endpoint.id()), "the new machine list doesn't include this machine");
-            crate::identity::adopt_roster(home, &r)?;
-            friends.adopt(r.clone());
-            if let Some(sync) = resp.sync {
-                friends.merge_own(sync);
-            }
-            Ok(format!("this machine is now one of yours ({} machines).", r.devices.len()))
-        }
-    }
+    Ok(resp)
 }
 
 #[cfg(test)]

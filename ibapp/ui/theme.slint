@@ -1,0 +1,53 @@
+import { Palette } from "std-widgets.slint";
+
+// Design tokens. Follows the system's light/dark setting; the app can override `dark`.
+export global Theme {
+    in-out property <bool> dark: Palette.color-scheme != ColorScheme.light;
+
+    // Surfaces
+    out property <color> bg: dark ? #0e0f12 : #fbfbfc;
+    out property <color> sidebar: dark ? #0a0b0d : #f3f4f6;
+    out property <color> raised: dark ? #15161a : #ffffff;
+    out property <color> sunken: dark ? #0b0c0f : #f1f2f4;
+    out property <color> hover: dark ? #ffffff0d : #0000000a;
+    out property <color> pressed: dark ? #ffffff14 : #00000012;
+    out property <color> selected: dark ? #ffffff12 : #0000000d;
+    out property <color> border: dark ? #23252b : #e4e5e9;
+    out property <color> border-strong: dark ? #30333b : #d3d5db;
+
+    // Text
+    out property <color> text: dark ? #ecedef : #16171b;
+    out property <color> text-2: dark ? #a3a6ae : #5b5f69;
+    out property <color> text-3: dark ? #757984 : #868a94;
+    out property <color> on-accent: #ffffff;
+
+    // Accent and states
+    out property <color> accent: dark ? #5b84ff : #3a63f0;
+    out property <color> accent-hover: dark ? #7296ff : #2f55dc;
+    out property <color> accent-soft: dark ? #5b84ff26 : #3a63f01a;
+    out property <color> good: dark ? #3dd68c : #16a36a;
+    out property <color> good-soft: dark ? #3dd68c1f : #16a36a17;
+    out property <color> warn: dark ? #f5b440 : #c27c0e;
+    out property <color> warn-soft: dark ? #f5b44021 : #c27c0e17;
+    out property <color> bad: dark ? #f26065 : #d93a40;
+    out property <color> bad-soft: dark ? #f2606521 : #d93a4014;
+    out property <color> idle: dark ? #5b5f69 : #b4b7bf;
+
+    // Type
+    out property <length> t-xs: 11px;
+    out property <length> t-sm: 12px;
+    out property <length> t-base: 13px;
+    out property <length> t-md: 14px;
+    out property <length> t-lg: 16px;
+    out property <length> t-xl: 20px;
+    out property <length> t-2xl: 26px;
+
+    // Shape
+    out property <length> r-sm: 6px;
+    out property <length> r-md: 8px;
+    out property <length> r-lg: 10px;
+    out property <length> control-h: 32px;
+
+    // Avatar colours (by person).
+    out property <[color]> people: [#5b84ff, #3dbf8a, #e0a63a, #d0679a, #8a6cf0, #3fb2c8, #e07a4f, #7fa34a];
+}
