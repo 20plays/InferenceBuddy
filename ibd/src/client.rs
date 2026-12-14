@@ -17,7 +17,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use futures_util::future::join_all;
 use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
@@ -29,8 +28,8 @@ use crate::{
     proto::{self, Info, ReqHead, RespHead},
 };
 
-/// How long a friend's info (availability, models) is trusted before asking again.
-const INFO_TTL: Duration = Duration::from_secs(10);
+/// Friends that failed to connect: don't retry before the instant; backoff doubles.
+pub type Backoff = Arc<std::sync::Mutex<HashMap<EndpointId, (Instant, Duration)>>>;
 
 #[derive(Clone)]
 pub struct ClientState {
@@ -38,9 +37,8 @@ pub struct ClientState {
     pub friends: crate::friends::FriendBook,
     /// One slot per friend, so dialing an offline friend never blocks the others.
     pub conns: Arc<Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>>,
-    /// Friends that failed to connect: don't retry before the instant; backoff doubles.
-    pub backoff: Arc<std::sync::Mutex<HashMap<EndpointId, (Instant, Duration)>>>,
-    pub info_cache: Arc<Mutex<HashMap<EndpointId, (Instant, Option<Info>)>>>,
+    pub backoff: Backoff,
+    pub presence: crate::presence::PresenceBook,
     pub owner: Arc<OwnerShared>,
     /// Only with --force-idle: lets tests flip the idle signal.
     pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
@@ -88,42 +86,74 @@ fn err(status: StatusCode, msg: &str) -> Response {
         .into_response()
 }
 
-/// Every friend with their current info (None = unreachable or not sharing).
-async fn all_info(s: &ClientState) -> Vec<(Friend, EndpointId, Option<Info>)> {
-    let friends = s.friends.snapshot();
-    let infos = join_all(friends.iter().map(|(_, id)| friend_info(s, *id))).await;
-    friends.into_iter().zip(infos).map(|((f, id), i)| (f, id, i)).collect()
+/// Every friend with what they last told us (None = never heard from them).
+fn all_info(s: &ClientState) -> Vec<(Friend, EndpointId, Option<crate::presence::Seen>)> {
+    s.friends.snapshot().into_iter().map(|(f, id)| {
+        let seen = s.presence.get(&id);
+        (f, id, seen)
+    }).collect()
 }
 
-async fn friend_info(s: &ClientState, id: EndpointId) -> Option<Info> {
-    if let Some((at, info)) = s.info_cache.lock().await.get(&id)
-        && at.elapsed() < INFO_TTL
-    {
-        return info.clone();
-    }
-    let head = ReqHead { method: "GET".into(), path: proto::INFO_PATH.into(), content_type: None };
-    let info = match open_request(s, id, &head, &[]).await {
-        Ok((rh, mut recv)) if rh.status == 200 => recv
-            .read_to_end(1024 * 1024)
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Info>(&b).ok()),
-        Ok(_) => None,
-        Err(e) => {
-            warn!(friend = %id.fmt_short(), "info request failed: {e:#}");
-            s.conns.lock().await.remove(&id);
-            None
+/// Friends that are online and said they are available right now.
+fn available_now(s: &ClientState) -> Vec<(Friend, EndpointId, Info)> {
+    all_info(s)
+        .into_iter()
+        .filter_map(|(f, id, seen)| seen.filter(|x| x.fresh() && x.info.available).map(|x| (f, id, x.info)))
+        .collect()
+}
+
+/// Send our presence to every friend; their replies carry their presence back.
+pub fn spawn_presence(s: ClientState) {
+    let mut changes = s.owner.changes.subscribe();
+    let mut friend_changes = s.friends.subscribe();
+    tokio::spawn(async move {
+        loop {
+            // Pushes run in the background; dropping the set would cancel them.
+            push_all(&s).await.detach_all();
+            tokio::select! {
+                r = changes.changed() => {
+                    if r.is_err() { return }
+                    // Let a burst of status changes settle before telling everyone.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    changes.borrow_and_update();
+                }
+                r = friend_changes.changed() => {
+                    if r.is_err() { return }
+                    friend_changes.borrow_and_update();
+                }
+                _ = tokio::time::sleep(crate::presence::PUSH_EVERY) => {}
+            }
         }
-    };
-    s.info_cache.lock().await.insert(id, (Instant::now(), info.clone()));
-    info
+    });
+}
+
+pub async fn push_all(s: &ClientState) -> tokio::task::JoinSet<()> {
+    let mut set = tokio::task::JoinSet::new();
+    let Ok(body) = serde_json::to_vec(&s.owner.info()) else { return set };
+    for (_, id) in s.friends.snapshot() {
+        let (s, body) = (s.clone(), body.clone());
+        set.spawn(async move {
+            let head = ReqHead { method: "POST".into(), path: proto::PRESENCE_PATH.into(), content_type: None };
+            match open_request(&s, id, &head, &body).await {
+                Ok((rh, mut recv)) if rh.status == 200 => {
+                    if let Ok(b) = recv.read_to_end(1024 * 1024).await
+                        && let Ok(info) = serde_json::from_slice::<Info>(&b)
+                    {
+                        s.presence.record(id, info);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => s.presence.expire(&id),
+            }
+        });
+    }
+    set
 }
 
 /// GET /v1/models: every model some friend can serve right now.
 async fn models(State(s): State<ClientState>) -> Response {
     let mut data: Vec<serde_json::Value> = Vec::new();
-    for (friend, _, info) in all_info(&s).await {
-        let Some(info) = info.filter(|i| i.available) else { continue };
+    for (friend, _, info) in available_now(&s) {
         for m in info.models {
             if !data.iter().any(|d| d["id"] == m) {
                 data.push(serde_json::json!({"id": m, "object": "model", "owned_by": friend.name}));
@@ -136,9 +166,16 @@ async fn models(State(s): State<ClientState>) -> Response {
 /// GET /ib/friends: raw info per friend, for `ibd friends`.
 async fn friends_view(State(s): State<ClientState>) -> Response {
     let rows: Vec<serde_json::Value> = all_info(&s)
-        .await
         .into_iter()
-        .map(|(f, id, info)| serde_json::json!({"name": f.name, "id": id.to_string(), "info": info}))
+        .map(|(f, id, seen)| {
+            serde_json::json!({
+                "name": f.name,
+                "id": id.to_string(),
+                "online": seen.as_ref().is_some_and(|x| x.fresh()),
+                "last_seen": seen.as_ref().map(|x| x.unix),
+                "info": seen.map(|x| x.info),
+            })
+        })
         .collect();
     Json(rows).into_response()
 }
@@ -167,17 +204,13 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     }
     let model = if method == Method::POST { requested_model(&body) } else { None };
 
-    let infos = all_info(&s).await;
-    if infos.is_empty() {
+    if s.friends.snapshot().is_empty() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no friends added yet");
     }
-    let candidates: Vec<_> = infos
+    let available = available_now(&s);
+    let candidates: Vec<_> = available
         .iter()
-        .filter(|(_, _, i)| i.as_ref().is_some_and(|i| i.available))
-        .filter(|(_, _, i)| match (&model, i) {
-            (Some(m), Some(i)) => i.models.iter().any(|x| x == m),
-            _ => true,
-        })
+        .filter(|(_, _, i)| model.as_ref().is_none_or(|m| i.models.iter().any(|x| x == m)))
         .collect();
     if candidates.is_empty() {
         let msg = match &model {
@@ -192,7 +225,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         match open_request(&s, *id, &head, &body).await {
             Ok((rh, _)) if rh.ib_error.as_deref() == Some("not_available") => {
                 info!(friend = %friend.name, "no longer available, trying next");
-                s.info_cache.lock().await.remove(id);
+                s.presence.expire(id);
             }
             Ok((rh, _)) if rh.ib_error.is_some() => {
                 let reason = rh.ib_error.unwrap_or_default();
@@ -223,7 +256,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
             Err(e) => {
                 warn!(friend = %friend.name, "unreachable: {e:#}");
                 s.conns.lock().await.remove(id);
-                s.info_cache.lock().await.remove(id);
+                s.presence.expire(id);
             }
         }
     }

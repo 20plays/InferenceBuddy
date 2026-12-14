@@ -58,6 +58,9 @@ pub fn path_allowed(path: &str) -> bool {
 /// Path a friend uses to ask what this machine is doing (answered by ibd itself).
 pub const INFO_PATH: &str = "/ib/info";
 
+/// Friends push their Info here; the reply carries our Info back.
+pub const PRESENCE_PATH: &str = "/ib/presence";
+
 /// What an owner tells friends about itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Info {

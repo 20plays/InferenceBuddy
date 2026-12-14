@@ -37,6 +37,8 @@ pub struct OwnerShared {
     pub aliases: Mutex<Vec<String>>,
     pub history: Arc<crate::history::History>,
     pub schedule: crate::schedule::Schedule,
+    /// Bumped whenever the status changes, so presence can be pushed to friends.
+    pub changes: watch::Sender<u64>,
 }
 
 impl OwnerShared {
@@ -52,6 +54,7 @@ impl OwnerShared {
             aliases: Mutex::new(Vec::new()),
             history,
             schedule,
+            changes: watch::channel(0).0,
         })
     }
     pub fn available(&self) -> bool {
@@ -100,8 +103,9 @@ impl OwnerShared {
         }
     }
 
-    fn set_status(&self, s: impl Into<String>) {
+    pub fn set_status(&self, s: impl Into<String>) {
         *self.status.lock().unwrap() = s.into();
+        self.changes.send_modify(|v| *v += 1);
     }
 }
 
@@ -251,9 +255,12 @@ impl Controller {
 pub struct Handler {
     pub shared: Arc<OwnerShared>,
     pub friends: crate::friends::FriendBook,
-    pub endpoint: String,
-    pub http: reqwest::Client,
+    /// Runtime base URL and client; None when this machine isn't shared.
+    pub runtime: Option<(String, reqwest::Client)>,
     pub session_max: Duration,
+    pub presence: crate::presence::PresenceBook,
+    /// The requester side's dial backoff; a friend who contacts us is clearly online.
+    pub backoff: crate::client::Backoff,
 }
 
 impl ProtocolHandler for Handler {
@@ -308,7 +315,13 @@ impl Handler {
     async fn serve(&self, peer: EndpointId, mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
         let head: ReqHead = proto::read_head(&mut recv).await?;
         let mut body = recv.read_to_end(proto::MAX_BODY).await?;
-        if head.path == proto::INFO_PATH {
+        self.backoff.lock().unwrap().remove(&peer);
+        if head.path == proto::PRESENCE_PATH {
+            if let Ok(info) = serde_json::from_slice::<proto::Info>(&body) {
+                self.presence.record(peer, info);
+            }
+        }
+        if head.path == proto::INFO_PATH || head.path == proto::PRESENCE_PATH {
             let json = serde_json::to_vec(&self.shared.info())?;
             let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None };
             proto::write_head(&mut send, &rh).await?;
@@ -319,6 +332,9 @@ impl Handler {
         if !proto::path_allowed(&head.path) {
             return reply(&mut send, 403, "path_not_allowed").await;
         }
+        let Some((endpoint, http)) = &self.runtime else {
+            return reply(&mut send, 503, "not_available").await;
+        };
         self.shared.inflight.fetch_add(1, Ordering::SeqCst);
         let _guard = InflightGuard(self.shared.clone());
         // Checked after counting ourselves in, so a drain can't miss this request.
@@ -340,7 +356,7 @@ impl Handler {
             body = serde_json::to_vec(&v)?;
         }
         let method: reqwest::Method = head.method.parse()?;
-        let mut req = self.http.request(method, format!("{}{}", self.endpoint, head.path)).body(body);
+        let mut req = http.request(method, format!("{endpoint}{}", head.path)).body(body);
         if let Some(ct) = &head.content_type {
             req = req.header("content-type", ct);
         }

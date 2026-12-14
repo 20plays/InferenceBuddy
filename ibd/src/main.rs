@@ -6,6 +6,7 @@ mod schedule;
 mod identity;
 mod idle;
 mod owner;
+mod presence;
 mod proto;
 mod runtime;
 
@@ -81,6 +82,16 @@ async fn main() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
+    if !matches!(cli.cmd, Cmd::Run { .. }) {
+        // Behave like a normal CLI when piped into head and friends.
+        // SAFETY: setting a signal disposition to the default is always sound.
+        unsafe {
+            let _ = nix::sys::signal::signal(
+                nix::sys::signal::Signal::SIGPIPE,
+                nix::sys::signal::SigHandler::SigDfl,
+            );
+        }
+    }
     let home = config::home_dir(cli.home)?;
     match cli.cmd {
         Cmd::Id => {
@@ -169,9 +180,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
     let shared = owner::OwnerShared::new(history.clone(), sched);
     let shutdown = CancellationToken::new();
-    let mut router = Router::builder(endpoint.clone());
+    let router = Router::builder(endpoint.clone());
     let mut controller_task = None;
     let mut idle_test_tx = None;
+    let mut handler_runtime = None;
+    let presence = presence::PresenceBook::default();
+    let backoff: client::Backoff = Default::default();
 
     let runtime_key = cfg.owner.runtime.clone().filter(|_| cfg.owner.enabled);
     if let Some(rk) = runtime_key {
@@ -179,16 +193,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         *shared.runtime_name.lock().unwrap() = Some(profile.name.clone().unwrap_or_else(|| rk.clone()));
         *shared.aliases.lock().unwrap() = profile.aliases.clone();
         let rt = runtime::Runtime::new(rk, profile);
-        router = router.accept(
-            proto::ALPN,
-            owner::Handler {
-                shared: shared.clone(),
-                friends: friends.clone(),
-                endpoint: rt.endpoint().to_string(),
-                http: rt.http().clone(),
-                session_max: Duration::from_secs(cfg.owner.session_max_s),
-            },
-        );
+        handler_runtime = Some((rt.endpoint().to_string(), rt.http().clone()));
         let (idle_rx, tx) = idle::spawn(if force_idle {
             idle::IdleSource::Forced
         } else {
@@ -202,18 +207,34 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         controller_task = Some(tokio::spawn(ctl.run(idle_rx, shutdown.clone())));
     } else {
         info!("not sharing this machine (no owner.runtime set); requester only");
+        shared.set_status("not sharing");
     }
-    let router = router.spawn();
+    // Every daemon accepts friends: to receive their presence, and to serve them if sharing.
+    let router = router
+        .accept(
+            proto::ALPN,
+            owner::Handler {
+                shared: shared.clone(),
+                friends: friends.clone(),
+                runtime: handler_runtime,
+                session_max: Duration::from_secs(cfg.owner.session_max_s),
+                presence: presence.clone(),
+                backoff: backoff.clone(),
+            },
+        )
+        .spawn();
 
     let state = client::ClientState {
         endpoint: endpoint.clone(),
         friends,
         conns: Default::default(),
-        info_cache: Default::default(),
-        backoff: Default::default(),
+        presence: presence.clone(),
+        backoff: backoff.clone(),
         owner: shared,
         idle_test: idle_test_tx.map(Arc::new),
     };
+    client::spawn_presence(state.clone());
+    let goodbye = state.clone();
     let listen = cfg.client.listen.parse().context("client.listen")?;
     let client_task = tokio::spawn(client::serve(listen, state));
 
@@ -228,6 +249,10 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     if let Some(t) = controller_task {
         let _ = t.await;
     }
+    // Tell friends we're going offline, so they stop routing to us right away.
+    goodbye.owner.set_status(presence::OFFLINE);
+    let mut pushes = client::push_all(&goodbye).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async { while pushes.join_next().await.is_some() {} }).await;
     let _ = router.shutdown().await;
     history.heartbeat();
     Ok(())
@@ -248,10 +273,12 @@ fn print_friends(rows: &serde_json::Value) {
         let name = r["name"].as_str().unwrap_or("?");
         let info = &r["info"];
         if info.is_null() {
-            println!("{name:<14} {:<26} {:>9} {:>11}  -", "unreachable / not sharing", "-", "-");
+            println!("{name:<14} {:<26} {:>9} {:>11}  -", "never seen online", "-", "-");
             continue;
         }
-        let now = if info["available"].as_bool() == Some(true) {
+        let now = if r["online"].as_bool() != Some(true) {
+            format!("offline, seen {}", r["last_seen"].as_i64().map_or("?".into(), when))
+        } else if info["available"].as_bool() == Some(true) {
             "available".to_string()
         } else {
             info["status"].as_str().unwrap_or("?").to_string()

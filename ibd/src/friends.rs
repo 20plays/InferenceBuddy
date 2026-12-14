@@ -13,8 +13,14 @@ use tracing::{info, warn};
 
 use crate::config::{self, Friend};
 
-#[derive(Clone, Debug, Default)]
-pub struct FriendBook(Arc<RwLock<Vec<(Friend, EndpointId)>>>);
+#[derive(Clone, Debug)]
+pub struct FriendBook(Arc<RwLock<Vec<(Friend, EndpointId)>>>, Arc<tokio::sync::watch::Sender<u64>>);
+
+impl Default for FriendBook {
+    fn default() -> Self {
+        Self(Default::default(), Arc::new(tokio::sync::watch::channel(0).0))
+    }
+}
 
 impl FriendBook {
     pub fn load(home: &Path) -> Result<Self> {
@@ -32,7 +38,13 @@ impl FriendBook {
             }
         }
         *self.0.write().unwrap() = parsed;
+        self.1.send_modify(|v| *v += 1);
         Ok(())
+    }
+
+    /// Notified whenever the list is reloaded.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.1.subscribe()
     }
 
     pub fn contains(&self, id: &EndpointId) -> bool {
