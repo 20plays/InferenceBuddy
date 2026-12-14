@@ -82,6 +82,10 @@ impl Default for ClientConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RuntimeProfile {
     pub name: Option<String>,
+    /// Extra model names friends may ask for (e.g. "qwen4-35b"); requests using one are
+    /// rewritten to the runtime's own model id.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Command to start the runtime. `~/` is expanded. Ignored when `manage = false`.
     #[serde(default)]
     pub start: Vec<String>,
@@ -156,6 +160,7 @@ listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
 # Example profile wrapping an existing launch script:
 # [runtime.rusting]
 # name = "Qwen4-35B-A3B (RustingStrata)"
+# aliases = ["qwen4-35b"]
 # start = ["~/AI/qwen4-gsq-rco/run-rusting.sh"]
 # env = { PORT = "18080" }
 # endpoint = "http://127.0.0.1:18080"

@@ -31,6 +31,10 @@ pub struct OwnerShared {
     cancel: Mutex<CancellationToken>,
     pub status: Mutex<String>,
     pub idle: AtomicBool,
+    pub runtime_name: Mutex<Option<String>>,
+    /// Model ids reported by the runtime (filled when it is loaded).
+    pub models: Mutex<Vec<String>>,
+    pub aliases: Mutex<Vec<String>>,
 }
 
 impl OwnerShared {
@@ -41,6 +45,9 @@ impl OwnerShared {
             cancel: Mutex::new(CancellationToken::new()),
             status: Mutex::new("waiting for idle".into()),
             idle: AtomicBool::new(false),
+            runtime_name: Mutex::new(None),
+            models: Mutex::new(Vec::new()),
+            aliases: Mutex::new(Vec::new()),
         })
     }
     pub fn available(&self) -> bool {
@@ -49,6 +56,26 @@ impl OwnerShared {
     pub fn inflight(&self) -> usize {
         self.inflight.load(Ordering::SeqCst)
     }
+    pub fn info(&self) -> proto::Info {
+        let mut models = self.models.lock().unwrap().clone();
+        models.extend(self.aliases.lock().unwrap().iter().cloned());
+        proto::Info {
+            available: self.available(),
+            status: self.status.lock().unwrap().clone(),
+            runtime: self.runtime_name.lock().unwrap().clone(),
+            models,
+        }
+    }
+
+    /// If `model` is one of our aliases, the runtime's real model id to use instead.
+    fn resolve_alias(&self, model: &str) -> Option<String> {
+        if self.aliases.lock().unwrap().iter().any(|a| a == model) {
+            self.models.lock().unwrap().first().cloned()
+        } else {
+            None
+        }
+    }
+
     fn set_status(&self, s: impl Into<String>) {
         *self.status.lock().unwrap() = s.into();
     }
@@ -86,6 +113,7 @@ impl Controller {
                 self.shared.set_status("loading model");
                 match self.runtime.start().await {
                     Ok(()) => {
+                        *self.shared.models.lock().unwrap() = self.runtime.models().await;
                         *self.shared.cancel.lock().unwrap() = CancellationToken::new();
                         self.shared.available.store(true, Ordering::SeqCst);
                         self.shared.set_status("serving");
@@ -198,7 +226,15 @@ async fn reply(send: &mut SendStream, status: u16, err: &str) -> anyhow::Result<
 impl Handler {
     async fn serve(&self, peer: EndpointId, mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
         let head: ReqHead = proto::read_head(&mut recv).await?;
-        let body = recv.read_to_end(proto::MAX_BODY).await?;
+        let mut body = recv.read_to_end(proto::MAX_BODY).await?;
+        if head.path == proto::INFO_PATH {
+            let json = serde_json::to_vec(&self.shared.info())?;
+            let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None };
+            proto::write_head(&mut send, &rh).await?;
+            send.write_all(&json).await?;
+            send.finish()?;
+            return Ok(());
+        }
         if !proto::path_allowed(&head.path) {
             return reply(&mut send, 403, "path_not_allowed").await;
         }
@@ -214,6 +250,14 @@ impl Handler {
         let who = self.friends.name_of(&peer).unwrap_or_else(|| peer.fmt_short().to_string());
         info!(friend = %who, path = %head.path, bytes = body.len(), "request");
 
+        // A request for one of our aliases is rewritten to the runtime's real model id.
+        if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body)
+            && let Some(m) = v.get("model").and_then(|m| m.as_str())
+            && let Some(real) = self.shared.resolve_alias(m)
+        {
+            v["model"] = real.into();
+            body = serde_json::to_vec(&v)?;
+        }
         let method: reqwest::Method = head.method.parse()?;
         let mut req = self.http.request(method, format!("{}{}", self.endpoint, head.path)).body(body);
         if let Some(ct) = &head.content_type {

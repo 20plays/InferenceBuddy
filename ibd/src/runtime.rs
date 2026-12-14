@@ -49,6 +49,23 @@ impl Runtime {
         )
     }
 
+    /// Model ids the runtime reports at GET /v1/models.
+    pub async fn models(&self) -> Vec<String> {
+        #[derive(serde::Deserialize)]
+        struct List {
+            data: Vec<Item>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Item {
+            id: String,
+        }
+        let url = format!("{}/v1/models", self.endpoint());
+        match self.http.get(url).timeout(Duration::from_secs(5)).send().await {
+            Ok(r) => r.json::<List>().await.map(|l| l.data.into_iter().map(|i| i.id).collect()).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Start (or, for unmanaged profiles, check) the runtime and wait until it is ready.
     pub async fn start(&mut self) -> Result<()> {
         if !self.profile.manage {

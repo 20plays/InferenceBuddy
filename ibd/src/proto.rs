@@ -54,3 +54,16 @@ pub fn path_allowed(path: &str) -> bool {
         "/v1/chat/completions" | "/v1/completions" | "/v1/models" | "/v1/embeddings"
     )
 }
+
+/// Path a friend uses to ask what this machine is doing (answered by ibd itself).
+pub const INFO_PATH: &str = "/ib/info";
+
+/// What an owner tells friends about itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Info {
+    pub available: bool,
+    pub status: String,
+    pub runtime: Option<String>,
+    /// Model ids and aliases this machine serves while available.
+    pub models: Vec<String>,
+}

@@ -150,13 +150,13 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let shutdown = CancellationToken::new();
     let mut router = Router::builder(endpoint.clone());
     let mut controller_task = None;
-    let mut runtime_name = None;
     let mut idle_test_tx = None;
 
     let runtime_key = cfg.owner.runtime.clone().filter(|_| cfg.owner.enabled);
     if let Some(rk) = runtime_key {
         let profile = cfg.runtime.get(&rk).with_context(|| format!("no [runtime.{rk}] in config"))?.clone();
-        runtime_name = Some(profile.name.clone().unwrap_or_else(|| rk.clone()));
+        *shared.runtime_name.lock().unwrap() = Some(profile.name.clone().unwrap_or_else(|| rk.clone()));
+        *shared.aliases.lock().unwrap() = profile.aliases.clone();
         let rt = runtime::Runtime::new(rk, profile);
         router = router.accept(
             proto::ALPN,
@@ -187,8 +187,8 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         endpoint: endpoint.clone(),
         friends,
         conns: Default::default(),
+        info_cache: Default::default(),
         owner: shared,
-        runtime_name,
         idle_test: idle_test_tx.map(Arc::new),
     };
     let listen = cfg.client.listen.parse().context("client.listen")?;
