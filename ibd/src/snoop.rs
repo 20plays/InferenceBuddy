@@ -39,6 +39,21 @@ pub struct SnoopLog {
 }
 
 impl SnoopLog {
+    pub fn friends(&self) -> &crate::friends::FriendBook {
+        &self.friends
+    }
+
+    /// Reports about any machine of this person: a debugger on one of someone's machines
+    /// means none of their machines get prompts.
+    pub fn about_person(&self, key: &str) -> Vec<i64> {
+        let mut v: Vec<i64> = self.friends.devices_of(key).iter().flat_map(|d| self.about(d)).map(|(t, _)| t).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+impl SnoopLog {
     pub fn load(home: &std::path::Path, friends: crate::friends::FriendBook) -> Self {
         let path = home.join("snoop-reports.json");
         let entries = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -163,7 +178,9 @@ mod tests {
         let (a, b, stranger) = (id(1), id(2), id(3));
         let toml = format!("[[friend]]\nname = \"a\"\nid = \"{a}\"\n\n[[friend]]\nname = \"b\"\nid = \"{b}\"\n");
         std::fs::write(dir.join("friends.toml"), toml).unwrap();
-        let friends = crate::friends::FriendBook::load(&dir).unwrap();
+        let me = iroh::SecretKey::from_bytes(&[9; 32]);
+        let roster = crate::identity::Roster::sign(&me, 1, vec![]);
+        let friends = crate::friends::FriendBook::load(&dir, roster, me.public()).unwrap();
         assert!(friends.contains(&a), "{:?}", friends.snapshot());
         let t = crate::history::now() - 60;
         let log = SnoopLog::load(&dir, friends.clone());

@@ -30,9 +30,13 @@ Not yet tested: real KDE idle detection and two separate PCs. See DESIGN.md.
 
 ```bash
 cargo install --path ibd
-ibd id                         # your id: send it to a friend
-ibd friend add sam <sams-id>   # applies immediately, no restart needed
+ibd run                        # start the daemon (or install the systemd unit)
+ibd invite sam                 # prints a code; send it to Sam over any chat
 ```
+
+Sam runs `ibd join <code> <what Sam calls you>` and you're friends, both ways. A code works once, within 24 hours, and only while your ibd is running.
+
+**Several machines.** Friends are people: someone with a gaming PC and a home server is one friend with two machines. Your first machine holds the key that signs your list of machines. To add another, run `ibd device link` on the first machine and `ibd join <code>` on the new one, before adding any friends there. Your friends learn about the new machine by themselves, and the new machine gets your friend list. Your machines keep their friend lists in sync. They use each other with no allowances or budgets, ahead of friends' machines, and that use isn't counted as sharing. `ibd device list` shows your machines; `ibd device remove <name>` (on the first machine) drops a lost one, and friends stop accepting it. If you lose the first machine itself, you start over as a new person and invite your friends again.
 
 Edit `~/.local/share/inferencebuddy/config.toml` (created on first run). To share your machine, add a `[runtime.<name>]` profile and set `owner.runtime`. Settings worth knowing:
 

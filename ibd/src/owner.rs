@@ -28,8 +28,8 @@ use crate::{
 pub struct OwnerShared {
     available: AtomicBool,
     inflight: AtomicUsize,
-    /// Running requests per friend, for each friend's live power draw.
-    inflight_by: Mutex<std::collections::HashMap<EndpointId, usize>>,
+    /// Running requests per person (key), for each friend's live power draw.
+    inflight_by: Mutex<std::collections::HashMap<String, usize>>,
     cancel: Mutex<CancellationToken>,
     pub status: Mutex<String>,
     pub idle: AtomicBool,
@@ -53,9 +53,11 @@ pub struct OwnerShared {
     pub debugger: crate::privacy::DebuggerLog,
     /// Snooping reports about friends' machines, passed on to other friends.
     pub snoops: Arc<crate::snoop::SnoopLog>,
+    pub friends: crate::friends::FriendBook,
 }
 
 impl OwnerShared {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         history: Arc<crate::history::History>,
         schedule: crate::schedule::Schedule,
@@ -64,6 +66,7 @@ impl OwnerShared {
         energy: crate::config::EnergyConfig,
         debugger: crate::privacy::DebuggerLog,
         snoops: Arc<crate::snoop::SnoopLog>,
+        friends: crate::friends::FriendBook,
     ) -> anyhow::Result<Arc<Self>> {
         let hours = crate::schedule::Schedule::new(&energy.hours)?;
         Ok(Arc::new(Self {
@@ -87,6 +90,7 @@ impl OwnerShared {
             privacy: Mutex::new(None),
             debugger,
             snoops,
+            friends,
         }))
     }
 
@@ -98,7 +102,7 @@ impl OwnerShared {
             return Some("outside sharing hours".into());
         }
         if let Some(b) = e.daily_budget_kwh
-            && self.meter.today().total_wh >= b * 1000.0
+            && self.meter.today().shared_wh() >= b * 1000.0
         {
             return Some("today's energy budget is used up".into());
         }
@@ -117,13 +121,19 @@ impl OwnerShared {
     }
     /// Each friend with requests running now, and the watts charged to them right now
     /// (the request draw split evenly between running requests, as energy is).
-    pub fn live_watts(&self) -> Vec<(EndpointId, usize, f64)> {
+    pub fn live_watts(&self) -> Vec<(String, usize, f64)> {
         let by = self.inflight_by.lock().unwrap();
         let total: usize = by.values().sum();
         let w = self.meter.request_watts(total);
         by.iter()
-            .map(|(id, n)| (*id, *n, if total > 0 { w * *n as f64 / total as f64 } else { 0.0 }))
+            .map(|(id, n)| (id.clone(), *n, if total > 0 { w * *n as f64 / total as f64 } else { 0.0 }))
             .collect()
+    }
+    /// What our own other machines are told.
+    pub fn info_for_own(&self) -> proto::Info {
+        let mut i = self.info();
+        i.own_sync = Some(self.friends.sync_payload());
+        i
     }
     pub fn info(&self) -> proto::Info {
         let mut models = self.models.lock().unwrap().clone();
@@ -153,13 +163,15 @@ impl OwnerShared {
                     .then(|| overlap(&expected, &available) as f32 / expected_secs as f32),
                 history_days: (t - first) as f32 / 86400.0,
             }),
-            usage: Some(self.ledger.summary()),
+            usage: Some(self.ledger.summary(&self.friends.me().person)),
+            roster: Some(self.friends.me()),
             your_usage: None,
             privacy: self.privacy.lock().unwrap().clone().map(|mut p| {
                 p.debugger_seen = self.debugger.recent();
                 p
             }),
             snoop_reports: self.snoops.first_hand(),
+            own_sync: None,
         }
     }
 
@@ -457,11 +469,11 @@ fn cut_message(reason: &str) -> &'static str {
     }
 }
 
-struct InflightGuard(Arc<OwnerShared>, EndpointId);
+struct InflightGuard(Arc<OwnerShared>, String);
 impl InflightGuard {
-    fn new(shared: Arc<OwnerShared>, peer: EndpointId) -> Self {
+    fn new(shared: Arc<OwnerShared>, peer: String) -> Self {
         shared.inflight.fetch_add(1, Ordering::SeqCst);
-        *shared.inflight_by.lock().unwrap().entry(peer).or_default() += 1;
+        *shared.inflight_by.lock().unwrap().entry(peer.clone()).or_default() += 1;
         Self(shared, peer)
     }
 }
@@ -487,6 +499,8 @@ async fn reply(send: &mut SendStream, status: u16, err: &str) -> anyhow::Result<
 
 impl Handler {
     async fn serve(&self, peer: EndpointId, mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
+        // Checked again here: the friend may have been removed since connecting.
+        let Some(who) = self.friends.peer(&peer) else { return Ok(()) };
         let head: ReqHead = proto::read_head(&mut recv).await?;
         let mut body = recv.read_to_end(proto::MAX_BODY).await?;
         self.backoff.lock().unwrap().remove(&peer);
@@ -496,8 +510,8 @@ impl Handler {
             }
         }
         if head.path == proto::INFO_PATH || head.path == proto::PRESENCE_PATH {
-            let mut info = self.shared.info();
-            info.your_usage = self.shared.ledger.served_to(&peer);
+            let mut info = if who.own { self.shared.info_for_own() } else { self.shared.info() };
+            info.your_usage = self.shared.ledger.served_to(&who.key);
             let json = serde_json::to_vec(&info)?;
             let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None };
             proto::write_head(&mut send, &rh).await?;
@@ -511,18 +525,18 @@ impl Handler {
         let Some(link) = &self.runtime else {
             return reply(&mut send, 503, "not_available").await;
         };
-        let _guard = InflightGuard::new(self.shared.clone(), peer);
+        let _guard = InflightGuard::new(self.shared.clone(), who.key.clone());
         // Checked after counting ourselves in, so a drain can't miss this request.
         if !self.shared.available() {
             return reply(&mut send, 503, "not_available").await;
         }
-        // The owner's daily allowance for this friend.
-        let name = self.friends.name_of(&peer).unwrap_or_default();
-        let (cap_kwh, cap_tokens) = self.shared.energy.caps_for(&name);
+        // The owner's daily allowance for this friend (none for our own machines).
+        let (cap_kwh, cap_tokens) = self.shared.energy.caps_for(&who.name);
         let today = self.shared.meter.today();
-        let id = peer.to_string();
-        if cap_kwh.is_some_and(|c| today.friends_wh.get(&id).copied().unwrap_or(0.0) >= c * 1000.0)
-            || cap_tokens.is_some_and(|c| today.friends_tokens.get(&id).copied().unwrap_or(0) >= c)
+        let id = &who.key;
+        if !who.own
+            && (cap_kwh.is_some_and(|c| today.friends_wh.get(id).copied().unwrap_or(0.0) >= c * 1000.0)
+                || cap_tokens.is_some_and(|c| today.friends_tokens.get(id).copied().unwrap_or(0) >= c))
         {
             return reply(&mut send, 429, "friend_cap").await;
         }
@@ -530,8 +544,8 @@ impl Handler {
         let cancel = self.shared.cancel.lock().unwrap().clone();
         let started = Instant::now();
         // Only metadata is logged, never request or response text.
-        let who = self.friends.name_of(&peer).unwrap_or_else(|| peer.fmt_short().to_string());
-        info!(friend = %who, path = %head.path, "request");
+        let name = if who.own { format!("you ({})", who.device) } else { who.name.clone() };
+        info!(friend = %name, path = %head.path, "request");
 
         // A request for one of our aliases is rewritten to the runtime's real model id.
         if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body)
@@ -596,8 +610,8 @@ impl Handler {
         let (first, last) = counter.times();
         let tokens = counter.finish();
         let timing = crate::usage::Counter::timing(started, first, last, tokens.completion);
-        let wh = self.shared.meter.charge(&peer, energy_start, tokens.prompt + tokens.completion);
-        self.shared.ledger.add_served(&peer, tokens, wh, timing);
+        let wh = self.shared.meter.charge(&who.key, who.own, energy_start, tokens.prompt + tokens.completion);
+        self.shared.ledger.add_served(&who.key, tokens, wh, timing);
         self.shared.changes.send_modify(|v| *v += 1);
         match outcome {
             None => send.finish()?,
@@ -612,7 +626,7 @@ impl Handler {
         }
         let outcome = outcome.unwrap_or("done");
         info!(
-            friend = %who,
+            friend = %name,
             status = rh.status,
             secs = started.elapsed().as_secs_f32(),
             tokens_in = tokens.prompt,

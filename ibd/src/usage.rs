@@ -18,7 +18,6 @@ use std::{
     time::Instant,
 };
 
-use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -246,10 +245,11 @@ impl Ledger {
         Self { path, data: Mutex::new(data) }
     }
 
-    pub fn add_served(&self, friend: &EndpointId, t: Tokens, wh: f64, timing: Option<Timing>) {
+    /// `key`: the person's id (see friends::Peer::key).
+    pub fn add_served(&self, key: &str, t: Tokens, wh: f64, timing: Option<Timing>) {
         {
             let mut d = self.data.lock().unwrap();
-            let e = d.served.entry(friend.to_string()).or_default();
+            let e = d.served.entry(key.to_string()).or_default();
             e.add(t, wh);
             if let Some(tm) = timing {
                 e.add_timing(tm, t.estimated);
@@ -258,8 +258,8 @@ impl Ledger {
         self.save();
     }
 
-    pub fn add_used(&self, friend: &EndpointId, t: Tokens) {
-        self.data.lock().unwrap().used.entry(friend.to_string()).or_default().add(t, 0.0);
+    pub fn add_used(&self, key: &str, t: Tokens) {
+        self.data.lock().unwrap().used.entry(key.to_string()).or_default().add(t, 0.0);
         self.save();
     }
 
@@ -271,16 +271,26 @@ impl Ledger {
         self.data.lock().unwrap().used.clone()
     }
 
-    pub fn served_to(&self, friend: &EndpointId) -> Option<Totals> {
-        self.data.lock().unwrap().served.get(&friend.to_string()).copied()
+    pub fn served_to(&self, key: &str) -> Option<Totals> {
+        self.data.lock().unwrap().served.get(key).copied()
     }
 
-    pub fn summary(&self) -> Summary {
+    /// Totals with friends; `own` (our own person id) is left out, since using your own
+    /// machines isn't sharing. `speed` counts every reply this machine served.
+    pub fn summary(&self, own: &str) -> Summary {
         let d = self.data.lock().unwrap();
         let mut s = Summary::default();
-        d.served.values().for_each(|t| s.served.merge(t));
-        d.used.values().for_each(|t| s.used.merge(t));
+        d.served.iter().filter(|(k, _)| *k != own).for_each(|(_, t)| s.served.merge(t));
+        d.used.iter().filter(|(k, _)| *k != own).for_each(|(_, t)| s.used.merge(t));
         s
+    }
+
+    /// Every reply this machine served, own machines included (for speed).
+    pub fn all_served(&self) -> Totals {
+        let d = self.data.lock().unwrap();
+        let mut t = Totals::default();
+        d.served.values().for_each(|x| t.merge(x));
+        t
     }
 
     fn save(&self) {

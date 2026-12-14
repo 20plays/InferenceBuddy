@@ -1,7 +1,13 @@
-//! The friend list, shared by the owner and requester sides and reloaded when
-//! friends.toml changes (so `ibd friend add/remove` applies without a restart).
+//! Friends are people; each person has one or more machines, listed in a roster signed
+//! by their person key. This book knows every machine we may talk to: our friends'
+//! machines and our own other machines. friends.toml (people) is reloaded when it
+//! changes; rosters.json keeps the newest verified roster of each friend.
+//!
+//! Our own machines share their friend lists with each other (never with friends), so
+//! a friend added or removed on one of them reaches the others.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{Duration, SystemTime},
@@ -11,52 +17,336 @@ use anyhow::Result;
 use iroh::EndpointId;
 use tracing::{info, warn};
 
-use crate::config::{self, Friend};
+use crate::{
+    config::{self, Friend},
+    identity::Roster,
+};
 
-#[derive(Clone, Debug)]
-pub struct FriendBook(Arc<RwLock<Vec<(Friend, EndpointId)>>>, Arc<tokio::sync::watch::Sender<u64>>);
+/// What our own machines share with each other (never sent to friends).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct OwnSync {
+    pub friends: Vec<Friend>,
+    pub rosters: Vec<Roster>,
+}
 
-impl Default for FriendBook {
-    fn default() -> Self {
-        Self(Default::default(), Arc::new(tokio::sync::watch::channel(0).0))
+/// Who a machine belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Peer {
+    /// The person's name ("you" for our own machines).
+    pub name: String,
+    /// Person id (or an old entry's machine id): what usage and limits are kept by.
+    pub key: String,
+    /// The machine's name, from the roster.
+    pub device: String,
+    /// One of our own machines.
+    pub own: bool,
+}
+
+#[derive(Debug)]
+struct Inner {
+    home: PathBuf,
+    me: Roster,
+    my_id: EndpointId,
+    /// Every entry, removed ones included (for syncing between our machines).
+    friends: Vec<Friend>,
+    rosters: BTreeMap<String, Roster>,
+    devices: Vec<(Peer, EndpointId)>,
+}
+
+impl Inner {
+    fn rebuild(&mut self) {
+        let mut devices = Vec::new();
+        for d in &self.me.devices {
+            if let Ok(id) = d.id.parse::<EndpointId>()
+                && id != self.my_id
+            {
+                let peer = Peer { name: "you".into(), key: self.me.person.clone(), device: d.name.clone(), own: true };
+                devices.push((peer, id));
+            }
+        }
+        for f in self.friends.iter().filter(|f| !f.removed) {
+            let Some(key) = f.key() else { continue };
+            match f.person.as_ref().and_then(|p| self.rosters.get(p)) {
+                Some(r) => {
+                    for d in &r.devices {
+                        if let Ok(id) = d.id.parse::<EndpointId>()
+                            && id != self.my_id
+                            && !devices.iter().any(|(_, x)| *x == id)
+                        {
+                            let peer = Peer { name: f.name.clone(), key: key.into(), device: d.name.clone(), own: false };
+                            devices.push((peer, id));
+                        }
+                    }
+                }
+                None => {
+                    // An old entry (just a machine id), or a person whose roster we
+                    // haven't received yet.
+                    if let Some(Ok(id)) = f.id.as_ref().map(|i| i.parse::<EndpointId>()) {
+                        let peer = Peer { name: f.name.clone(), key: key.into(), device: String::new(), own: false };
+                        devices.push((peer, id));
+                    }
+                }
+            }
+        }
+        self.devices = devices;
+    }
+
+    fn save_rosters(&self) {
+        let res = serde_json::to_vec_pretty(&self.rosters).map_err(anyhow::Error::from).and_then(|j| {
+            let p = self.home.join("rosters.json");
+            let tmp = p.with_extension("json.tmp");
+            std::fs::write(&tmp, j)?;
+            std::fs::rename(&tmp, &p)?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            warn!("could not save rosters: {e:#}");
+        }
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct FriendBook(Arc<RwLock<Inner>>, Arc<tokio::sync::watch::Sender<u64>>);
+
 impl FriendBook {
-    pub fn load(home: &Path) -> Result<Self> {
-        let book = Self::default();
-        book.reload(home)?;
+    pub fn load(home: &Path, me: Roster, my_id: EndpointId) -> Result<Self> {
+        let rosters: BTreeMap<String, Roster> = std::fs::read(home.join("rosters.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let rosters = rosters.into_iter().filter(|(p, r)| *p == r.person && r.verify()).collect();
+        let inner = Inner {
+            home: home.to_path_buf(),
+            me,
+            my_id,
+            friends: config::load_friends(home)?.friends,
+            rosters,
+            devices: Vec::new(),
+        };
+        let book = Self(Arc::new(RwLock::new(inner)), Arc::new(tokio::sync::watch::channel(0).0));
+        book.0.write().unwrap().rebuild();
         Ok(book)
     }
 
-    fn reload(&self, home: &Path) -> Result<()> {
-        let mut parsed = Vec::new();
-        for f in config::load_friends(home)?.friends {
-            match f.id.parse::<EndpointId>() {
-                Ok(id) => parsed.push((f, id)),
-                Err(e) => warn!(friend = %f.name, "skipping friend with bad id: {e}"),
-            }
-        }
-        *self.0.write().unwrap() = parsed;
+    fn changed(&self) {
         self.1.send_modify(|v| *v += 1);
+    }
+
+    fn reload(&self) -> Result<()> {
+        let mut g = self.0.write().unwrap();
+        g.friends = config::load_friends(&g.home)?.friends;
+        g.rebuild();
+        drop(g);
+        self.changed();
         Ok(())
     }
 
-    /// Notified whenever the list is reloaded.
+    fn save_friends(g: &Inner) {
+        let f = config::Friends { friends: g.friends.clone() };
+        if let Err(e) = config::save_friends(&g.home, &f) {
+            warn!("could not save friends: {e:#}");
+        }
+    }
+
+    /// Notified whenever the list changes.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.1.subscribe()
     }
 
-    pub fn contains(&self, id: &EndpointId) -> bool {
-        self.0.read().unwrap().iter().any(|(_, f)| f == id)
+    pub fn me(&self) -> Roster {
+        self.0.read().unwrap().me.clone()
     }
 
-    pub fn snapshot(&self) -> Vec<(Friend, EndpointId)> {
-        self.0.read().unwrap().clone()
+    /// Our own roster changed (signed here, on the first machine).
+    pub fn set_me(&self, r: Roster) {
+        let mut g = self.0.write().unwrap();
+        g.me = r;
+        g.rebuild();
+        drop(g);
+        self.changed();
+    }
+
+    /// This machine joined another person's machines (it had no friends of its own).
+    pub fn adopt(&self, r: Roster) {
+        let mut g = self.0.write().unwrap();
+        g.me = r;
+        g.friends.clear();
+        g.rosters.clear();
+        g.rebuild();
+        drop(g);
+        self.changed();
+    }
+
+    pub fn contains(&self, id: &EndpointId) -> bool {
+        self.0.read().unwrap().devices.iter().any(|(_, d)| d == id)
+    }
+
+    pub fn peer(&self, id: &EndpointId) -> Option<Peer> {
+        self.0.read().unwrap().devices.iter().find(|(_, d)| d == id).map(|(p, _)| p.clone())
+    }
+
+    /// Every machine we may talk to: friends' and our own other machines.
+    pub fn snapshot(&self) -> Vec<(Peer, EndpointId)> {
+        self.0.read().unwrap().devices.clone()
     }
 
     pub fn name_of(&self, id: &EndpointId) -> Option<String> {
-        self.0.read().unwrap().iter().find(|(_, f)| f == id).map(|(f, _)| f.name.clone())
+        self.peer(id).map(|p| p.name)
+    }
+
+    /// Name for a usage key (person id or old machine id).
+    pub fn name_of_key(&self, key: &str) -> Option<String> {
+        let g = self.0.read().unwrap();
+        if key == g.me.person {
+            return Some("your own machines".into());
+        }
+        g.friends.iter().find(|f| !f.removed && f.key() == Some(key)).map(|f| f.name.clone())
+    }
+
+    /// All machines of the person with this key.
+    pub fn devices_of(&self, key: &str) -> Vec<EndpointId> {
+        self.0.read().unwrap().devices.iter().filter(|(p, _)| p.key == key).map(|(_, d)| *d).collect()
+    }
+
+    /// Friends (not removed), with their machines' names.
+    pub fn people(&self) -> Vec<(Friend, Vec<String>)> {
+        let g = self.0.read().unwrap();
+        g.friends
+            .iter()
+            .filter(|f| !f.removed)
+            .map(|f| {
+                let names = match f.person.as_ref().and_then(|p| g.rosters.get(p)) {
+                    Some(r) => r.devices.iter().map(|d| d.name.clone()).collect(),
+                    None => Vec::new(),
+                };
+                (f.clone(), names)
+            })
+            .collect()
+    }
+
+    /// A roster a machine sent us. Kept if it is valid, newer than what we have, and
+    /// belongs to us or a friend. An old entry whose machine is in it becomes that person.
+    /// Returns true if anything changed.
+    pub fn note_roster(&self, from: Option<&EndpointId>, r: &Roster) -> bool {
+        if !r.verify() {
+            return false;
+        }
+        let mut g = self.0.write().unwrap();
+        if r.person == g.me.person {
+            if r.version <= g.me.version {
+                return false;
+            }
+            if !r.has(&g.my_id) {
+                warn!("a newer roster of yours no longer lists this machine; ignoring it");
+                return false;
+            }
+            if let Err(e) = crate::identity::save_roster(&g.home, r) {
+                warn!("could not save roster: {e:#}");
+            }
+            g.me = r.clone();
+            info!(version = r.version, machines = r.devices.len(), "your machines changed");
+        } else {
+            let mut upgraded = false;
+            let now = crate::history::now();
+            for f in g.friends.iter_mut().filter(|f| !f.removed && f.person.is_none()) {
+                // Only the machine itself may tell us which person it belongs to.
+                if let Some(id) = &f.id
+                    && from.is_some_and(|x| x.to_string() == *id)
+                    && r.devices.iter().any(|d| d.id == *id)
+                {
+                    f.person = Some(r.person.clone());
+                    f.updated = now;
+                    upgraded = true;
+                }
+            }
+            if upgraded {
+                Self::save_friends(&g);
+            }
+            let is_friend = g.friends.iter().any(|f| !f.removed && f.person.as_deref() == Some(&r.person));
+            let newer = g.rosters.get(&r.person).is_none_or(|old| r.version > old.version);
+            if !is_friend || (!newer && !upgraded) {
+                return false;
+            }
+            if newer {
+                g.rosters.insert(r.person.clone(), r.clone());
+                g.save_rosters();
+            }
+        }
+        g.rebuild();
+        drop(g);
+        self.changed();
+        true
+    }
+
+    /// Add a friend (from an invite). Returns the name used (made unique).
+    pub fn add(&self, name: &str, r: &Roster) -> Result<String> {
+        anyhow::ensure!(r.verify(), "their machine list isn't validly signed");
+        let mut g = self.0.write().unwrap();
+        anyhow::ensure!(r.person != g.me.person, "that's you");
+        let now = crate::history::now();
+        let taken = |g: &Inner, n: &str| g.friends.iter().any(|f| !f.removed && f.name == n && f.person.as_deref() != Some(&r.person));
+        let mut name = name.to_string();
+        let mut i = 2;
+        while taken(&g, &name) {
+            name = format!("{}-{i}", name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'));
+            i += 1;
+        }
+        g.friends.retain(|f| f.person.as_deref() != Some(&r.person));
+        g.friends.push(Friend { name: name.clone(), person: Some(r.person.clone()), id: None, updated: now, removed: false });
+        let newer = g.rosters.get(&r.person).is_none_or(|old| r.version > old.version);
+        if newer {
+            g.rosters.insert(r.person.clone(), r.clone());
+            g.save_rosters();
+        }
+        Self::save_friends(&g);
+        g.rebuild();
+        drop(g);
+        self.changed();
+        Ok(name)
+    }
+
+    /// What our other machines need: every friend entry (with removals) and rosters.
+    pub fn sync_payload(&self) -> OwnSync {
+        let g = self.0.read().unwrap();
+        OwnSync { friends: g.friends.clone(), rosters: g.rosters.values().cloned().collect() }
+    }
+
+    /// Merge what one of our own machines sent: per person, the newest entry wins.
+    pub fn merge_own(&self, OwnSync { friends, rosters }: OwnSync) {
+        let mut g = self.0.write().unwrap();
+        let mut changed = false;
+        for f in friends {
+            let Some(key) = f.key().map(String::from) else { continue };
+            match g.friends.iter_mut().find(|x| x.key() == Some(&key)) {
+                Some(x) if f.updated > x.updated => {
+                    *x = f;
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    g.friends.push(f);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            Self::save_friends(&g);
+        }
+        let mut rchanged = false;
+        for r in rosters {
+            if r.verify() && r.person != g.me.person && g.rosters.get(&r.person).is_none_or(|o| r.version > o.version) {
+                g.rosters.insert(r.person.clone(), r);
+                rchanged = true;
+            }
+        }
+        if rchanged {
+            g.save_rosters();
+        }
+        if changed || rchanged {
+            g.rebuild();
+            drop(g);
+            self.changed();
+        }
     }
 
     /// Poll friends.toml and reload it when it changes.
@@ -71,16 +361,64 @@ impl FriendBook {
                 let now = mtime(&path);
                 if now != last {
                     last = now;
-                    let before: Vec<String> = book.snapshot().into_iter().map(|(f, _)| f.name).collect();
-                    match book.reload(&home) {
-                        Ok(()) => {
-                            let after: Vec<String> = book.snapshot().into_iter().map(|(f, _)| f.name).collect();
-                            info!(?before, ?after, "friend list reloaded");
-                        }
-                        Err(e) => warn!("friends.toml not reloaded: {e:#}"),
+                    if let Err(e) = book.reload() {
+                        warn!("friends.toml not reloaded: {e:#}");
                     }
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Device;
+    use iroh::SecretKey;
+
+    fn dev(k: &SecretKey, name: &str) -> Device {
+        Device { id: k.public().to_string(), name: name.into() }
+    }
+
+    #[test]
+    fn people_rosters_and_sync() {
+        let dir = std::env::temp_dir().join(format!("ib-friends-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me_p, me_a, me_b) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
+        let mine = Roster::sign(&me_p, 1, vec![dev(&me_a, "pc"), dev(&me_b, "server")]);
+        // An old entry: just one machine id.
+        let (bob_p, bob_1, bob_2) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
+        let toml = format!("[[friend]]\nname = \"bob\"\nid = \"{}\"\n", bob_1.public());
+        std::fs::write(dir.join("friends.toml"), toml).unwrap();
+        let book = FriendBook::load(&dir, mine, me_a.public()).unwrap();
+        assert!(book.peer(&me_b.public()).unwrap().own, "our other machine is known");
+        assert!(book.peer(&me_a.public()).is_none(), "not ourselves");
+        assert!(book.contains(&bob_1.public()));
+
+        let bobs = Roster::sign(&bob_p, 1, vec![dev(&bob_1, "desk"), dev(&bob_2, "rack")]);
+        // Someone else can't claim bob's old entry.
+        assert!(!book.note_roster(Some(&bob_2.public()), &bobs));
+        assert!(!book.contains(&bob_2.public()));
+        // Bob's machine itself can: the entry becomes bob the person, with both machines.
+        assert!(book.note_roster(Some(&bob_1.public()), &bobs));
+        let p = book.peer(&bob_2.public()).unwrap();
+        assert_eq!((p.name.as_str(), p.key.clone(), p.device.as_str()), ("bob", bob_p.public().to_string(), "rack"));
+        // A forged roster (machine added without the person key) is ignored.
+        let mut forged = Roster::sign(&bob_p, 2, vec![dev(&bob_1, "desk")]);
+        forged.devices.push(dev(&SecretKey::generate(), "evil"));
+        assert!(!book.note_roster(Some(&bob_1.public()), &forged));
+        // Bob removes a machine: a newer roster wins, an older one doesn't come back.
+        let v2 = Roster::sign(&bob_p, 2, vec![dev(&bob_1, "desk")]);
+        assert!(book.note_roster(None, &v2));
+        assert!(!book.contains(&bob_2.public()));
+        assert!(!book.note_roster(None, &bobs));
+
+        // Our other machine removed bob later: the removal wins.
+        let mut sync = book.sync_payload();
+        sync.friends[0].removed = true;
+        sync.friends[0].updated += 10;
+        book.merge_own(sync);
+        assert!(!book.contains(&bob_1.public()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -131,6 +131,17 @@ Be honest about the limit: **software can't fully hide prompts from someone who 
 - Show the report in the GUI.
 - Hash the runtime binary itself. Today only the start program is hashed.
 
+## People and machines (built 2026-12-14)
+
+A person has one or more machines. The first machine creates a person key (`person.key`) and keeps it; it signs the roster, a versioned list of the person's machine ids and names. Every machine sends the roster in its presence; friends keep the highest valid version and accept any machine on it. Removing a machine is a new roster without it, which a stolen machine can't undo, because it doesn't have the person key. The cost: losing the first machine means starting over as a new person.
+
+- friends.toml lists people (name, person id). Older entries with a single machine `id` still work; they become the person when that machine sends a roster that includes itself.
+- Usage, energy, allowances and live watts are kept per person.
+- A debugger seen on any of a person's machines blocks all of them.
+- Our own machines exchange the friend list (with removal markers, newest change wins) inside presence, never sent to friends. They use each other with no allowances or privacy gate, ahead of friends' machines. Their energy is measured, but kept apart from sharing totals and budgets.
+
+Invites (`ibd invite`, `ibd device link`, `ibd join`) are one-use codes valid for 24 hours. A code holds the person id, the inviting machine's id, a random 128-bit token and the expiry: 89 bytes, as 124 characters of base64url. Only the token's hash is stored. A join uses a separate iroh protocol, which a stranger can reach only while an invite is open; the main protocol still drops strangers before reading anything. An invite is used up before the reply is sent.
+
 ## Presence
 
 Each daemon pushes a short status to every friend whenever it changes (loaded, serving, owner back, offline) and every minute; the reply carries the friend's status back. Requests go only to friends whose last report (under 150 s old) says they're available, so an offline friend never delays anything. A daemon sends "offline" as it shuts down. A friend that can't be reached is retried 5 s later, then 10, 20, … up to 5 minutes, and the first push waits (up to 10 s) until this machine reaches an iroh relay. Before, a failed first dial meant a 60 s backoff that the next one-minute push could fall inside, so two machines starting together could take two minutes to see each other.

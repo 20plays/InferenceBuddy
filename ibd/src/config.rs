@@ -231,8 +231,28 @@ pub struct Friends {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Friend {
     pub name: String,
-    /// iroh endpoint id (public key).
-    pub id: String,
+    /// The friend's person id: their machines are whatever their signed roster lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// Older entries: a single machine's id. Upgraded to `person` when that machine
+    /// sends its roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// When this entry last changed (unix seconds); the newest wins when your own
+    /// machines share their friend lists.
+    #[serde(default)]
+    pub updated: i64,
+    /// Removed friends stay as a marker, so the removal reaches your other machines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+impl Friend {
+    /// What usage, energy and presence are keyed by: the person id, or for an old
+    /// single-machine entry its machine id.
+    pub fn key(&self) -> Option<&str> {
+        self.person.as_deref().or(self.id.as_deref())
+    }
 }
 
 pub const DEFAULT_CONFIG: &str = r#"# InferenceBuddy daemon config

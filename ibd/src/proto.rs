@@ -95,6 +95,12 @@ pub struct Info {
     /// friends who were offline at the time hear about it.
     #[serde(default)]
     pub snoop_reports: Vec<crate::snoop::Report>,
+    /// The sender's machines, signed by their person key.
+    #[serde(default)]
+    pub roster: Option<crate::identity::Roster>,
+    /// Only between our own machines: our friend list, so changes reach every machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_sync: Option<crate::friends::OwnSync>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

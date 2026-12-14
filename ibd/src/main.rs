@@ -7,6 +7,7 @@ mod schedule;
 mod usage;
 mod identity;
 mod idle;
+mod invite;
 mod owner;
 mod presence;
 mod proto;
@@ -19,12 +20,11 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use iroh::{Endpoint, EndpointId, endpoint::presets, protocol::Router};
+use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::Friend;
 
 #[derive(Parser)]
 #[command(name = "ibd", about = "InferenceBuddy daemon: share idle compute with friends")]
@@ -38,7 +38,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print this machine's id (share it with friends).
+    /// Print this machine's id and your person id.
     Id,
     /// Run the daemon.
     Run {
@@ -63,6 +63,25 @@ enum Cmd {
         #[arg(long, default_value_t = 90)]
         run_for: u64,
     },
+    /// Invite a friend: prints a code that works once, within 24 hours. Send it to them;
+    /// they run `ibd join <code> <your name>`.
+    Invite {
+        /// What you'll call this friend.
+        name: String,
+    },
+    /// Use an invite code: become friends, or (with a code from `ibd device link`) make
+    /// this machine one of yours. Needs ibd running.
+    Join {
+        code: String,
+        /// What to call them (friend invites), or this machine (device codes; default:
+        /// its hostname).
+        name: Option<String>,
+    },
+    /// Your own machines: link a new one, list, remove.
+    Device {
+        #[command(subcommand)]
+        cmd: DeviceCmd,
+    },
     /// Manage friends.
     Friend {
         #[command(subcommand)]
@@ -71,10 +90,19 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum DeviceCmd {
+    /// Print a code that adds another machine of yours (run on your first machine). On the
+    /// new machine, run `ibd join <code>`. Works once, within 24 hours.
+    Link,
+    /// List your machines.
+    List,
+    /// Remove one of your machines, e.g. a lost laptop (run on your first machine).
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
 enum FriendCmd {
-    /// Add a friend by name and id.
-    Add { name: String, id: String },
-    /// Remove a friend by name.
+    /// Remove a friend by name (from all your machines).
     Remove { name: String },
     /// List friends.
     List,
@@ -114,9 +142,35 @@ async fn async_main() -> Result<()> {
     match cli.cmd {
         Cmd::Id => {
             let key = identity::load_or_create(&home)?;
-            println!("{}", key.public());
+            let me = identity::ensure_person(&home, &key)?;
+            println!("machine: {}\nperson:  {}", key.public(), me.person);
         }
         Cmd::Friend { cmd } => friend_cmd(&home, cmd)?,
+        Cmd::Invite { name } => {
+            let key = identity::load_or_create(&home)?;
+            let me = identity::ensure_person(&home, &key)?;
+            let code = invite::create(&home, invite::Kind::Friend, &name, me.person.parse()?, key.public())?;
+            println!("Send this code to {name} (it works once, for 24 hours):\n\n{code}\n");
+            println!("They run: ibd join <code> <what they'll call you>");
+            println!("This machine's ibd must be running when they do.");
+        }
+        Cmd::Join { code, name } => {
+            let cfg = config::load_config(&home)?;
+            let url = format!("http://{}/ib/join", cfg.client.listen);
+            let resp = reqwest::Client::new()
+                .post(&url)
+                .json(&serde_json::json!({"code": code, "name": name}))
+                .send()
+                .await
+                .with_context(|| format!("start ibd first ({url})"))?;
+            let ok = resp.status().is_success();
+            let v: serde_json::Value = resp.json().await?;
+            if !ok {
+                bail!("{}", v["error"]["message"].as_str().unwrap_or("join failed"));
+            }
+            println!("{}", v["message"].as_str().unwrap_or("done"));
+        }
+        Cmd::Device { cmd } => device_cmd(&home, cmd).await?,
         Cmd::Status { json } => {
             let cfg = config::load_config(&home)?;
             let url = format!("http://{}/ib/status", cfg.client.listen);
@@ -151,30 +205,70 @@ async fn async_main() -> Result<()> {
     Ok(())
 }
 
+async fn device_cmd(home: &std::path::Path, cmd: DeviceCmd) -> Result<()> {
+    let key = identity::load_or_create(home)?;
+    let me = identity::ensure_person(home, &key)?;
+    match cmd {
+        DeviceCmd::Link => {
+            if identity::person_key(home).is_none() {
+                bail!("run this on your first machine (it holds the key that signs your machine list)");
+            }
+            let code = invite::create(home, invite::Kind::Device, "", me.person.parse()?, key.public())?;
+            println!("On the new machine, install ibd, start it, and run (works once, for 24 hours):\n\n  ibd join {code}\n");
+            println!("Keep this code private: it makes a machine yours. This machine's ibd must be running.");
+        }
+        DeviceCmd::List => {
+            for d in &me.devices {
+                let this = if d.id == key.public().to_string() { "  (this machine)" } else { "" };
+                println!("{}{this}", d.name);
+            }
+        }
+        DeviceCmd::Remove { name } => {
+            let cfg = config::load_config(home)?;
+            let url = format!("http://{}/ib/device/remove", cfg.client.listen);
+            let resp = reqwest::Client::new()
+                .post(&url)
+                .json(&serde_json::json!({"name": name}))
+                .send()
+                .await
+                .with_context(|| format!("start ibd first ({url})"))?;
+            let ok = resp.status().is_success();
+            let v: serde_json::Value = resp.json().await?;
+            if !ok {
+                bail!("{}", v["error"]["message"].as_str().unwrap_or("failed"));
+            }
+            println!("{}", v["message"].as_str().unwrap_or("done"));
+        }
+    }
+    Ok(())
+}
+
 fn friend_cmd(home: &std::path::Path, cmd: FriendCmd) -> Result<()> {
     let mut friends = config::load_friends(home)?;
     match cmd {
-        FriendCmd::Add { name, id } => {
-            let parsed: EndpointId = id.parse().context("not a valid InferenceBuddy id")?;
-            if friends.friends.iter().any(|f| f.name == name) {
-                bail!("a friend named {name} already exists");
-            }
-            friends.friends.push(Friend { name: name.clone(), id: parsed.to_string() });
-            config::save_friends(home, &friends)?;
-            println!("added {name}.");
-        }
         FriendCmd::Remove { name } => {
-            let before = friends.friends.len();
-            friends.friends.retain(|f| f.name != name);
-            if friends.friends.len() == before {
+            let Some(f) = friends.friends.iter_mut().find(|f| f.name == name && !f.removed) else {
                 bail!("no friend named {name}");
-            }
+            };
+            // Kept as a marker so the removal reaches your other machines.
+            f.removed = true;
+            f.updated = history::now();
             config::save_friends(home, &friends)?;
             println!("removed {name}.");
         }
         FriendCmd::List => {
-            for f in &friends.friends {
-                println!("{}\t{}", f.name, f.id);
+            let rosters: std::collections::BTreeMap<String, identity::Roster> = std::fs::read(home.join("rosters.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            for f in friends.friends.iter().filter(|f| !f.removed) {
+                let machines = f
+                    .person
+                    .as_ref()
+                    .and_then(|p| rosters.get(p))
+                    .map(|r| r.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "))
+                    .unwrap_or_else(|| "machines not known yet".into());
+                println!("{}\t{}", f.name, machines);
             }
         }
     }
@@ -204,8 +298,9 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     }
     let cfg = config::load_config(home)?;
     let key = identity::load_or_create(home)?;
+    let me = identity::ensure_person(home, &key)?;
 
-    let friends = friends::FriendBook::load(home)?;
+    let friends = friends::FriendBook::load(home, me, key.public())?;
     friends.spawn_watch(home.to_path_buf());
     let snoops = Arc::new(snoop::SnoopLog::load(home, friends.clone()));
 
@@ -227,7 +322,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     }
     let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
     let ledger = Arc::new(usage::Ledger::open(home));
-    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home), snoops.clone())?;
+    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home), snoops.clone(), friends.clone())?;
     {
         // Sample GPU power while the model is loaded.
         let shared = shared.clone();
@@ -244,7 +339,10 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         });
     }
     let shutdown = CancellationToken::new();
-    let router = Router::builder(endpoint.clone());
+    let router = Router::builder(endpoint.clone()).accept(
+        invite::ALPN,
+        invite::JoinHandler { home: home.to_path_buf(), friends: friends.clone() },
+    );
     let mut controller_task = None;
     let mut idle_test_tx = None;
     let mut handler_runtime = None;
@@ -295,6 +393,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         presence: presence.clone(),
         backoff: backoff.clone(),
         owner: shared,
+        home: home.to_path_buf(),
         idle_test: idle_test_tx.map(Arc::new),
     };
     client::spawn_presence(state.clone());
@@ -459,19 +558,25 @@ fn print_usage(v: &serde_json::Value) {
 fn print_friends(rows: &serde_json::Value) {
     use chrono::{Local, TimeZone};
     let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else {
-        println!("No friends yet. Add one with: ibd friend add <name> <id>");
+        println!("No friends yet. Invite one with: ibd invite <name>");
         return;
     };
     let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{:.0}%", v * 100.0));
     let when = |ts: i64| {
         Local.timestamp_opt(ts, 0).single().map_or("?".into(), |d| d.format("%a %H:%M").to_string())
     };
-    println!("{:<14} {:<34} {:>9} {:>9}  MODELS", "FRIEND", "NOW", "AVAIL 7D", "RELIABLE");
+    println!("{:<22} {:<34} {:>9} {:>9}  MODELS", "MACHINE", "NOW", "AVAIL 7D", "RELIABLE");
+    // Your own machines first, then each friend's machines together.
+    let mut rows: Vec<&serde_json::Value> = rows.iter().collect();
+    rows.sort_by_key(|r| (r["own"].as_bool() != Some(true), r["name"].as_str().unwrap_or("").to_string()));
     for r in rows {
-        let name = r["name"].as_str().unwrap_or("?");
+        let person = r["name"].as_str().unwrap_or("?");
+        let machine = r["machine"].as_str().unwrap_or("");
+        let full = if machine.is_empty() { person.to_string() } else { format!("{person}: {machine}") };
+        let name: String = full.chars().take(22).collect();
         let info = &r["info"];
         if info.is_null() {
-            println!("{name:<14} {:<34} {:>9} {:>9}  -", "never seen online", "-", "-");
+            println!("{name:<22} {:<34} {:>9} {:>9}  -", "never seen online", "-", "-");
             continue;
         }
         let now = if r["online"].as_bool() != Some(true) {
@@ -484,55 +589,55 @@ fn print_friends(rows: &serde_json::Value) {
         let stats = &info["stats"];
         let models: Vec<&str> = info["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect();
         println!(
-            "{name:<14} {:<34} {:>9} {:>9}  {}",
+            "{name:<22} {:<34} {:>9} {:>9}  {}",
             now.chars().take(34).collect::<String>(),
             pct(stats["available_7d"].as_f64()),
             pct(stats["reliability_14d"].as_f64()),
             if models.is_empty() { "-".into() } else { models.join(", ") }
         );
         for line in info["schedule"].as_array().into_iter().flatten().filter_map(|l| l.as_str()) {
-            println!("{:<14} expects to be free: {line}", "");
+            println!("{:<22} expects to be free: {line}", "");
         }
         if let Some(next) = info["expected_next"].as_array().and_then(|a| a.first()) {
             let (a, b) = (next["from"].as_i64().unwrap_or(0), next["to"].as_i64().unwrap_or(0));
-            println!("{:<14} next expected: {} - {} (your time)", "", when(a), when(b));
+            println!("{:<22} next expected: {} - {} (your time)", "", when(a), when(b));
         }
         if !info["usage"].is_null() {
             println!(
-                "{:<14} tokens: used {} on friends' machines, served {} to friends",
+                "{:<22} tokens: used {} on friends' machines, served {} to friends",
                 "",
                 totals_line(&info["usage"]["used"]).3,
                 totals_line(&info["usage"]["served"]).3
             );
             let (tps, ttft) = speed_cols(&info["usage"]["served"]);
             if tps != "-" {
-                println!("{:<14} speed: {tps} tok/s, first token after {ttft}", "");
+                println!("{:<22} speed: {tps} tok/s, first token after {ttft}", "");
             }
         }
         for s in r["snoop"].as_array().into_iter().flatten() {
             let via = s["via"].as_str().map(|v| format!(" (reported by {v})")).unwrap_or_default();
             let at = s["at"].as_i64().unwrap_or(0);
-            println!("{:<14} WARNING: a debugger attached to their model on {}{via}", "", when(at));
+            println!("{:<22} WARNING: a debugger attached to their model on {}{via}", "", when(at));
         }
         // A friend who doesn't share has no privacy report to show.
         let shares = !info["runtime"].is_null();
         match serde_json::from_value::<privacy::Posture>(info["privacy"].clone()) {
             Ok(p) => {
-                println!("{:<14} privacy: {}", "", p.summary());
+                println!("{:<22} privacy: {}", "", p.summary());
                 if !p.writes.is_empty() {
-                    println!("{:<14} the model may update: {}", "", p.writes.join(", "));
+                    println!("{:<22} the model may update: {}", "", p.writes.join(", "));
                 }
                 let missing = p.missing();
                 if !missing.is_empty() {
-                    println!("{:<14} won't get your prompts: lacks {}", "", missing.join(", "));
+                    println!("{:<22} won't get your prompts: lacks {}", "", missing.join(", "));
                 }
             }
-            Err(_) if shares => println!("{:<14} won't get your prompts: no privacy report", ""),
+            Err(_) if shares => println!("{:<22} won't get your prompts: no privacy report", ""),
             Err(_) => {}
         }
         if let Some(days) = stats["history_days"].as_f64().filter(|d| *d < 7.0) {
             let span = if days < 1.0 { format!("{:.0} hours", days * 24.0) } else { format!("{days:.1} days") };
-            println!("{:<14} (only {span} of history so far, so these numbers are rough)", "");
+            println!("{:<22} (only {span} of history so far, so these numbers are rough)", "");
         }
     }
 }

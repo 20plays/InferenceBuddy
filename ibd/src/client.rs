@@ -24,7 +24,7 @@ use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 use crate::{
-    config::Friend,
+    friends::Peer,
     owner::OwnerShared,
     proto::{self, Info, ReqHead, RespHead},
 };
@@ -41,6 +41,7 @@ pub struct ClientState {
     pub backoff: Backoff,
     pub presence: crate::presence::PresenceBook,
     pub owner: Arc<OwnerShared>,
+    pub home: std::path::PathBuf,
     /// Only with --force-idle: lets tests flip the idle signal.
     pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
@@ -50,6 +51,8 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/status", get(status))
         .route("/ib/friends", get(friends_view))
         .route("/ib/usage", get(usage_view))
+        .route("/ib/join", axum::routing::post(join))
+        .route("/ib/device/remove", axum::routing::post(device_remove))
         .route("/ib/test/idle/{state}", axum::routing::post(set_idle))
         .route("/v1/models", get(models))
         .fallback(forward)
@@ -66,11 +69,11 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
         .live_watts()
         .into_iter()
         .map(|(id, n, w)| {
-            let name = s.friends.name_of(&id).unwrap_or_else(|| id.fmt_short().to_string());
+            let name = s.friends.name_of_key(&id).unwrap_or_else(|| id.chars().take(10).collect());
             serde_json::json!({"name": name, "requests": n, "watts": w})
         })
         .collect();
-    let served = s.owner.ledger.summary().served;
+    let served = s.owner.ledger.all_served();
     Json(serde_json::json!({
         "id": s.endpoint.id().to_string(),
         "owner": {
@@ -89,8 +92,55 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
             "info": s.owner.info(),
             "privacy": s.owner.privacy.lock().unwrap().as_ref().map(|p| p.summary()),
         },
-        "friends": s.friends.snapshot().into_iter().map(|(f, _)| f.name).collect::<Vec<_>>(),
+        "machines": s.friends.me().devices.len(),
+        "friends": s.friends.people().into_iter().map(|(f, _)| f.name).collect::<Vec<_>>(),
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct JoinBody {
+    code: String,
+    name: Option<String>,
+}
+
+/// POST /ib/join: use an invite code (from `ibd join`).
+async fn join(State(s): State<ClientState>, Json(b): Json<JoinBody>) -> Response {
+    match crate::invite::join(&s.endpoint, &s.home, &s.friends, &b.code, b.name).await {
+        Ok(msg) => {
+            info!("{msg}");
+            Json(serde_json::json!({"message": msg})).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DeviceBody {
+    name: String,
+}
+
+/// POST /ib/device/remove: take one of our machines off our list (first machine only).
+async fn device_remove(State(s): State<ClientState>, Json(b): Json<DeviceBody>) -> Response {
+    let r = (|| -> Result<String> {
+        let key = crate::identity::person_key(&s.home).ok_or_else(|| anyhow!("only your first machine can remove machines"))?;
+        let me = s.friends.me();
+        let gone: Vec<_> = me.devices.iter().filter(|d| d.name == b.name).collect();
+        if gone.is_empty() {
+            bail!("none of your machines is called {}", b.name);
+        }
+        if gone.iter().any(|d| d.id == s.endpoint.id().to_string()) {
+            bail!("this is the first machine; it can't remove itself");
+        }
+        let devices = me.devices.iter().filter(|d| d.name != b.name).cloned().collect();
+        let r = crate::identity::Roster::sign(&key, me.version + 1, devices);
+        crate::identity::save_roster(&s.home, &r)?;
+        s.friends.set_me(r);
+        Ok(format!("removed {}; your friends and other machines will stop accepting it.", b.name))
+    })();
+    match r {
+        Ok(msg) => Json(serde_json::json!({"message": msg})).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
 }
 
 async fn set_idle(
@@ -109,28 +159,39 @@ fn err(status: StatusCode, msg: &str) -> Response {
         .into_response()
 }
 
-/// Every friend with what they last told us (None = never heard from them).
-fn all_info(s: &ClientState) -> Vec<(Friend, EndpointId, Option<crate::presence::Seen>)> {
+/// Every machine (friends' and our own) with what it last told us (None = never heard).
+fn all_info(s: &ClientState) -> Vec<(Peer, EndpointId, Option<crate::presence::Seen>)> {
     s.friends.snapshot().into_iter().map(|(f, id)| {
         let seen = s.presence.get(&id);
         (f, id, seen)
     }).collect()
 }
 
-/// Friends that are online and said they are available right now.
-fn available_now(s: &ClientState) -> Vec<(Friend, EndpointId, Info)> {
-    all_info(s)
+/// Machines that are online and said they are available right now; our own first.
+fn available_now(s: &ClientState) -> Vec<(Peer, EndpointId, Info)> {
+    let mut v: Vec<_> = all_info(s)
         .into_iter()
         .filter_map(|(f, id, seen)| seen.filter(|x| x.fresh() && x.info.available).map(|x| (f, id, x.info)))
-        .collect()
+        .collect();
+    v.sort_by_key(|(p, _, _)| !p.own);
+    v
 }
 
-/// The privacy checks this friend's machine doesn't pass (all of them without a report).
-fn privacy_missing(info: &Info) -> Vec<&'static str> {
-    match &info.privacy {
+/// The privacy checks this machine doesn't pass (all of them without a report). Our
+/// own machines aren't checked: nobody else can see the prompts there.
+fn privacy_missing(s: &ClientState, peer: &Peer, info: &Info) -> Vec<&'static str> {
+    if peer.own {
+        return Vec::new();
+    }
+    let mut missing = match &info.privacy {
         Some(p) => p.missing(),
         None => crate::privacy::CHECKS.iter().map(|(n, _)| *n).collect(),
+    };
+    // A debugger on any of this person's machines counts for all of them, right away.
+    if !missing.contains(&"no_debugger") && !s.presence.snoops().about_person(&peer.key).is_empty() {
+        missing.push("no_debugger");
     }
+    missing
 }
 
 /// Fields that identify the requester or ask the server to keep the request. The owner
@@ -215,11 +276,13 @@ pub async fn push_all(s: &ClientState) -> tokio::task::JoinSet<()> {
 async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task::JoinSet<()> {
     let mut set = tokio::task::JoinSet::new();
     let Ok(body) = serde_json::to_vec(&s.owner.info()) else { return set };
-    for (_, id) in s.friends.snapshot() {
+    let Ok(own_body) = serde_json::to_vec(&s.owner.info_for_own()) else { return set };
+    for (peer, id) in s.friends.snapshot() {
+        let body = if peer.own { own_body.clone() } else { body.clone() };
         if only.as_ref().is_some_and(|o| !o.contains(&id)) {
             continue;
         }
-        let (s, body, retry) = (s.clone(), body.clone(), only.is_some());
+        let (s, retry) = (s.clone(), only.is_some());
         set.spawn(async move {
             let head = ReqHead { method: "POST".into(), path: proto::PRESENCE_PATH.into(), content_type: None };
             match open_request_with(&s, id, &head, &body, retry).await {
@@ -241,7 +304,7 @@ async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task:
 /// GET /v1/models: every model some friend can serve right now.
 async fn models(State(s): State<ClientState>) -> Response {
     let mut data: Vec<serde_json::Value> = Vec::new();
-    for (friend, _, info) in available_now(&s).into_iter().filter(|(_, _, i)| privacy_missing(i).is_empty()) {
+    for (friend, _, info) in available_now(&s).into_iter().filter(|(p, _, i)| privacy_missing(&s, p, i).is_empty()) {
         for m in info.models {
             if !data.iter().any(|d| d["id"] == m) {
                 data.push(serde_json::json!({"id": m, "object": "model", "owned_by": friend.name}));
@@ -258,6 +321,9 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
         .map(|(f, id, seen)| {
             serde_json::json!({
                 "name": f.name,
+                "machine": f.device,
+                "own": f.own,
+                "key": f.key,
                 "id": id.to_string(),
                 "online": seen.as_ref().is_some_and(|x| x.fresh()),
                 "last_seen": seen.as_ref().map(|x| x.unix),
@@ -274,10 +340,7 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
 /// GET /ib/usage: tokens friends used on this machine, and tokens we used on theirs.
 async fn usage_view(State(s): State<ClientState>) -> Response {
     let name = |id: &str| {
-        id.parse::<EndpointId>()
-            .ok()
-            .and_then(|id| s.friends.name_of(&id))
-            .unwrap_or_else(|| format!("former friend {}", &id[..id.len().min(10)]))
+        s.friends.name_of_key(id).unwrap_or_else(|| format!("former friend {}", &id[..id.len().min(10)]))
     };
     let rows = |m: std::collections::BTreeMap<String, crate::usage::Totals>| {
         m.into_iter()
@@ -285,17 +348,26 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
             .collect::<Vec<_>>()
     };
     // Energy we used on a friend's machine is measured there; they report it to us.
+    // Each of their machines reports the person's total, so take the newest report.
+    let me = s.friends.me().person;
     let mut used = s.owner.ledger.used();
     let mut used_wh = 0.0;
-    for (id, t) in used.iter_mut() {
-        if let Ok(eid) = id.parse::<EndpointId>()
-            && let Some(theirs) = s.presence.get(&eid).and_then(|x| x.info.your_usage)
-        {
+    for (key, t) in used.iter_mut() {
+        let newest = s
+            .friends
+            .devices_of(key)
+            .iter()
+            .filter_map(|d| s.presence.get(d))
+            .filter(|x| x.info.your_usage.is_some())
+            .max_by_key(|x| x.unix);
+        if let Some(theirs) = newest.and_then(|x| x.info.your_usage) {
             t.energy_wh = theirs.energy_wh;
         }
-        used_wh += t.energy_wh;
+        if *key != me {
+            used_wh += t.energy_wh;
+        }
     }
-    let mut summary = s.owner.ledger.summary();
+    let mut summary = s.owner.ledger.summary(&me);
     summary.used.energy_wh = used_wh;
     let e = &s.owner.energy;
     let today = s.owner.meter.today();
@@ -306,7 +378,8 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
         "energy": {
             "price_per_kwh": e.price_per_kwh,
             "currency": e.currency,
-            "today_wh": today.total_wh,
+            "today_wh": today.shared_wh(),
+            "today_own_wh": today.own_wh,
             "today_standby_wh": today.standby_wh,
             "week_wh": s.owner.meter.last_days_wh(7),
             "daily_budget_kwh": e.daily_budget_kwh,
@@ -342,7 +415,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     let model = if method == Method::POST { requested_model(&body) } else { None };
 
     if s.friends.snapshot().is_empty() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "no friends added yet");
+        return err(StatusCode::SERVICE_UNAVAILABLE, "no friends added yet (ibd invite <name>)");
     }
     let available = available_now(&s);
     let serving_model: Vec<_> = available
@@ -350,11 +423,11 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         .filter(|(_, _, i)| model.as_ref().is_none_or(|m| i.models.iter().any(|x| x == m)))
         .collect();
     let candidates: Vec<_> =
-        serving_model.iter().copied().filter(|(_, _, i)| privacy_missing(i).is_empty()).collect();
+        serving_model.iter().copied().filter(|(p, _, i)| privacy_missing(&s, p, i).is_empty()).collect();
     if candidates.is_empty() && !serving_model.is_empty() {
         let why: Vec<String> = serving_model
             .iter()
-            .map(|(f, _, i)| format!("{} lacks {}", f.name, privacy_missing(i).join(", ")))
+            .map(|(f, _, i)| format!("{} lacks {}", f.name, privacy_missing(&s, f, i).join(", ")))
             .collect();
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -405,7 +478,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 let guard = UsageGuard {
                     counter: Some(crate::usage::Counter::new(rh.content_type.as_deref(), body.len())),
                     owner: s.owner.clone(),
-                    friend: *id,
+                    key: friend.key.clone(),
                 };
                 if let Some(ct) = rh.content_type {
                     resp = resp.header(header::CONTENT_TYPE, ct);
@@ -441,13 +514,14 @@ const BACKOFF_MAX: Duration = Duration::from_secs(300);
 struct UsageGuard {
     counter: Option<crate::usage::Counter>,
     owner: Arc<OwnerShared>,
-    friend: EndpointId,
+    /// The person's key (our own for our own machines).
+    key: String,
 }
 
 impl Drop for UsageGuard {
     fn drop(&mut self) {
         if let Some(c) = self.counter.take() {
-            self.owner.ledger.add_used(&self.friend, c.finish());
+            self.owner.ledger.add_used(&self.key, c.finish());
             // Friends see our totals in our presence: send an update.
             self.owner.changes.send_modify(|v| *v += 1);
         }

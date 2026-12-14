@@ -14,7 +14,6 @@ use std::{
     sync::Mutex,
 };
 
-use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -71,6 +70,16 @@ pub struct Day {
     pub friends_wh: BTreeMap<String, f64>,
     /// Friend id -> tokens (input + output).
     pub friends_tokens: BTreeMap<String, u64>,
+    /// Energy for requests from our own other machines (not charged, not budgeted).
+    #[serde(default)]
+    pub own_wh: f64,
+}
+
+impl Day {
+    /// Energy that counts against the sharing budgets: everything but our own use.
+    pub fn shared_wh(&self) -> f64 {
+        (self.total_wh - self.own_wh).max(0.0)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -136,14 +145,19 @@ impl Meter {
         self.state.lock().unwrap().share_index
     }
 
-    /// Charge a finished request to a friend; returns its energy in Wh.
-    pub fn charge(&self, friend: &EndpointId, start_index: f64, tokens: u64) -> f64 {
+    /// Charge a finished request to a friend (by person key), or with `own` to our own
+    /// machines; returns its energy in Wh.
+    pub fn charge(&self, key: &str, own: bool, start_index: f64, tokens: u64) -> f64 {
         let wh = {
             let mut s = self.state.lock().unwrap();
             let wh = (s.share_index - start_index).max(0.0) / 3600.0;
             let day = s.days.entry(today()).or_default();
-            *day.friends_wh.entry(friend.to_string()).or_default() += wh;
-            *day.friends_tokens.entry(friend.to_string()).or_default() += tokens;
+            if own {
+                day.own_wh += wh;
+            } else {
+                *day.friends_wh.entry(key.to_string()).or_default() += wh;
+                *day.friends_tokens.entry(key.to_string()).or_default() += tokens;
+            }
             wh
         };
         self.save();
@@ -157,7 +171,7 @@ impl Meter {
     /// Energy while loaded over the last `n` days including today.
     pub fn last_days_wh(&self, n: i64) -> f64 {
         let from = (chrono::Local::now() - chrono::Duration::days(n - 1)).format("%Y-%m-%d").to_string();
-        self.state.lock().unwrap().days.range(from..).map(|(_, d)| d.total_wh).sum()
+        self.state.lock().unwrap().days.range(from..).map(|(_, d)| d.shared_wh()).sum()
     }
 
     pub fn save(&self) {
@@ -196,8 +210,7 @@ mod tests {
         m.set_baseline(60.0);
         let start = m.share_index();
         m.tick(3600.0, 2); // 240 W above baseline for an hour, two requests
-        let a: EndpointId = iroh::SecretKey::generate().public();
-        let wh = m.charge(&a, start, 10);
+        let wh = m.charge("a", false, start, 10);
         assert!((wh - 120.0).abs() < 1e-6, "{wh}");
         m.tick(3600.0, 0); // standby
         assert!((m.today().standby_wh - 240.0).abs() < 1e-6);
