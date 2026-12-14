@@ -6,12 +6,13 @@ On a desktop the [app](app.md) does all of this. This page is for headless serve
 
 ```bash
 ibd run                        # start the daemon (or install the systemd unit, see install.md)
-ibd invite sam                 # prints a code; send it to Sam over any chat
-ibd join <code> <name>         # accept a friend's invite, naming them
-ibd join <code>                # accept a group code or a machine code
+ibd invite                     # prints a code; send it to a friend over any chat
+ibd join <code>                # accept a friend's invite, a group code or a machine code
+ibd invite <nickname>          # optional: what you'll call them, instead of their own name
+ibd join <code> <nickname>     # likewise, when accepting a friend's invite
 ```
 
-Sam runs `ibd join <code> <what Sam calls you>` and you're friends, both ways. A code works once, within 24 hours, and only while your ibd is running.
+They run `ibd join <code>` and you're friends, both ways. Friends show by the name they chose (`name` in their config); a nickname only changes it for you. `ibd friend remove` takes either. A code works once, within 24 hours, and only while your ibd is running.
 
 - `ibd status`: what your daemon is doing; your machine's average speed (tok/s) and time to first token; the GPU's power draw now and how many watts each friend's running requests draw above your idle desktop. `--json` prints everything.
 - `ibd friends`: who's available now, how often they're available, how reliable their schedule is, their token totals, and their machine's speed and time to first token.
@@ -19,7 +20,7 @@ Sam runs `ibd join <code> <what Sam calls you>` and you're friends, both ways. A
 
 ### Several machines
 
-Run `ibd device link` on your first machine and `ibd join <code>` on the new one, before adding any friends there. `ibd device list` shows your machines; `ibd device remove <name>` (on the first machine) drops a lost one, and friends stop accepting it. See [the app guide](app.md#several-machines) for how machines work together.
+Run `ibd device link` on your first machine and `ibd join <code>` on the new one, before adding any friends there. Once it's joined, set it up from the app on any of your other machines (**Your machines → Set up**); no editing on the server is needed. `ibd device list` shows your machines; `ibd device remove <name>` (on the first machine) drops a lost one, and friends stop accepting it. See [the app guide](app.md#several-machines) for how machines work together.
 
 ## config.toml
 

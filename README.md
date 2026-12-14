@@ -33,13 +33,13 @@ The model runs locked down: it can't write files, can't reach the network, never
 Set a daily or weekly energy budget, sharing hours for when power is cheap, and limits for each friend. The app shows what sharing costs you.
 
 **Groups, not just friends.**
-Start a group for your Discord server or LAN crew. One code joins everyone, anyone can share it, and removing someone makes a new code.
+Start a group for your Discord server or LAN crew. One code joins everyone, anyone can share it, and removing someone makes a new code. Each group has its own page: everyone's machines, models and speed, and what the group has served together in tokens and kWh.
 
 **All your machines.**
-Add your home server or second PC. Your own machines use each other freely, before anyone else's, and a server can stay loaded around the clock.
+Add your home server or second PC with a step-by-step guide. Your own machines use each other freely, before anyone else's, and you set up a server from your desktop: no files to edit.
 
 **Know who's using what.**
-See who's on your machine right now, how much each friend used this week, and how fast each machine in your pool answers.
+See who's on your machine right now, how much each friend used this week, and how fast each machine in your pool answers. Click anyone for their tokens and energy served and used, their machines' specs, and an hour-by-hour availability history.
 
 **Works with your tools.**
 Your pool is an OpenAI-compatible API on your own computer, so the apps you already use work with it. [Details →](docs/openai-api.md)

@@ -6,8 +6,10 @@ The app is how you use InferenceBuddy on a desktop: everything ibd can do is in 
 
 - **Home**: whether your machine is sharing (pause and resume), friends' power draw, speed, energy today against your budget, who's using it now, and your pool of machines.
 - **Chat**: ask a model in your pool. Replies stream in, with speed and time to first token. Nothing is saved.
-- **People**: invite a friend or paste a code you got; groups (create one, share its code, remove people, leave); friends, with per-friend daily limits.
-- **Your machines**: add a machine with a code, remove one.
+- **People**: invite a friend or paste a code you got; your groups and friends. Click a group or a person to open their page.
+- **Group page**: what the group served in total (tokens, energy and cost, replies), how many machines are sharing now, and every member with each of their machines: status, models, speed, time to first token, tokens served, GPU and memory. **Invite people** shows the group's code; you can also remove someone or leave.
+- **Person page** (a friend, or yourself): tokens and energy they served to friends and used on friends' machines, what they used on yours and you on theirs, how much of the last week they were available and how well they kept to their schedule, an hour-by-hour availability grid for the last 7 days with their expected free times outlined, and each machine's specs. For a friend you also set a nickname, a daily limit, or remove them.
+- **Your machines**: every machine of yours with its specs and status. **Set up** opens Model & schedule and Settings for that machine, **Add a machine** walks you through adding one, and you can remove one.
 - **Usage**: energy over the last week, and who used how much on whose machine.
 - **Model & schedule**: set up the model this machine shares. There are three ways:
   - pick a GGUF file for llama.cpp's `llama-server`;
@@ -23,22 +25,26 @@ At the bottom of the sidebar is the **address for other AI apps**: point any Ope
 
 ## Friends
 
-On **People**, type what you'll call someone and click **Make code**. Send them the code in any chat. They paste it under **Got a code?** and you're friends, both ways. A code works once, within 24 hours, and only while your ibd is running.
+On **People**, click **Make an invite code** and send the code in any chat. They paste it under **Got a code?** and you're friends, both ways. A code works once, within 24 hours, and only while your ibd is running.
+
+Friends show by the name they chose for themselves (in their Settings), and it updates when they change it. If you'd rather call someone something else, set a **Nickname** on their page; only you see it, and your other machines pick it up. Daily limits belong to the person, so they still apply after a rename.
 
 ## Groups
 
-On **People → Create group**, then send the group's code to anyone.
+On **People → Create group**, then open the group and click **Invite people** to see its code. Send it to anyone.
 
 - Everyone who joins becomes friends with everyone else in it. Each person's own limits still apply.
 - Anyone in the group can share the code or remove someone.
 - Removing someone makes a new code, and the old one stops working.
 - The code works until someone makes a new one.
+- The group page's totals cover everything current members ran on each other's machines, including from before the group existed. Members share these totals only with each other.
 
 ## Several machines
 
 Friends are people: someone with a gaming PC and a home server is one friend with two machines.
 
-- To add a machine, click **Your machines → Make a machine code**, then paste the code on the new machine under **People → Got a code?** (or run `ibd join <code>` on a server). Do this before adding any friends on the new machine.
+- To add a machine, click **Your machines → Add a machine** and follow the steps. Pick a desktop or a server, install InferenceBuddy on it, and enter the code: on a desktop, choose **This is another of my machines** when the app first opens; on a server, run `ibd join <code>`. The guide notices when the machine joins and offers to set it up. Do this before adding any friends on the new machine. The new machine takes your name.
+- **Set up** on any of your machines opens Model & schedule and Settings for it, with a banner saying which machine you're changing, so a server without a screen is managed from your desktop. **Restart** there restarts that machine's ibd. Only your own machines can do this, and only for the model, schedule, settings and restart: invites, groups and machine lists can't be changed remotely.
 - Your friends learn about the new machine by themselves, and the new machine gets your friend list.
 - Your machines use each other with no limits or budgets, before friends' machines, and that use isn't counted as sharing.
 - Your first machine holds the key that signs your list of machines, so add and remove machines there. If you lose the first machine itself, you start over as a new person and invite your friends again.

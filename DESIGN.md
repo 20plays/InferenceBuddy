@@ -135,10 +135,10 @@ Be honest about the limit: **software can't fully hide prompts from someone who 
 
 A person has one or more machines. The first machine creates a person key (`person.key`) and keeps it; it signs the roster, a versioned list of the person's machine ids and names. Every machine sends the roster in its presence; friends keep the highest valid version and accept any machine on it. Removing a machine is a new roster without it, which a stolen machine can't undo, because it doesn't have the person key. The cost: losing the first machine means starting over as a new person.
 
-- friends.toml lists people (name, person id). Older entries with a single machine `id` still work; they become the person when that machine sends a roster that includes itself.
+- friends.toml lists people (name, optional nickname, person id). `name` is the name the person chose (`profile.name`), sent in every presence and in invites, and updated when they change it; `nickname` is ours alone. Per-friend caps are keyed by person id, so they survive a rename. Older entries with a single machine `id` still work; they become the person when that machine sends a roster that includes itself.
 - Usage, energy, allowances and live watts are kept per person.
 - A debugger seen on any of a person's machines blocks all of them.
-- Our own machines exchange the friend list (with removal markers, newest change wins) inside presence, never sent to friends. They use each other with no allowances or privacy gate, ahead of friends' machines. Their energy is measured, but kept apart from sharing totals and budgets.
+- Our own machines exchange the friend list (with removal markers, newest change wins) inside presence, never sent to friends. Only our own actions (invite, remove, nickname) move an entry's `updated` time; automatic changes (a friend's new name, group friends coming and going) don't, so they can't overwrite a nickname or a direct friendship set on another of our machines. They use each other with no allowances or privacy gate, ahead of friends' machines. Their energy is measured, but kept apart from sharing totals and budgets.
 
 Invites (`ibd invite`, `ibd device link`, `ibd join`) are one-use codes valid for 24 hours. A code holds the person id, the inviting machine's id, a random 128-bit token and the expiry: 89 bytes, as 124 characters of base64url. Only the token's hash is stored. A join uses a separate iroh protocol, which a stranger can reach only while an invite is open; the main protocol still drops strangers before reading anything. An invite is used up before the reply is sent.
 
@@ -152,6 +152,23 @@ A group is a set of people who are all friends with each other. Anyone in it can
 - Friends who came only through groups (`direct = false`, `groups = [...]`) are added and dropped as lists change. Removing a friend you also share a group with is refused: remove them from the group instead.
 - Removing someone makes a new code, since they know the old one. The member doing it tells everyone, the removed person included (they get the list without the code or rosters), before dropping group-only friends; the removed person's machines then drop the group and its friends.
 - Limit: anyone with the group key can sign a list. The app drops the key's use once you're removed, but a removed member running modified software keeps the key and could sign a list that adds them back or adds someone else. Making a new group key on removal and giving it only to the remaining members would close this; not built yet.
+
+### Group totals
+
+Each machine reports, per group, what it served to the group's current members (tokens, energy, timings), sent only to members of that group and to our own machines. The group page sums these across members. So totals are all-time between current members, including traffic from before the group existed, and a pair of people in two groups counts in both. Good enough to show what a group does together; not an accounting.
+
+### Specs
+
+Presence carries the machine's specs (OS, CPU and threads, RAM, GPUs with VRAM), read from /etc/os-release, /proc and nvidia-smi or sysfs. Friends see them on the person and group pages.
+
+### Setting up our other machines (admin protocol, built 2026-12-14)
+
+A desktop can set up any of our machines, so a server never needs its files edited. The app calls `POST /ib/remote {device, method, path, body}` on its own ibd, which forwards the call over a separate iroh protocol (`inferencebuddy/admin/0`) to that machine.
+
+- The receiver accepts only peers on our own roster (`friends.peer(id).own`): a friend's machine, a removed machine or a stranger is refused before the request is read.
+- Only an allow-list is forwarded: settings (read and write), status, runtime profiles (list, save, delete, test) and restart. Invites, groups, rosters and the friend list can't be changed this way, so a stolen machine still on the roster could change our other machines' settings but can't add people; removing it from the roster cuts it off.
+- The receiver replays the call on its own loopback API with its own token; the token never leaves the machine.
+- Restart re-executes ibd in place (same pid), so it works without systemd.
 
 ### Servers
 
@@ -178,7 +195,7 @@ Live watts per friend: the GPU's draw above the baseline plus `extra_watts`, spl
 ## Decided
 
 - **GUI toolkit: Slint** (2026-12-13). The owner preferred how it looks over Kirigami.
-- **Headless machines** (2026-12-14): no GUI on them. The app runs on desktops; servers are managed with the CLI, and later from the desktop app over the own-machine link. No web UI (a second interface and a listening port to protect).
+- **Headless machines** (2026-12-14): no GUI on them. The app runs on desktops; servers are set up from the desktop app over the admin protocol (or with the CLI). No web UI (a second interface and a listening port to protect).
 - **App settings apply live** except the mode (it decides how idleness is watched), which applies at restart; the app says so. Pausing is its own flag (`owner.paused`), separate from the debugger lockout, which only a restart clears.
 
 ## Open questions
