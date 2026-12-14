@@ -75,7 +75,7 @@ impl Inner {
                             && id != self.my_id
                             && !devices.iter().any(|(_, x)| *x == id)
                         {
-                            let peer = Peer { name: f.name.clone(), key: key.into(), device: d.name.clone(), own: false };
+                            let peer = Peer { name: f.display(), key: key.into(), device: d.name.clone(), own: false };
                             devices.push((peer, id));
                         }
                     }
@@ -84,7 +84,7 @@ impl Inner {
                     // An old entry (just a machine id), or a person whose roster we
                     // haven't received yet.
                     if let Some(Ok(id)) = f.id.as_ref().map(|i| i.parse::<EndpointId>()) {
-                        let peer = Peer { name: f.name.clone(), key: key.into(), device: String::new(), own: false };
+                        let peer = Peer { name: f.display(), key: key.into(), device: String::new(), own: false };
                         devices.push((peer, id));
                     }
                 }
@@ -253,15 +253,9 @@ impl FriendBook {
             if g.friends.iter().any(|f| f.person.as_deref() == Some(&p)) {
                 continue;
             }
-            let taken = |n: &str| g.friends.iter().any(|f| !f.removed && f.name == n);
-            let mut n = if name.trim().is_empty() { "friend".to_string() } else { name.trim().to_string() };
-            let mut i = 2;
-            while taken(&n) {
-                n = format!("{} {i}", name.trim());
-                i += 1;
-            }
+            let n = if name.trim().is_empty() { "friend".to_string() } else { name.trim().to_string() };
             info!(friend = %n, "new friend through a group");
-            g.friends.push(Friend { name: n, person: Some(p), id: None, updated: now, removed: false, direct: false, groups });
+            g.friends.push(Friend { name: n, nickname: None, person: Some(p), id: None, updated: now, removed: false, direct: false, groups });
             fchanged = true;
         }
         if fchanged {
@@ -326,7 +320,42 @@ impl FriendBook {
         if key == g.me.person {
             return Some("your own machines".into());
         }
-        g.friends.iter().find(|f| !f.removed && f.key() == Some(key)).map(|f| f.name.clone())
+        g.friends.iter().find(|f| !f.removed && f.key() == Some(key)).map(|f| f.display())
+    }
+
+    /// A friend told us the name they go by: keep it (your nickname for them stays).
+    pub fn note_name(&self, key: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let mut g = self.0.write().unwrap();
+        let Some(f) = g.friends.iter_mut().find(|f| !f.removed && f.key() == Some(key)) else { return };
+        if f.name == name {
+            return;
+        }
+        info!(from = %f.name, to = %name, "a friend changed their name");
+        f.name = name.to_string();
+        f.updated = crate::history::now();
+        Self::save_friends(&g);
+        g.rebuild();
+        drop(g);
+        self.changed();
+    }
+
+    /// Set (or with an empty one, clear) what you call a friend.
+    pub fn set_nickname(&self, key: &str, nickname: &str) -> Result<String> {
+        let mut g = self.0.write().unwrap();
+        let f = g.friends.iter_mut().find(|f| !f.removed && f.key() == Some(key)).ok_or_else(|| anyhow::anyhow!("no such friend"))?;
+        let n = nickname.trim();
+        f.nickname = (!n.is_empty()).then(|| n.to_string());
+        f.updated = crate::history::now();
+        let shown = f.display();
+        Self::save_friends(&g);
+        g.rebuild();
+        drop(g);
+        self.changed();
+        Ok(shown)
     }
 
     /// All machines of the person with this key.
@@ -404,22 +433,21 @@ impl FriendBook {
         true
     }
 
-    /// Add a friend (from an invite). Returns the name used (made unique).
-    pub fn add(&self, name: &str, r: &Roster) -> Result<String> {
+    /// Add a friend (from an invite): `name` is the name they go by, `nickname` what you
+    /// call them, if anything. Returns the name shown.
+    pub fn add(&self, name: &str, nickname: Option<&str>, r: &Roster) -> Result<String> {
         anyhow::ensure!(r.verify(), "their machine list isn't validly signed");
         let mut g = self.0.write().unwrap();
         anyhow::ensure!(r.person != g.me.person, "that's you");
         let now = crate::history::now();
-        let taken = |g: &Inner, n: &str| g.friends.iter().any(|f| !f.removed && f.name == n && f.person.as_deref() != Some(&r.person));
-        let mut name = name.to_string();
-        let mut i = 2;
-        while taken(&g, &name) {
-            name = format!("{}-{i}", name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'));
-            i += 1;
-        }
-        let groups = g.friends.iter().find(|f| f.person.as_deref() == Some(&r.person)).map(|f| f.groups.clone()).unwrap_or_default();
+        let old = g.friends.iter().find(|f| f.person.as_deref() == Some(&r.person)).cloned();
+        let groups = old.as_ref().map(|f| f.groups.clone()).unwrap_or_default();
+        let name = if name.trim().is_empty() { old.as_ref().map_or("friend".to_string(), |f| f.name.clone()) } else { name.trim().to_string() };
+        let nickname = nickname.map(str::trim).filter(|n| !n.is_empty()).map(String::from).or(old.and_then(|f| f.nickname));
         g.friends.retain(|f| f.person.as_deref() != Some(&r.person));
-        g.friends.push(Friend { name: name.clone(), person: Some(r.person.clone()), id: None, updated: now, removed: false, direct: true, groups });
+        let f = Friend { name, nickname, person: Some(r.person.clone()), id: None, updated: now, removed: false, direct: true, groups };
+        let shown = f.display();
+        g.friends.push(f);
         let newer = g.rosters.get(&r.person).is_none_or(|old| r.version > old.version);
         if newer {
             g.rosters.insert(r.person.clone(), r.clone());
@@ -429,7 +457,7 @@ impl FriendBook {
         g.rebuild();
         drop(g);
         self.changed();
-        Ok(name)
+        Ok(shown)
     }
 
     /// What our other machines need: every friend entry (with removals) and rosters.

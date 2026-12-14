@@ -83,7 +83,7 @@ impl Totals {
             }
         }
     }
-    fn merge(&mut self, o: &Totals) {
+    pub fn merge(&mut self, o: &Totals) {
         self.ttft_secs += o.ttft_secs;
         self.ttft_count += o.ttft_count;
         self.decode_tokens += o.decode_tokens;
@@ -260,6 +260,19 @@ impl Ledger {
 
     pub fn add_used(&self, key: &str, t: Tokens) {
         self.data.lock().unwrap().used.entry(key.to_string()).or_default().add(t, 0.0);
+        self.save();
+    }
+
+    /// Energy we used on a person's machines, as their machines reported it.
+    pub fn note_used_energy(&self, key: &str, wh: f64) {
+        {
+            let mut d = self.data.lock().unwrap();
+            let Some(e) = d.used.get_mut(key) else { return };
+            if (e.energy_wh - wh).abs() < 1e-6 {
+                return;
+            }
+            e.energy_wh = wh;
+        }
         self.save();
     }
 

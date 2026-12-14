@@ -37,6 +37,8 @@ pub type Conns = Arc<Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>>
 
 #[derive(Clone)]
 pub struct ClientState {
+    /// Ask ibd to restart itself in place.
+    pub restart: Arc<tokio::sync::Notify>,
     pub endpoint: Endpoint,
     pub friends: crate::friends::FriendBook,
     /// One slot per friend, so dialing an offline friend never blocks the others.
@@ -65,12 +67,16 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/device/link", axum::routing::post(device_link))
         .route("/ib/invite", axum::routing::post(invite))
         .route("/ib/friend/remove", axum::routing::post(friend_remove))
+        .route("/ib/friend/nickname", axum::routing::post(friend_nickname))
         .route("/ib/settings", get(settings_get).post(settings_set))
         .route("/ib/runtimes", get(runtimes_view))
         .route("/ib/runtime/save", axum::routing::post(runtime_save))
         .route("/ib/runtime/delete", axum::routing::post(runtime_delete))
         .route("/ib/runtime/test", get(runtime_test_state).post(runtime_test))
         .route("/ib/groups", get(groups_view))
+        .route("/ib/remote", axum::routing::post(remote))
+        .route("/ib/restart", axum::routing::post(restart))
+        .route("/ib/person/{key}", get(person_view))
         .route("/ib/group/create", axum::routing::post(group_create))
         .route("/ib/group/new-code", axum::routing::post(group_new_code))
         .route("/ib/group/rename", axum::routing::post(group_rename))
@@ -115,15 +121,14 @@ async fn local_only(
 
 #[derive(serde::Deserialize)]
 struct InviteBody {
+    /// Optional nickname for the friend; they're shown by the name they chose otherwise.
+    #[serde(default)]
     name: String,
 }
 
 /// POST /ib/invite: a one-use code for a new friend (as `ibd invite`).
 async fn invite(State(s): State<ClientState>, Json(b): Json<InviteBody>) -> Response {
     let name = b.name.trim();
-    if name.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "give the friend a name");
-    }
     let me = s.friends.me();
     let r = me.person.parse().map_err(anyhow::Error::from).and_then(|p| {
         crate::invite::create(&s.home, crate::invite::Kind::Friend, name, p, s.endpoint.id())
@@ -154,23 +159,45 @@ struct NameBody {
     name: String,
 }
 
-/// POST /ib/friend/remove: as `ibd friend remove` (the friend list file is watched).
-async fn friend_remove(State(s): State<ClientState>, Json(b): Json<NameBody>) -> Response {
-    let r = (|| -> Result<()> {
+#[derive(serde::Deserialize)]
+struct FriendBody {
+    /// Person id (or an old entry's machine id). Older callers give `name` instead.
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    nickname: String,
+}
+
+/// POST /ib/friend/remove {key}: as `ibd friend remove` (the friend list file is watched).
+async fn friend_remove(State(s): State<ClientState>, Json(b): Json<FriendBody>) -> Response {
+    let r = (|| -> Result<String> {
         let mut friends = crate::config::load_friends(&s.home)?;
-        let Some(f) = friends.friends.iter_mut().find(|f| f.name == b.name && !f.removed) else {
-            bail!("no friend named {}", b.name);
+        let found = |f: &crate::config::Friend| !f.removed && if b.key.is_empty() { f.display() == b.name } else { f.key() == Some(b.key.as_str()) };
+        let Some(f) = friends.friends.iter_mut().find(|f| found(f)) else {
+            bail!("no such friend");
         };
+        let shown = f.display();
         if !f.groups.is_empty() {
             let names: Vec<String> = f.groups.iter().filter_map(|g| s.friends.groups().get(g)).map(|g| g.doc.name).collect();
-            bail!("{} is in your group {}: they stay your friend while you share a group. Remove them from the group instead.", b.name, names.join(", "));
+            bail!("{shown} is in your group {}: they stay your friend while you share a group. Remove them from the group instead.", names.join(", "));
         }
         f.removed = true;
         f.updated = crate::history::now();
-        crate::config::save_friends(&s.home, &friends)
+        crate::config::save_friends(&s.home, &friends)?;
+        Ok(shown)
     })();
     match r {
-        Ok(()) => Json(serde_json::json!({"message": format!("removed {}", b.name)})).into_response(),
+        Ok(n) => Json(serde_json::json!({"message": format!("removed {n}")})).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// POST /ib/friend/nickname {key, nickname}: what you call a friend (empty: their own name).
+async fn friend_nickname(State(s): State<ClientState>, Json(b): Json<FriendBody>) -> Response {
+    match s.friends.set_nickname(&b.key, &b.nickname) {
+        Ok(n) => Json(serde_json::json!({"message": format!("they show as {n} now"), "name": n})).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }
@@ -341,34 +368,199 @@ fn groups_changed(s: &ClientState) {
     });
 }
 
-/// GET /ib/groups: our groups, their members and the code to share.
+/// One machine as the app shows it: what it is, what it runs, how fast, how much it served.
+fn machine_json(name: &str, this: bool, online: bool, last_seen: Option<i64>, info: Option<&Info>) -> serde_json::Value {
+    let served = info.and_then(|i| i.usage).map(|u| u.served).unwrap_or_default();
+    let used = info.and_then(|i| i.usage).map(|u| u.used).unwrap_or_default();
+    serde_json::json!({
+        "name": name,
+        "this": this,
+        "online": online,
+        "last_seen": last_seen,
+        "available": info.is_some_and(|i| i.available),
+        "loaded": info.is_some_and(|i| i.loaded),
+        "on_demand": info.is_some_and(|i| i.on_demand),
+        "status": info.map(|i| i.status.clone()),
+        "runtime": info.and_then(|i| i.runtime.clone()),
+        "models": info.map(|i| i.models.clone()).unwrap_or_default(),
+        "tok_s": served.tok_per_sec(),
+        "ttft": served.avg_ttft(),
+        "served": served,
+        "used": used,
+        "specs": info.and_then(|i| i.specs.clone()),
+        "stats": info.and_then(|i| i.stats.clone()),
+    })
+}
+
+/// Every machine of a person (ours: this one first), as machine_json rows, and the
+/// presence reports they last sent.
+fn machines_of(s: &ClientState, person: &str) -> (Vec<serde_json::Value>, Vec<Info>) {
+    let me = s.friends.me();
+    let mut rows = Vec::new();
+    let mut infos = Vec::new();
+    if person == me.person {
+        let here = s.owner.info_for_own();
+        let name = me.devices.iter().find(|d| d.id == s.endpoint.id().to_string()).map(|d| d.name.clone()).unwrap_or_else(crate::identity::hostname);
+        rows.push(machine_json(&name, true, true, Some(crate::history::now()), Some(&here)));
+        infos.push(here);
+    }
+    for (p, id) in s.friends.snapshot().into_iter().filter(|(p, _)| p.key == person) {
+        let seen = s.presence.get(&id);
+        rows.push(machine_json(&p.device, false, seen.as_ref().is_some_and(|x| x.fresh()), seen.as_ref().map(|x| x.unix), seen.as_ref().map(|x| &x.info)));
+        if let Some(x) = seen {
+            infos.push(x.info);
+        }
+    }
+    (rows, infos)
+}
+
+/// GET /ib/person/{key}: everything we know about one person (or ourselves): their
+/// machines and specs, what they served and used overall, what they did with us, and
+/// when their machines were available.
+async fn person_view(State(s): State<ClientState>, axum::extract::Path(key): axum::extract::Path<String>) -> Response {
+    let me = s.friends.me().person;
+    let entry = s.friends.entry(&key);
+    if key != me && entry.is_none() {
+        return err(StatusCode::NOT_FOUND, "no such friend");
+    }
+    let (machines, infos) = machines_of(&s, &key);
+    let (mut served, mut used) = (crate::usage::Totals::default(), crate::usage::Totals::default());
+    for i in &infos {
+        if let Some(u) = i.usage {
+            served.merge(&u.served);
+            used.merge(&u.used);
+        }
+    }
+    // When each machine was available (last 7 days) and expected free (next 7 days).
+    let spans = |f: fn(&Info) -> &Vec<crate::history::Span>| -> Vec<crate::history::Span> {
+        let mut v: Vec<_> = infos.iter().flat_map(|i| f(i).iter().cloned()).collect();
+        v.sort_by_key(|x| x.from);
+        v
+    };
+    let schedule: Vec<String> = infos.iter().find(|i| !i.schedule.is_empty()).map(|i| i.schedule.clone()).unwrap_or_default();
+    let stats = infos.iter().filter_map(|i| i.stats.clone()).max_by(|a, b| a.available_7d.total_cmp(&b.available_7d));
+    let groups: Vec<String> = s
+        .friends
+        .groups()
+        .joined()
+        .into_iter()
+        .filter(|g| g.doc.is_member(&key))
+        .map(|g| g.doc.name)
+        .collect();
+    let e = s.owner.energy();
+    let caps = entry.as_ref().map(|f| e.caps_for(&key, &f.display()));
+    Json(serde_json::json!({
+        "key": key,
+        "you": key == me,
+        "name": entry.as_ref().map(|f| f.display()).unwrap_or_else(|| "You".into()),
+        "their_name": entry.as_ref().map(|f| f.name.clone()).unwrap_or_else(|| s.owner.person_name.lock().unwrap().clone()),
+        "nickname": entry.as_ref().and_then(|f| f.nickname.clone()),
+        "direct": entry.as_ref().is_none_or(|f| f.direct),
+        "groups": groups,
+        "machines": machines,
+        "served": served,
+        "used": used,
+        // Between them and us (from our ledger; energy as each side measured it).
+        "they_used_here": s.owner.ledger.served_to(&key),
+        "we_used_there": s.owner.ledger.used().get(&key).copied(),
+        "available": spans(|i| &i.recent_available),
+        "expected": spans(|i| &i.expected_next),
+        "schedule": schedule,
+        "stats": stats,
+        "cap_kwh": caps.and_then(|c| c.0),
+        "cap_tokens": caps.and_then(|c| c.1),
+        "snoop": s.presence.snoops().about_person_detail(&key).into_iter()
+            .map(|(at, via)| serde_json::json!({"at": at, "via": via}))
+            .collect::<Vec<_>>(),
+        "now": crate::history::now(),
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteBody {
+    /// One of our machines: its id or its name.
+    device: String,
+    #[serde(default = "get_method")]
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Option<serde_json::Value>,
+}
+
+fn get_method() -> String {
+    "GET".into()
+}
+
+/// POST /ib/remote {device, method, path, body}: run an /ib/ request on another of our
+/// machines (see admin.rs for what's allowed). Answers with that machine's answer.
+async fn remote(State(s): State<ClientState>, Json(b): Json<RemoteBody>) -> Response {
+    let mine = s.friends.snapshot().into_iter().filter(|(p, _)| p.own);
+    let Some((_, id)) = mine.into_iter().find(|(p, id)| id.to_string() == b.device || p.device == b.device) else {
+        return err(StatusCode::NOT_FOUND, "that isn't one of your machines");
+    };
+    if !crate::admin::allowed(&b.method, &b.path) {
+        return err(StatusCode::FORBIDDEN, "that can't be changed from another machine");
+    }
+    let req = crate::admin::Req { method: b.method, path: b.path, body: b.body };
+    match crate::admin::ask(&s.endpoint, id, &req).await {
+        Ok(r) => (StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_GATEWAY), Json(r.body)).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, &format!("{e:#}")),
+    }
+}
+
+/// POST /ib/restart: restart ibd in place (applies the model and mode).
+async fn restart(State(s): State<ClientState>) -> Response {
+    let r = s.restart.clone();
+    tokio::spawn(async move {
+        // Answer first.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        r.notify_one();
+    });
+    Json(serde_json::json!({"message": "restarting"})).into_response()
+}
+
+/// GET /ib/groups: our groups, their members with their machines, the group's totals,
+/// and the code to share.
 async fn groups_view(State(s): State<ClientState>) -> Response {
     let me = s.friends.me().person;
-    let online = |person: &str| {
-        s.friends.devices_of(person).iter().any(|d| s.presence.get(d).is_some_and(|x| x.fresh()))
-    };
     let rows: Vec<serde_json::Value> = s
         .friends
         .groups()
         .joined()
         .into_iter()
         .map(|g| {
+            // What every member's machines served to the group's other members.
+            let mut total = crate::usage::Totals::default();
             let members: Vec<_> = g
                 .doc
                 .active()
                 .iter()
                 .map(|m| {
+                    let (machines, infos) = machines_of(&s, &m.person);
+                    let mut served = crate::usage::Totals::default();
+                    for i in &infos {
+                        if let Some(u) = i.usage {
+                            served.merge(&u.served);
+                        }
+                        if let Some(t) = i.group_totals.iter().find(|t| t.group == g.doc.id) {
+                            total.merge(&t.served);
+                        }
+                    }
                     serde_json::json!({
                         "person": m.person,
                         "name": m.name,
                         "you": m.person == me,
                         // What you call them in your friend list.
                         "friend": s.friends.name_of_key(&m.person),
-                        "online": m.person == me || online(&m.person),
+                        "online": machines.iter().any(|x| x["online"] == true),
+                        "sharing": machines.iter().any(|x| x["available"] == true),
+                        "served": served,
+                        "machines": machines,
                     })
                 })
                 .collect();
-            serde_json::json!({"id": g.doc.id, "name": g.doc.name, "code": g.code(s.endpoint.id()), "members": members})
+            serde_json::json!({"id": g.doc.id, "name": g.doc.name, "code": g.code(s.endpoint.id()), "members": members, "totals": total})
         })
         .collect();
     Json(rows).into_response()
@@ -497,7 +689,11 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
             "privacy": s.owner.privacy.lock().unwrap().as_ref().map(|p| p.summary()),
         },
         "machines": s.friends.me().devices.len(),
-        "friends": s.friends.people().into_iter().map(|(f, _)| f.name).collect::<Vec<_>>(),
+        // Only the first machine holds the key that adds and removes machines.
+        "first_machine": crate::identity::person_key(&s.home).is_some(),
+        "first_machine_name": s.friends.me().devices.first().map(|d| d.name.clone()),
+        "person": s.friends.me().person,
+        "friends": s.friends.people().into_iter().map(|(f, _)| f.display()).collect::<Vec<_>>(),
     }))
 }
 
@@ -512,6 +708,10 @@ async fn join(State(s): State<ClientState>, Json(b): Json<JoinBody>) -> Response
     match crate::invite::join(&s.endpoint, &s.home, &s.friends, &b.code, b.name).await {
         Ok(msg) => {
             info!("{msg}");
+            // Joining your machines can bring your name with it.
+            if let Ok(c) = crate::config::load_config(&s.home) {
+                *s.owner.person_name.lock().unwrap() = c.profile.name;
+            }
             Json(serde_json::json!({"message": msg})).into_response()
         }
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
@@ -690,6 +890,7 @@ async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task:
         } else {
             let mut i = info.clone();
             i.groups = shares;
+            i.group_totals = s.owner.group_totals(Some(&peer.key));
             serde_json::to_vec(&i).unwrap_or_else(|_| body.clone())
         };
         if only.as_ref().is_some_and(|o| !o.contains(&id)) {
@@ -738,6 +939,9 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
                 "own": f.own,
                 "key": f.key,
                 "direct": s.friends.entry(&f.key).is_none_or(|e| e.direct),
+                // The name they chose, and yours for them (if any).
+                "their_name": s.friends.entry(&f.key).map(|e| e.name),
+                "nickname": s.friends.entry(&f.key).and_then(|e| e.nickname),
                 "groups": s.friends.entry(&f.key).map(|e| e.groups).unwrap_or_default(),
                 "id": id.to_string(),
                 "online": seen.as_ref().is_some_and(|x| x.fresh()),
@@ -766,23 +970,9 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
     // Energy we used on a friend's machine is measured there; they report it to us.
     // Each of their machines reports the person's total, so take the newest report.
     let me = s.friends.me().person;
-    let mut used = s.owner.ledger.used();
-    let mut used_wh = 0.0;
-    for (key, t) in used.iter_mut() {
-        let newest = s
-            .friends
-            .devices_of(key)
-            .iter()
-            .filter_map(|d| s.presence.get(d))
-            .filter(|x| x.info.your_usage.is_some())
-            .max_by_key(|x| x.unix);
-        if let Some(theirs) = newest.and_then(|x| x.info.your_usage) {
-            t.energy_wh = theirs.energy_wh;
-        }
-        if *key != me {
-            used_wh += t.energy_wh;
-        }
-    }
+    // (each of their machines reports its own part; presence keeps the sum in the ledger).
+    let used = s.owner.ledger.used();
+    let used_wh: f64 = used.iter().filter(|(k, _)| **k != me).map(|(_, t)| t.energy_wh).sum();
     let mut summary = s.owner.ledger.summary(&me);
     summary.used.energy_wh = used_wh;
     let e = s.owner.energy();

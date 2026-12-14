@@ -111,9 +111,22 @@ pub struct Info {
     /// The name this person gave themselves.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub person_name: String,
+    /// What this machine is (CPU, memory, GPUs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specs: Option<crate::specs::Specs>,
+    /// For each group shared with the receiver: what this machine served to the group's
+    /// other members (all time, by people who are members now).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_totals: Vec<GroupTotal>,
     /// Only between our own machines: our friend list, so changes reach every machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_sync: Option<crate::friends::OwnSync>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupTotal {
+    pub group: String,
+    pub served: crate::usage::Totals,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

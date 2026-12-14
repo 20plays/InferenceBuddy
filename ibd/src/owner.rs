@@ -216,6 +216,7 @@ impl OwnerShared {
     /// What our own other machines are told.
     pub fn info_for_own(&self) -> proto::Info {
         let mut i = self.info();
+        i.group_totals = self.group_totals(None);
         i.own_sync = Some(self.friends.sync_payload());
         // Budgets and sharing hours don't apply to our own machines.
         i.available = self.available();
@@ -263,7 +264,31 @@ impl OwnerShared {
             own_sync: None,
             groups: Vec::new(),
             person_name: self.person_name.lock().unwrap().clone(),
+            specs: Some(crate::specs::get()),
+            group_totals: Vec::new(),
         }
+    }
+
+    /// What this machine served to each group's members (other than us). `to`: only
+    /// groups this person is in (None: all our groups, for our own machines).
+    pub fn group_totals(&self, to: Option<&str>) -> Vec<proto::GroupTotal> {
+        let me = self.friends.me().person;
+        let served = self.ledger.served();
+        self.friends
+            .groups()
+            .joined()
+            .into_iter()
+            .filter(|g| to.is_none_or(|p| g.doc.is_member(p)))
+            .map(|g| {
+                let mut t = crate::usage::Totals::default();
+                for m in g.doc.active().iter().filter(|m| m.person != me) {
+                    if let Some(x) = served.get(&m.person) {
+                        t.merge(x);
+                    }
+                }
+                proto::GroupTotal { group: g.doc.id.clone(), served: t }
+            })
+            .collect()
     }
 
     /// If `model` is one of our aliases, the runtime's real model id to use instead.
@@ -654,6 +679,7 @@ impl Handler {
             info.your_usage = self.shared.ledger.served_to(&who.key);
             if !who.own {
                 info.groups = self.friends.shares_for(&who.key);
+                info.group_totals = self.shared.group_totals(Some(&who.key));
             }
             let json = serde_json::to_vec(&info)?;
             let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None };
@@ -692,7 +718,7 @@ impl Handler {
             return reply(&mut send, 503, "not_available").await;
         }
         // The owner's daily allowance for this friend (none for our own machines).
-        let (cap_kwh, cap_tokens) = self.shared.energy().caps_for(&who.name);
+        let (cap_kwh, cap_tokens) = self.shared.energy().caps_for(&who.key, &who.name);
         let today = self.shared.meter.today();
         let id = &who.key;
         if !who.own

@@ -1,3 +1,4 @@
+mod admin;
 mod client;
 mod config;
 mod energy;
@@ -16,6 +17,7 @@ mod privacy;
 mod runtime;
 mod sandbox;
 mod snoop;
+mod specs;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -65,17 +67,17 @@ enum Cmd {
         run_for: u64,
     },
     /// Invite a friend: prints a code that works once, within 24 hours. Send it to them;
-    /// they run `ibd join <code> <your name>`.
+    /// they run `ibd join <code>`. Friends show by the name they chose.
     Invite {
-        /// What you'll call this friend.
-        name: String,
+        /// Optional nickname for this friend.
+        name: Option<String>,
     },
     /// Use an invite code: become friends, or (with a code from `ibd device link`) make
     /// this machine one of yours. Needs ibd running.
     Join {
         code: String,
-        /// What to call them (friend invites), or this machine (device codes; default:
-        /// its hostname).
+        /// Optional nickname for them (friend invites), or this machine's name (device
+        /// codes; default: its hostname).
         name: Option<String>,
     },
     /// Your own machines: link a new one, list, remove.
@@ -150,9 +152,9 @@ async fn async_main() -> Result<()> {
         Cmd::Invite { name } => {
             let key = identity::load_or_create(&home)?;
             let me = identity::ensure_person(&home, &key)?;
-            let code = invite::create(&home, invite::Kind::Friend, &name, me.person.parse()?, key.public())?;
-            println!("Send this code to {name} (it works once, for 24 hours):\n\n{code}\n");
-            println!("They run: ibd join <code> <what they'll call you>");
+            let code = invite::create(&home, invite::Kind::Friend, name.as_deref().unwrap_or(""), me.person.parse()?, key.public())?;
+            println!("Send this code to your friend (it works once, for 24 hours):\n\n{code}\n");
+            println!("They paste it in the app under People, or run: ibd join <code>");
             println!("This machine's ibd must be running when they do.");
         }
         Cmd::Join { code, name } => {
@@ -234,7 +236,7 @@ fn friend_cmd(home: &std::path::Path, cmd: FriendCmd) -> Result<()> {
     let mut friends = config::load_friends(home)?;
     match cmd {
         FriendCmd::Remove { name } => {
-            let Some(f) = friends.friends.iter_mut().find(|f| f.name == name && !f.removed) else {
+            let Some(f) = friends.friends.iter_mut().find(|f| (f.display() == name || f.name == name) && !f.removed) else {
                 bail!("no friend named {name}");
             };
             // Kept as a marker so the removal reaches your other machines.
@@ -255,7 +257,7 @@ fn friend_cmd(home: &std::path::Path, cmd: FriendCmd) -> Result<()> {
                     .and_then(|p| rosters.get(p))
                     .map(|r| r.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "))
                     .unwrap_or_else(|| "machines not known yet".into());
-                println!("{}\t{}", f.name, machines);
+                println!("{}\t{}", f.display(), machines);
             }
         }
     }
@@ -326,14 +328,15 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         });
     }
     let shutdown = CancellationToken::new();
-    let router = Router::builder(endpoint.clone()).accept(
-        invite::ALPN,
-        invite::JoinHandler { home: home.to_path_buf(), friends: friends.clone() },
-    );
+    let token = identity::control_token(home)?;
+    let listen: std::net::SocketAddr = cfg.client.listen.parse().context("client.listen")?;
+    let router = Router::builder(endpoint.clone())
+        .accept(invite::ALPN, invite::JoinHandler { home: home.to_path_buf(), friends: friends.clone() })
+        .accept(admin::ALPN, admin::Handler { friends: friends.clone(), listen, token: token.clone() });
     let mut controller_task = None;
     let mut idle_test_tx = None;
     let mut handler_runtime = None;
-    let presence = presence::PresenceBook::new(snoops);
+    let presence = presence::PresenceBook::new(snoops, shared.ledger.clone());
     let backoff: client::Backoff = Default::default();
 
     shared.paused.store(cfg.owner.paused, std::sync::atomic::Ordering::SeqCst);
@@ -386,6 +389,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         )
         .spawn();
 
+    let restart = Arc::new(tokio::sync::Notify::new());
     let state = client::ClientState {
         endpoint: endpoint.clone(),
         friends,
@@ -394,20 +398,22 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         backoff: backoff.clone(),
         owner: shared,
         home: home.to_path_buf(),
-        token: identity::control_token(home)?,
+        token,
+        restart: restart.clone(),
         started: Arc::new(config::Settings::of(&cfg)),
         model_test: Default::default(),
         idle_test: idle_test_tx.map(Arc::new),
     };
     client::spawn_presence(state.clone());
     let goodbye = state.clone();
-    let listen = cfg.client.listen.parse().context("client.listen")?;
     let client_task = tokio::spawn(client::serve(listen, state));
 
     let mut term = signal(SignalKind::terminate())?;
+    let mut again = false;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+        _ = restart.notified() => { again = true; }
         r = client_task => { r??; }
     }
     info!("shutting down");
@@ -421,6 +427,14 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let _ = tokio::time::timeout(Duration::from_secs(3), async { while pushes.join_next().await.is_some() {} }).await;
     let _ = router.shutdown().await;
     history.heartbeat();
+    if again {
+        // Asked to restart (e.g. from another of your machines): run again in place, so
+        // the service manager sees the same process.
+        use std::os::unix::process::CommandExt;
+        info!("restarting");
+        let err = std::process::Command::new(sandbox::own_exe()?).args(std::env::args_os().skip(1)).exec();
+        bail!("could not restart: {err}");
+    }
     Ok(())
 }
 

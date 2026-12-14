@@ -77,15 +77,21 @@ impl Default for EnergyConfig {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct FriendCap {
+    /// Shown in the file; older entries are matched by it.
     pub name: String,
+    /// The friend's person id (newer entries): their limit survives a name change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     pub daily_kwh: Option<f64>,
     pub daily_tokens: Option<u64>,
 }
 
 impl EnergyConfig {
-    /// (kWh, tokens) a friend may use per day.
-    pub fn caps_for(&self, name: &str) -> (Option<f64>, Option<u64>) {
-        match self.friends.iter().find(|f| f.name == name) {
+    /// (kWh, tokens) a friend may use per day. `key`: their person id; `name`: what
+    /// older entries were written under.
+    pub fn caps_for(&self, key: &str, name: &str) -> (Option<f64>, Option<u64>) {
+        let by_key = self.friends.iter().find(|f| f.person.as_deref() == Some(key));
+        match by_key.or_else(|| self.friends.iter().find(|f| f.person.is_none() && f.name == name)) {
             Some(f) => (f.daily_kwh.or(self.friend_daily_kwh), f.daily_tokens.or(self.friend_daily_tokens)),
             None => (self.friend_daily_kwh, self.friend_daily_tokens),
         }
@@ -260,7 +266,12 @@ pub struct Friends {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Friend {
+    /// The name they gave themselves (kept up to date from what they send), or for older
+    /// entries what you called them.
     pub name: String,
+    /// What you call them instead, if you set one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
     /// The friend's person id: their machines are whatever their signed roster lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
@@ -288,6 +299,11 @@ impl Friend {
     /// single-machine entry its machine id.
     pub fn key(&self) -> Option<&str> {
         self.person.as_deref().or(self.id.as_deref())
+    }
+
+    /// What to show: your nickname for them, or their own name.
+    pub fn display(&self) -> String {
+        self.nickname.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| self.name.clone())
     }
 }
 
@@ -557,6 +573,13 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
     opt(e, "friend_daily_tokens", s.friend_daily_tokens.map(|t| t as i64));
     set_array(e, "hours", &s.hours)?;
     set_array(e, "friend", &s.friend_caps)?;
+    write_doc(home, &doc)
+}
+
+/// Set the name you go by (profile.name), keeping the rest of the file.
+pub fn set_name(home: &Path, name: &str) -> Result<Config> {
+    let mut doc = read_doc(home)?;
+    doc["profile"]["name"] = toml_edit::value(name.trim());
     write_doc(home, &doc)
 }
 

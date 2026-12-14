@@ -93,7 +93,7 @@ struct Pending {
     /// blake3 of the token, hex. The token itself isn't kept.
     hash: String,
     kind: Kind,
-    /// What to call the friend (friend invites).
+    /// Your nickname for the friend (friend invites), if you gave one.
     name: String,
     expires: i64,
 }
@@ -170,6 +170,15 @@ struct JoinResp {
     group: Option<crate::groups::Group>,
     #[serde(default)]
     rosters: Vec<Roster>,
+    /// The name the answering person goes by.
+    #[serde(default)]
+    person_name: String,
+}
+
+/// The name we go by: profile.name, or the hostname.
+pub fn my_name(home: &Path) -> String {
+    let n = crate::config::load_config(home).map(|c| c.profile.name).unwrap_or_default();
+    if n.trim().is_empty() { crate::identity::hostname() } else { n.trim().to_string() }
 }
 
 /// Answers `ibd join` from other machines.
@@ -222,7 +231,7 @@ impl JoinHandler {
             self.friends.reconcile_groups(std::slice::from_ref(&r));
             info!(group = %g.doc.name, "someone joined a group with its code");
             let rosters = g.doc.active().iter().filter_map(|m| self.friends.roster_of(&m.person)).collect();
-            return Ok(JoinResp { roster: Some(self.friends.me()), group: Some(g), rosters, ..Default::default() });
+            return Ok(JoinResp { roster: Some(self.friends.me()), group: Some(g), rosters, person_name: my_name(&self.home), ..Default::default() });
         }
         let Some(p) = take(&self.home, &token) else {
             info!(peer = %peer.fmt_short(), "refused a join with an unknown, used or expired invite");
@@ -233,9 +242,10 @@ impl JoinHandler {
             Kind::Friend => {
                 let r = req.roster.context("bad request")?;
                 ensure!(r.verify() && r.has(&peer), "your machine list isn't validly signed");
-                let name = self.friends.add(&p.name, &r)?;
+                let their = req.person_name.unwrap_or_default();
+                let name = self.friends.add(&their, Some(&p.name), &r)?;
                 info!(friend = %name, "new friend joined with an invite");
-                Ok(JoinResp { roster: Some(self.friends.me()), ..Default::default() })
+                Ok(JoinResp { roster: Some(self.friends.me()), person_name: my_name(&self.home), ..Default::default() })
             }
             Kind::Group => bail!("bad request"),
             Kind::Device => {
@@ -251,7 +261,7 @@ impl JoinHandler {
                 crate::identity::save_roster(&self.home, &r)?;
                 self.friends.set_me(r.clone());
                 info!(machines = r.devices.len(), "added one of your machines");
-                Ok(JoinResp { roster: Some(r), sync: Some(self.friends.sync_payload()), ..Default::default() })
+                Ok(JoinResp { roster: Some(r), sync: Some(self.friends.sync_payload()), person_name: my_name(&self.home), ..Default::default() })
             }
         }
     }
@@ -273,10 +283,14 @@ pub async fn join(
     let me = friends.me();
     ensure!(code.person.to_string() != me.person, "that's your own invite");
     let req = match code.kind {
-        Kind::Friend => {
-            ensure!(name.as_ref().is_some_and(|n| !n.trim().is_empty()), "give them a name: ibd join <code> <name>");
-            JoinReq { token: hex::encode(code.token), kind: code.kind, roster: Some(me.clone()), device_name: None, group: None, person_name: None }
-        }
+        Kind::Friend => JoinReq {
+            token: hex::encode(code.token),
+            kind: code.kind,
+            roster: Some(me.clone()),
+            device_name: None,
+            group: None,
+            person_name: Some(my_name(home)),
+        },
         Kind::Group => bail!("not an invite code"),
         Kind::Device => {
             ensure!(
@@ -295,7 +309,7 @@ pub async fn join(
     );
     match code.kind {
         Kind::Friend => {
-            let used = friends.add(name.as_deref().unwrap_or_default(), &r)?;
+            let used = friends.add(&resp.person_name, name.as_deref(), &r)?;
             Ok(format!("you and {used} are now friends ({} machine(s)).", r.devices.len()))
         }
         Kind::Group => unreachable!(),
@@ -305,6 +319,13 @@ pub async fn join(
             friends.adopt(r.clone());
             if let Some(sync) = resp.sync {
                 friends.merge_own(sync);
+            }
+            // One name for all your machines: a new machine takes the first one's.
+            if !resp.person_name.trim().is_empty()
+                && crate::config::load_config(home).is_ok_and(|c| c.profile.name.trim().is_empty())
+                && let Err(e) = crate::config::set_name(home, &resp.person_name)
+            {
+                warn!("could not save your name on this machine: {e:#}");
             }
             Ok(format!("this machine is now one of yours ({} machines).", r.devices.len()))
         }
@@ -318,8 +339,7 @@ async fn join_group(endpoint: &iroh::Endpoint, home: &Path, friends: &FriendBook
     if let Some(g) = friends.groups().get(&code.group).filter(|g| !g.left) {
         bail!("you're already in {}", g.doc.name);
     }
-    let person_name = crate::config::load_config(home).map(|c| c.profile.name).unwrap_or_default();
-    let person_name = if person_name.trim().is_empty() { crate::identity::hostname() } else { person_name };
+    let person_name = my_name(home);
     let req = JoinReq {
         token: hex::encode(code.token),
         kind: Kind::Group,

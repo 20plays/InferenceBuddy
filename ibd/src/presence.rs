@@ -34,11 +34,11 @@ impl Seen {
 }
 
 #[derive(Debug, Clone)]
-pub struct PresenceBook(Arc<Mutex<HashMap<EndpointId, Seen>>>, Arc<crate::snoop::SnoopLog>);
+pub struct PresenceBook(Arc<Mutex<HashMap<EndpointId, Seen>>>, Arc<crate::snoop::SnoopLog>, Arc<crate::usage::Ledger>);
 
 impl PresenceBook {
-    pub fn new(snoops: Arc<crate::snoop::SnoopLog>) -> Self {
-        Self(Default::default(), snoops)
+    pub fn new(snoops: Arc<crate::snoop::SnoopLog>, ledger: Arc<crate::usage::Ledger>) -> Self {
+        Self(Default::default(), snoops, ledger)
     }
 
     pub fn snoops(&self) -> &crate::snoop::SnoopLog {
@@ -50,10 +50,11 @@ impl PresenceBook {
         if let Some(r) = &info.roster {
             self.1.friends().note_roster(Some(&id), r);
         }
-        if !info.groups.is_empty()
-            && let Some(p) = self.1.friends().peer(&id).filter(|p| !p.own)
-        {
-            self.1.friends().note_shares(&p.key, &info.groups);
+        if let Some(p) = self.1.friends().peer(&id).filter(|p| !p.own) {
+            if !info.groups.is_empty() {
+                self.1.friends().note_shares(&p.key, &info.groups);
+            }
+            self.1.friends().note_name(&p.key, &info.person_name);
         }
         if let Some(sync) = info.own_sync.take()
             && self.1.friends().peer(&id).is_some_and(|p| p.own)
@@ -73,7 +74,16 @@ impl PresenceBook {
         // A daemon says "offline" as it shuts down: seen now, but not online.
         let at = if info.status == OFFLINE { Instant::now() - TTL } else { Instant::now() };
         let seen = Seen { at, unix: crate::history::now(), info };
-        self.0.lock().unwrap().insert(id, seen);
+        let mut book = self.0.lock().unwrap();
+        book.insert(id, seen);
+        // Energy we used on this person's machines: each machine measured its own part.
+        if let Some(p) = self.1.friends().peer(&id) {
+            let wh: f64 = self.1.friends().devices_of(&p.key).iter()
+                .filter_map(|d| book.get(d)?.info.your_usage.map(|u| u.energy_wh))
+                .sum();
+            drop(book);
+            self.2.note_used_energy(&p.key, wh);
+        }
     }
 
     pub fn get(&self, id: &EndpointId) -> Option<Seen> {
