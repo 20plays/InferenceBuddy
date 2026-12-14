@@ -167,13 +167,16 @@ fn all_info(s: &ClientState) -> Vec<(Peer, EndpointId, Option<crate::presence::S
     }).collect()
 }
 
-/// Machines that are online and said they are available right now; our own first.
+/// Machines that are online and take requests now, or will load the model for one
+/// (on_demand). Our own first, then machines whose model is already loaded.
 fn available_now(s: &ClientState) -> Vec<(Peer, EndpointId, Info)> {
     let mut v: Vec<_> = all_info(s)
         .into_iter()
-        .filter_map(|(f, id, seen)| seen.filter(|x| x.fresh() && x.info.available).map(|x| (f, id, x.info)))
+        .filter_map(|(f, id, seen)| {
+            seen.filter(|x| x.fresh() && (x.info.available || x.info.on_demand)).map(|x| (f, id, x.info))
+        })
         .collect();
-    v.sort_by_key(|(p, _, _)| !p.own);
+    v.sort_by_key(|(p, _, i)| (!p.own, !i.available));
     v
 }
 
@@ -420,7 +423,8 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     let available = available_now(&s);
     let serving_model: Vec<_> = available
         .iter()
-        .filter(|(_, _, i)| model.as_ref().is_none_or(|m| i.models.iter().any(|x| x == m)))
+        // A machine that never loaded its model yet doesn't know its model ids: try it.
+        .filter(|(_, _, i)| model.as_ref().is_none_or(|m| i.models.iter().any(|x| x == m) || (i.on_demand && i.models.is_empty())))
         .collect();
     let candidates: Vec<_> =
         serving_model.iter().copied().filter(|(p, _, i)| privacy_missing(&s, p, i).is_empty()).collect();

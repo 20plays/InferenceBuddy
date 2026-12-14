@@ -87,6 +87,12 @@ impl EnergyConfig {
 pub struct OwnerConfig {
     /// Share this machine with friends at all.
     pub enabled: bool,
+    /// When to share: "idle" (default, a desktop: while nobody is using it), "always"
+    /// (a server: load at start and keep the model loaded), or "on_demand" (a server: load
+    /// when a request comes in, unload after `unload_after_s` without requests).
+    pub mode: ShareMode,
+    /// on_demand: unload the model after this long without requests.
+    pub unload_after_s: u64,
     /// How long the desktop must be idle before the model is loaded.
     pub idle_after_s: u64,
     /// When the owner comes back: keep accepting new requests for this long (0 = stop
@@ -111,6 +117,15 @@ pub struct OwnerConfig {
     pub schedule: Vec<crate::schedule::Window>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareMode {
+    #[default]
+    Idle,
+    Always,
+    OnDemand,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IdleMode {
@@ -123,6 +138,8 @@ impl Default for OwnerConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            mode: ShareMode::Idle,
+            unload_after_s: 600,
             idle_after_s: 300,
             keep_serving_s: 0,
             finish_running_s: 10,
@@ -259,7 +276,12 @@ pub const DEFAULT_CONFIG: &str = r#"# InferenceBuddy daemon config
 
 [owner]
 enabled = true
-idle_after_s = 300     # desktop idle this long -> load the model
+# mode = "idle"        # "idle": share while nobody uses this desktop (default)
+#                       # "always": a server that shares all the time, model kept loaded
+#                       # "on_demand": a server that loads the model when a request comes
+#                       #   in and unloads it after unload_after_s without requests
+# unload_after_s = 600
+idle_after_s = 300     # desktop idle this long -> load the model (mode = "idle")
 session_max_s = 600    # one request may run at most this long
 gpu_busy_max = 30      # don't load the model while the GPU is busier than this (%)
 

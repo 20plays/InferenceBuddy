@@ -54,6 +54,19 @@ pub struct OwnerShared {
     /// Snooping reports about friends' machines, passed on to other friends.
     pub snoops: Arc<crate::snoop::SnoopLog>,
     pub friends: crate::friends::FriendBook,
+    /// How this machine shares (idle desktop, always, on demand).
+    pub mode: Mutex<crate::config::ShareMode>,
+    /// on_demand: unload after this long without requests.
+    pub unload_after: Mutex<Duration>,
+    /// Keep (or get) the model loaded until then: a request came in. `own_until` is for
+    /// requests from our own machines, which also count while budgets or sharing hours
+    /// keep friends out.
+    demand_until: Mutex<Option<Instant>>,
+    own_until: Mutex<Option<Instant>>,
+    /// Wakes the controller (a request wants the model loaded).
+    wake: tokio::sync::Notify,
+    /// The controller won't load the model again until ibd restarts.
+    pub stay_off: AtomicBool,
 }
 
 impl OwnerShared {
@@ -91,6 +104,12 @@ impl OwnerShared {
             debugger,
             snoops,
             friends,
+            mode: Mutex::new(Default::default()),
+            unload_after: Mutex::new(Duration::from_secs(600)),
+            demand_until: Mutex::new(None),
+            own_until: Mutex::new(None),
+            wake: tokio::sync::Notify::new(),
+            stay_off: AtomicBool::new(false),
         }))
     }
 
@@ -116,6 +135,42 @@ impl OwnerShared {
     pub fn available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
     }
+
+    fn mode(&self) -> crate::config::ShareMode {
+        *self.mode.lock().unwrap()
+    }
+
+    /// A request (allowed in) wants the model: keep it loaded for a while, load it if
+    /// it isn't.
+    fn note_demand(&self, own: bool) {
+        let until = Some(Instant::now() + *self.unload_after.lock().unwrap());
+        *self.demand_until.lock().unwrap() = until;
+        if own {
+            *self.own_until.lock().unwrap() = until;
+        }
+        self.wake.notify_one();
+    }
+
+    fn demand(&self, own_only: bool) -> bool {
+        let m = if own_only { &self.own_until } else { &self.demand_until };
+        m.lock().unwrap().is_some_and(|t| t > Instant::now())
+    }
+
+    /// Would a request from this requester get the model loaded, if it isn't?
+    pub fn loads_on_request(&self, own: bool) -> bool {
+        if self.stay_off.load(Ordering::SeqCst) || !self.idle.load(Ordering::SeqCst) {
+            return false;
+        }
+        if own {
+            return true;
+        }
+        self.mode() == crate::config::ShareMode::OnDemand && self.policy_block().is_none()
+    }
+
+    /// Serving friends right now: loaded, and the owner's energy rules allow it.
+    fn open_to_friends(&self) -> bool {
+        self.available() && self.policy_block().is_none()
+    }
     pub fn inflight(&self) -> usize {
         self.inflight.load(Ordering::SeqCst)
     }
@@ -133,6 +188,9 @@ impl OwnerShared {
     pub fn info_for_own(&self) -> proto::Info {
         let mut i = self.info();
         i.own_sync = Some(self.friends.sync_payload());
+        // Budgets and sharing hours don't apply to our own machines.
+        i.available = self.available();
+        i.on_demand = !i.available && self.loads_on_request(true);
         i
     }
     pub fn info(&self) -> proto::Info {
@@ -149,7 +207,9 @@ impl OwnerShared {
         let expected = self.schedule.spans(fortnight, t);
         let expected_secs = covered(&expected, fortnight, t);
         proto::Info {
-            available: self.available(),
+            available: self.open_to_friends(),
+            loaded: self.loaded.load(Ordering::SeqCst),
+            on_demand: !self.available() && self.loads_on_request(false),
             status: self.status.lock().unwrap().clone(),
             runtime: self.runtime_name.lock().unwrap().clone(),
             models,
@@ -202,6 +262,8 @@ pub struct Controller {
     pub keep_serving: Duration,
     pub finish_running: Duration,
     pub gpu_busy_max: Option<u8>,
+    /// Where the runtime's model ids are remembered between runs.
+    pub models_file: std::path::PathBuf,
 }
 
 enum WindDown {
@@ -211,16 +273,22 @@ enum WindDown {
 }
 
 impl Controller {
-    /// Follow the idle signal and the owner's energy rules: idle and allowed -> load the
-    /// model and serve; owner back -> optionally keep serving a while, stop taking new
-    /// requests, let running ones finish for a while, then unload; budget used up or
-    /// outside sharing hours -> finish running requests and unload.
+    /// Follow the idle signal, the sharing mode and the owner's energy rules. The model
+    /// is loaded while the machine is free (desktop idle, or a server) and it is wanted:
+    /// friends are allowed in (budgets, sharing hours) or one of our own machines is
+    /// using it, and in on_demand mode only while requests keep coming. Owner back ->
+    /// optionally keep serving a while, stop taking new requests, let running ones finish
+    /// for a while, then unload. Not wanted any more -> finish running requests, unload.
     pub async fn run(mut self, mut idle: watch::Receiver<bool>, shutdown: CancellationToken) {
+        use crate::config::ShareMode;
+        let mode = self.shared.mode();
         let mut serving = false;
-        let mut stay_off = false;
+        // on_demand: load once at start, to learn the models and check the privacy setup
+        // (friends see both while the model is unloaded).
+        let mut probe = mode == ShareMode::OnDemand;
         self.update_privacy();
         'outer: loop {
-            if stay_off {
+            if self.shared.stay_off.load(Ordering::SeqCst) {
                 // Stay off until ibd is restarted.
                 tokio::select! {
                     _ = shutdown.cancelled() => break 'outer,
@@ -230,6 +298,10 @@ impl Controller {
             let is_idle = *idle.borrow_and_update();
             self.shared.idle.store(is_idle, Ordering::SeqCst);
             let blocked = self.shared.policy_block();
+            let own = self.shared.demand(true);
+            let wanted = probe
+                || own
+                || (blocked.is_none() && (mode != ShareMode::OnDemand || self.shared.demand(false)));
             if serving {
                 if !is_idle {
                     match self.wind_down(Some(&mut idle), self.keep_serving, self.finish_running).await {
@@ -239,21 +311,31 @@ impl Controller {
                             self.shared.set_status("waiting for idle");
                         }
                     }
-                } else if let Some(reason) = blocked {
+                } else if !wanted && (self.shared.inflight() == 0 || blocked.is_some()) {
+                    // A budget or sharing hours ending cut friends' running requests (after
+                    // finish_running_s), as before; on_demand waits for them to finish.
+                    let reason = blocked.clone().unwrap_or_else(|| "unloaded: no requests for a while".into());
                     info!(%reason, "stopping sharing");
                     self.wind_down(None, Duration::ZERO, self.finish_running).await;
                     serving = false;
-                    self.shared.set_status(reason);
+                    self.shared.set_status(if mode == ShareMode::OnDemand && blocked.is_none() {
+                        "ready (loads the model when asked)".into()
+                    } else {
+                        reason
+                    });
+                    continue;
+                } else if let Some(reason) = &blocked {
+                    self.shared.set_status(format!("serving your own machines only ({reason})"));
+                } else {
+                    self.shared.set_status("serving");
                 }
-            } else if is_idle {
+            } else if is_idle && wanted {
                 if let Some(t) = self.shared.debugger.recent().into_iter().max() {
                     // Friends won't send prompts for 30 days; don't load the model for nothing.
                     let until = chrono::DateTime::from_timestamp(t + 30 * 86400, 0)
                         .map(|d| d.with_timezone(&chrono::Local).format("%b %-d").to_string())
                         .unwrap_or_default();
                     self.shared.set_status(format!("not sharing until {until}: a debugger attached to the model"));
-                } else if let Some(reason) = blocked {
-                    self.shared.set_status(reason);
                 } else if let Some(max) = self.gpu_busy_max
                     && let Some(busy) = crate::idle::gpu_busy_percent()
                     && busy > max
@@ -273,15 +355,22 @@ impl Controller {
                                 let why = missing.join(", ");
                                 warn!(missing = %why, "not sharing: this machine doesn't pass every privacy check");
                                 self.shared.set_status(format!("not sharing: lacks {why}"));
-                                stay_off = true;
+                                self.shared.stay_off.store(true, Ordering::SeqCst);
                                 continue;
                             }
-                            *self.shared.models.lock().unwrap() = self.runtime.models().await;
+                            let models = self.runtime.models().await;
+                            // Remembered, so a request can name the model even before the
+                            // next load (on_demand, or while friends are kept out).
+                            if let Ok(j) = serde_json::to_vec(&models) {
+                                let _ = std::fs::write(&self.models_file, j);
+                            }
+                            *self.shared.models.lock().unwrap() = models;
                             *self.shared.cancel.lock().unwrap() = CancellationToken::new();
                             self.shared.loaded.store(true, Ordering::SeqCst);
                             self.set_available(true);
                             self.shared.set_status("serving");
                             serving = true;
+                            probe = false;
                             info!("available to friends");
                             continue;
                         }
@@ -291,16 +380,22 @@ impl Controller {
                         }
                     }
                 }
-            } else {
+            } else if !is_idle {
                 self.shared.set_status("waiting for idle");
+            } else if let Some(reason) = blocked {
+                self.shared.set_status(reason);
+            } else {
+                self.shared.set_status("ready (loads the model when asked)");
             }
-            // Re-check every 30 s: budgets fill up, sharing hours begin and end. While the
-            // model is loaded, check every 2 s that no debugger is attached to it.
+            // Re-check every 30 s (2 s while loaded): budgets fill up, sharing hours begin
+            // and end, on_demand unloads. While the model is loaded, check every 2 s that
+            // no debugger is attached to it. A request wanting the model wakes us at once.
             let wait = if serving { Duration::from_secs(2) } else { Duration::from_secs(30) };
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 tokio::select! {
                     r = idle.changed() => { if r.is_err() { break 'outer } break }
+                    _ = self.shared.wake.notified() => break,
                     _ = tokio::time::sleep(wait) => {}
                     _ = shutdown.cancelled() => break 'outer,
                 }
@@ -313,7 +408,14 @@ impl Controller {
                     self.shared.debugger.record();
                     self.shared.set_status("stopped: a debugger attached to the model (restart ibd to share again)");
                     serving = false;
-                    stay_off = true;
+                    self.shared.stay_off.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if serving && !self.shared.demand(true) && self.shared.inflight() == 0
+                    && (self.shared.policy_block().is_some()
+                        || (mode == ShareMode::OnDemand && !self.shared.demand(false)))
+                {
+                    // Not wanted any more: re-evaluate now rather than in 30 s.
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -430,6 +532,8 @@ pub struct Handler {
     /// How to reach the runtime; None when this machine isn't shared.
     pub runtime: Option<crate::runtime::Link>,
     pub session_max: Duration,
+    /// How long a request waits for the model to load (on_demand).
+    pub load_wait: Duration,
     pub presence: crate::presence::PresenceBook,
     /// The requester side's dial backoff; a friend who contacts us is clearly online.
     pub backoff: crate::client::Backoff,
@@ -527,7 +631,25 @@ impl Handler {
         };
         let _guard = InflightGuard::new(self.shared.clone(), who.key.clone());
         // Checked after counting ourselves in, so a drain can't miss this request.
-        if !self.shared.available() {
+        // Friends are kept out while a budget or sharing hours say so; our own machines aren't.
+        if !who.own && self.shared.policy_block().is_some() {
+            return reply(&mut send, 503, "not_available").await;
+        }
+        if self.shared.available() {
+            self.shared.note_demand(who.own);
+        } else if self.shared.loads_on_request(who.own) {
+            // Load the model for this request (on_demand, or our own machine while friends
+            // are kept out), and wait for it.
+            info!(friend = %who.name, "loading the model for a request");
+            self.shared.note_demand(who.own);
+            let deadline = Instant::now() + self.load_wait;
+            while !self.shared.available() {
+                if Instant::now() >= deadline || self.shared.stay_off.load(Ordering::SeqCst) {
+                    return reply(&mut send, 503, "not_available").await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        } else {
             return reply(&mut send, 503, "not_available").await;
         }
         // The owner's daily allowance for this friend (none for our own machines).

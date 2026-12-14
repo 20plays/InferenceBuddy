@@ -350,19 +350,28 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let backoff: client::Backoff = Default::default();
 
     let runtime_key = cfg.owner.runtime.clone().filter(|_| cfg.owner.enabled);
+    let mut load_wait = Duration::from_secs(60);
     if let Some(rk) = runtime_key {
         let profile = cfg.runtime.get(&rk).with_context(|| format!("no [runtime.{rk}] in config"))?.clone();
         *shared.runtime_name.lock().unwrap() = Some(profile.name.clone().unwrap_or_else(|| rk.clone()));
         *shared.aliases.lock().unwrap() = profile.aliases.clone();
+        load_wait = Duration::from_secs(profile.ready_timeout_s + 30);
         let rt = runtime::Runtime::new(rk, profile);
         handler_runtime = Some(rt.link());
-        let (idle_rx, tx) = idle::spawn(if force_idle {
+        *shared.mode.lock().unwrap() = cfg.owner.mode;
+        *shared.unload_after.lock().unwrap() = Duration::from_secs(cfg.owner.unload_after_s);
+        // Servers (always, on_demand) don't watch a desktop: always "idle", no Wayland.
+        let (idle_rx, tx) = idle::spawn(if force_idle || cfg.owner.mode != config::ShareMode::Idle {
             idle::IdleSource::Forced
         } else {
             idle::IdleSource::Wayland(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
         })?;
         idle_test_tx = tx;
-        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, keep_serving: Duration::from_secs(cfg.owner.keep_serving_s),
+        let models_file = home.join(format!("models-{}.json", rt.key));
+        if let Some(m) = std::fs::read(&models_file).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()) {
+            *shared.models.lock().unwrap() = m;
+        }
+        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, models_file, keep_serving: Duration::from_secs(cfg.owner.keep_serving_s),
             finish_running: Duration::from_secs(cfg.owner.finish_running_s),
             gpu_busy_max: if force_idle { None } else { cfg.owner.gpu_busy_max },
         };
@@ -380,6 +389,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
                 friends: friends.clone(),
                 runtime: handler_runtime,
                 session_max: Duration::from_secs(cfg.owner.session_max_s),
+                load_wait,
                 presence: presence.clone(),
                 backoff: backoff.clone(),
             },

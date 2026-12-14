@@ -142,6 +142,10 @@ A person has one or more machines. The first machine creates a person key (`pers
 
 Invites (`ibd invite`, `ibd device link`, `ibd join`) are one-use codes valid for 24 hours. A code holds the person id, the inviting machine's id, a random 128-bit token and the expiry: 89 bytes, as 124 characters of base64url. Only the token's hash is stored. A join uses a separate iroh protocol, which a stranger can reach only while an invite is open; the main protocol still drops strangers before reading anything. An invite is used up before the reply is sent.
 
+### Servers
+
+`owner.mode`: `idle` (desktop), `always`, or `on_demand`. Servers skip idle detection (no Wayland needed). The controller keeps the model loaded while the machine is free and the model is wanted. It is wanted when friends are allowed in (budgets, hours) and the mode isn't on_demand, or when a request came in within `unload_after_s`. Requests from our own machines count even while friends are kept out. A request for an unloaded model wakes the controller and waits for the load (up to `ready_timeout_s` + 30 s). Presence says `loaded` and `on_demand` (will load for you), so requesters route there too, preferring loaded machines and their own. Model ids are remembered between runs (`models-<runtime>.json`).
+
 ## Presence
 
 Each daemon pushes a short status to every friend whenever it changes (loaded, serving, owner back, offline) and every minute; the reply carries the friend's status back. Requests go only to friends whose last report (under 150 s old) says they're available, so an offline friend never delays anything. A daemon sends "offline" as it shuts down. A friend that can't be reached is retried 5 s later, then 10, 20, … up to 5 minutes, and the first push waits (up to 10 s) until this machine reaches an iroh relay. Before, a failed first dial meant a 60 s backoff that the next one-minute push could fall inside, so two machines starting together could take two minutes to see each other.

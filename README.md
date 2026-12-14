@@ -40,6 +40,8 @@ Sam runs `ibd join <code> <what Sam calls you>` and you're friends, both ways. A
 
 Edit `~/.local/share/inferencebuddy/config.toml` (created on first run). To share your machine, add a `[runtime.<name>]` profile and set `owner.runtime`. Settings worth knowing:
 
+- `mode`: `idle` (default: a desktop, shared while nobody uses it), `always` (a server: the model is loaded at start and stays loaded), or `on_demand` (a server: the model loads when a request comes in, so the first one waits, and unloads after `unload_after_s` without requests, default 600). Servers don't need a desktop session. An on_demand machine loads once at start, to learn its model names and check its privacy setup, which friends see while it's unloaded.
+- Budgets and sharing hours only keep friends out: your own machines can still use the model, and load it if needed.
 - `idle_mode`: `input` (default: idle means no keyboard or mouse input) or `strict` (also wait until no app is keeping the screen awake; games and video do that, but so do some light background apps, so sharing may rarely start).
 - `gpu_busy_max`: don't load the model while the GPU is busier than this.
 - `session_max_s`: the longest one request may run.

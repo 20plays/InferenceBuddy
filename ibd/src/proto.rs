@@ -64,7 +64,14 @@ pub const PRESENCE_PATH: &str = "/ib/presence";
 /// What an owner tells friends about itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Info {
+    /// Taking requests right now.
     pub available: bool,
+    /// The model is loaded.
+    #[serde(default)]
+    pub loaded: bool,
+    /// Not loaded, but a request (from you) will load it; expect a wait.
+    #[serde(default)]
+    pub on_demand: bool,
     pub status: String,
     pub runtime: Option<String>,
     /// Model ids and aliases this machine serves while available.
