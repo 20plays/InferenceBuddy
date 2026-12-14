@@ -87,6 +87,8 @@ impl EnergyConfig {
 pub struct OwnerConfig {
     /// Share this machine with friends at all.
     pub enabled: bool,
+    /// Sharing with friends is paused (from the app). Your own machines still get in.
+    pub paused: bool,
     /// When to share: "idle" (default, a desktop: while nobody is using it), "always"
     /// (a server: load at start and keep the model loaded), or "on_demand" (a server: load
     /// when a request comes in, unload after `unload_after_s` without requests).
@@ -138,6 +140,7 @@ impl Default for OwnerConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            paused: false,
             mode: ShareMode::Idle,
             unload_after_s: 600,
             idle_after_s: 300,
@@ -276,6 +279,7 @@ pub const DEFAULT_CONFIG: &str = r#"# InferenceBuddy daemon config
 
 [owner]
 enabled = true
+# paused = false      # pause sharing with friends (the app's Pause button sets this)
 # mode = "idle"        # "idle": share while nobody uses this desktop (default)
 #                       # "always": a server that shares all the time, model kept loaded
 #                       # "on_demand": a server that loads the model when a request comes
@@ -372,6 +376,76 @@ pub fn load_config(home: &Path) -> Result<Config> {
     }
     let text = std::fs::read_to_string(&path)?;
     let cfg: Config = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    Ok(cfg)
+}
+
+/// The settings the app can change. Everything else stays in config.toml for hand editing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub mode: ShareMode,
+    pub paused: bool,
+    pub unload_after_s: u64,
+    pub price_per_kwh: Option<f64>,
+    pub currency: String,
+    pub daily_budget_kwh: Option<f64>,
+    pub weekly_budget_kwh: Option<f64>,
+    pub friend_daily_kwh: Option<f64>,
+    pub friend_daily_tokens: Option<u64>,
+}
+
+impl Settings {
+    pub fn of(c: &Config) -> Self {
+        let (o, e) = (&c.owner, &c.energy);
+        Self {
+            mode: o.mode,
+            paused: o.paused,
+            unload_after_s: o.unload_after_s,
+            price_per_kwh: e.price_per_kwh,
+            currency: e.currency.clone(),
+            daily_budget_kwh: e.daily_budget_kwh,
+            weekly_budget_kwh: e.weekly_budget_kwh,
+            friend_daily_kwh: e.friend_daily_kwh,
+            friend_daily_tokens: e.friend_daily_tokens,
+        }
+    }
+}
+
+/// Write the app's settings into config.toml, keeping the file's comments and everything
+/// else in it. Returns the new config; nothing is written if it wouldn't load.
+pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
+    use toml_edit::{DocumentMut, value};
+    let path = home.join("config.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_CONFIG.into());
+    let mut doc: DocumentMut = text.parse().with_context(|| format!("parse {}", path.display()))?;
+    let mode = match s.mode {
+        ShareMode::Idle => "idle",
+        ShareMode::Always => "always",
+        ShareMode::OnDemand => "on_demand",
+    };
+    doc["owner"]["mode"] = value(mode);
+    doc["owner"]["paused"] = value(s.paused);
+    doc["owner"]["unload_after_s"] = value(s.unload_after_s as i64);
+    fn opt<T: Into<toml_edit::Value>>(doc: &mut DocumentMut, key: &str, v: Option<T>) {
+        match v {
+            Some(v) => doc["energy"][key] = toml_edit::Item::Value(v.into()),
+            None => {
+                if let Some(t) = doc["energy"].as_table_like_mut() {
+                    t.remove(key);
+                }
+            }
+        }
+    }
+    opt(&mut doc, "price_per_kwh", s.price_per_kwh);
+    doc["energy"]["currency"] = value(s.currency.as_str());
+    opt(&mut doc, "daily_budget_kwh", s.daily_budget_kwh);
+    opt(&mut doc, "weekly_budget_kwh", s.weekly_budget_kwh);
+    opt(&mut doc, "friend_daily_kwh", s.friend_daily_kwh);
+    opt(&mut doc, "friend_daily_tokens", s.friend_daily_tokens.map(|t| t as i64));
+    let out = doc.to_string();
+    let cfg: Config = toml::from_str(&out).context("the new settings don't load")?;
+    let tmp = home.join("config.toml.new");
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, &path)?;
     Ok(cfg)
 }
 

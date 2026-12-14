@@ -349,6 +349,8 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let presence = presence::PresenceBook::new(snoops);
     let backoff: client::Backoff = Default::default();
 
+    shared.paused.store(cfg.owner.paused, std::sync::atomic::Ordering::SeqCst);
+    *shared.mode.lock().unwrap() = cfg.owner.mode;
     let runtime_key = cfg.owner.runtime.clone().filter(|_| cfg.owner.enabled);
     let mut load_wait = Duration::from_secs(60);
     if let Some(rk) = runtime_key {

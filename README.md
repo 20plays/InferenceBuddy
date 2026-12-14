@@ -26,6 +26,7 @@ Early development. The daemon (`ibd/`) has been tested as several instances on o
 - own machines: served without allowances, kept out of the sharing totals, and still served when the energy budget has run out for friends;
 - on_demand: loads at the first request (2 s with the fake server), unloads when quiet; always: loads at start;
 - a debugger on one of someone's machines blocks all their machines, even after they remove that machine;
+- the app window: every page against running daemons, plus pause/resume, invite and machine codes, and saving settings (in a virtual display);
 - RustingStrata with the real model inside the sandbox: loads, answers through a friend at the same speed as without ibd, saves its expert profile, and unloads cleanly.
 
 Not yet tested: real KDE idle detection and two separate PCs. See DESIGN.md.
@@ -61,6 +62,19 @@ systemctl --user daemon-reload && systemctl --user enable --now ibd
 ```
 
 On a server, also run `loginctl enable-linger` once, so the service runs without anyone logged in. Without a systemd user session, ibd can't keep the model out of swap and won't share (its status says so).
+
+## The app window
+
+```bash
+cargo install --path ibapp     # installs `inferencebuddy`
+cp contrib/inferencebuddy.desktop ~/.local/share/applications/
+```
+
+`inferencebuddy` opens a window on the ibd running on this machine: whether it's sharing (with a pause button), power and speed, who's using it now, friends and their machines, invites (make a code, or paste one you got), usage and kWh, your machines (add or remove one), and settings (mode, unload timer, electricity price, budgets, per-friend allowances). Closing the window doesn't stop ibd. Settings are saved into config.toml, keeping its comments; everything applies at once except the mode, which applies when ibd restarts. Sharing hours, per-friend overrides and runtime profiles are still edited in config.toml.
+
+Headless machines don't need the app: run ibd as a service and use the CLI over SSH (`ibd status`, `ibd join <code>`). A plain `cargo build` builds only ibd, so servers never pull in the GUI toolkit. Managing your other machines from the app is planned next.
+
+## Using it from other programs
 
 Point any OpenAI client at `http://127.0.0.1:11500/v1`. `GET /v1/models` lists models your available friends serve, and a request goes to a friend serving the model it names.
 

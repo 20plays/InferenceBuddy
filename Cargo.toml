@@ -1,3 +1,5 @@
 [workspace]
 resolver = "3"
-members = ["ibd"]
+members = ["ibd", "ibapp"]
+# Servers build only the daemon; the app is `cargo build -p ibapp`.
+default-members = ["ibd"]

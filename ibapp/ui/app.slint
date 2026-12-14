@@ -1,0 +1,506 @@
+import { Button, LineEdit, ComboBox, ScrollView, Palette, Switch } from "std-widgets.slint";
+
+export struct LiveUse { name: string, detail: string }
+export struct MachineRow {
+    person: string,      // empty on a person's second, third... machine
+    machine: string,
+    own: bool,
+    online: bool,
+    state: string,
+    models: string,
+    warning: string,
+    this-machine: bool,
+}
+export struct UsageRow { name: string, requests: string, tokens: string, speed: string, first: string, energy: string }
+
+component Label inherits Text {
+    color: Palette.foreground;
+    font-size: 13px;
+    vertical-alignment: center;
+}
+
+component Dim inherits Text {
+    color: Palette.foreground.with-alpha(0.62);
+    font-size: 12px;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+component Heading inherits Text {
+    color: Palette.foreground;
+    font-size: 20px;
+    font-weight: 600;
+}
+
+component Section inherits Text {
+    color: Palette.foreground;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+component Card inherits Rectangle {
+    background: Palette.alternate-background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Palette.border.with-alpha(0.5);
+}
+
+// One number with what it means, e.g. "71 tok/s" over "average speed".
+component Stat inherits Card {
+    in property <string> value;
+    in property <string> label;
+    in property <string> note;
+    min-width: 150px;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 2px;
+        Text { text: value; font-size: 22px; font-weight: 600; color: Palette.foreground; }
+        Label { text: label; }
+        Dim { text: note; }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 34px;
+    border-radius: 6px;
+    background: active ? Palette.accent-background.with-alpha(0.18) : touch.has-hover ? Palette.foreground.with-alpha(0.06) : transparent;
+    touch := TouchArea { clicked => { root.clicked(); } }
+    Text {
+        x: 12px;
+        text: root.text;
+        color: Palette.foreground;
+        font-size: 13px;
+        font-weight: active ? 600 : 400;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+}
+
+component Dot inherits Rectangle {
+    in property <bool> on;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: on ? #3ba55c : Palette.foreground.with-alpha(0.3);
+}
+
+component RowDot inherits VerticalLayout {
+    in property <bool> on;
+    alignment: center;
+    Dot { on: root.on; }
+}
+
+component Message inherits Dim {
+    in property <bool> bad;
+    color: bad ? #d9534f : Palette.foreground.with-alpha(0.75);
+}
+
+// A code to send to someone, with a copy button.
+component CodeBox inherits Card {
+    in property <string> code;
+    in property <string> hint;
+    callback copy(string);
+    in-out property <string> copied-text: "Copy";
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { text: code; read-only: true; font-size: 12px; }
+            Button {
+                text: copied-text;
+                clicked => { root.copy(code); copied-text = "Copied"; }
+            }
+        }
+        Dim { text: hint; }
+    }
+}
+
+component SettingRow inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 12px;
+    alignment: start;
+    Label { text: label; width: 300px; }
+    HorizontalLayout { width: 320px; @children }
+}
+
+component UsageTable inherits VerticalLayout {
+    in property <[UsageRow]> rows;
+    in property <string> empty;
+    spacing: 6px;
+    if rows.length == 0: Dim { text: empty; }
+    if rows.length > 0: HorizontalLayout {
+        spacing: 10px;
+        Dim { text: "Who"; width: 170px; }
+        Dim { text: "Replies"; width: 70px; }
+        Dim { text: "Tokens"; width: 90px; }
+        Dim { text: "Speed"; width: 80px; }
+        Dim { text: "1st token"; width: 80px; }
+        Dim { text: "Energy"; }
+    }
+    for r in rows: HorizontalLayout {
+        spacing: 10px;
+        Label { text: r.name; width: 170px; }
+        Label { text: r.requests; width: 70px; }
+        Label { text: r.tokens; width: 90px; }
+        Label { text: r.speed; width: 80px; }
+        Label { text: r.first; width: 80px; }
+        Label { text: r.energy; }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "InferenceBuddy";
+    preferred-width: 980px;
+    preferred-height: 660px;
+    min-width: 760px;
+    min-height: 520px;
+    background: Palette.background;
+
+    in-out property <int> page: 0;
+
+    // Connection to ibd.
+    in property <bool> connected;
+    in property <string> connect-hint;
+
+    // Overview.
+    in property <string> status-title;
+    in property <string> status-detail;
+    in property <bool> sharing-on;
+    in property <bool> paused;
+    in property <bool> can-share;
+    in property <string> power-now;
+    in property <string> power-note;
+    in property <string> speed;
+    in property <string> speed-note;
+    in property <string> first-token;
+    in property <string> today-energy;
+    in property <string> today-note;
+    in property <string> week-energy;
+    in property <string> week-note;
+    in property <string> privacy;
+    in property <bool> privacy-ok;
+    in property <[LiveUse]> live;
+
+    // People and machines.
+    in property <[MachineRow]> friends;
+    in property <[MachineRow]> machines;
+    in property <bool> first-machine;
+    in property <string> invite-code;
+    in property <string> link-code;
+    in property <string> people-message;
+    in property <bool> people-message-bad;
+    in property <string> machines-message;
+    in property <bool> machines-message-bad;
+
+    // Usage.
+    in property <[UsageRow]> served;
+    in property <[UsageRow]> used;
+    in property <string> usage-summary;
+
+    // Settings (text fields: empty = no limit).
+    in-out property <int> mode-index;
+    in-out property <string> unload-min;
+    in-out property <string> price;
+    in-out property <string> currency;
+    in-out property <string> daily-budget;
+    in-out property <string> weekly-budget;
+    in-out property <string> friend-kwh;
+    in-out property <string> friend-tokens;
+    in property <string> mode-note;
+    in property <string> settings-message;
+    in property <bool> settings-message-bad;
+
+    callback toggle-pause();
+    callback make-invite(string);
+    callback join(string, string);
+    callback remove-friend(string);
+    callback make-link();
+    callback remove-machine(string);
+    callback save-settings();
+    callback reload-settings();
+    callback copy(string);
+
+    HorizontalLayout {
+        // Sidebar.
+        Rectangle {
+            width: 190px;
+            background: Palette.alternate-background;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                alignment: start;
+                Text {
+                    text: "InferenceBuddy";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                }
+                HorizontalLayout {
+                    padding-bottom: 14px;
+                    spacing: 6px;
+                    alignment: start;
+                    RowDot { on: connected && sharing-on; }
+                    Dim { text: !connected ? "ibd not running" : paused ? "Paused" : sharing-on ? "Sharing" : "Not sharing now"; }
+                }
+                NavItem { text: "Overview"; active: page == 0; clicked => { page = 0; } }
+                NavItem { text: "Friends"; active: page == 1; clicked => { page = 1; } }
+                NavItem { text: "Usage"; active: page == 2; clicked => { page = 2; } }
+                NavItem { text: "Your machines"; active: page == 3; clicked => { page = 3; } }
+                NavItem { text: "Settings"; active: page == 4; clicked => { page = 4; reload-settings(); } }
+            }
+        }
+
+        // Content.
+        if !connected: VerticalLayout {
+            padding: 32px;
+            spacing: 10px;
+            alignment: start;
+            Heading { text: "ibd isn't running"; }
+            Dim { text: "The app shows and controls the ibd service on this machine. Start it, and this window connects by itself:"; }
+            Card {
+                height: 44px;
+                Text {
+                    x: 12px;
+                    text: connect-hint;
+                    font-family: "monospace";
+                    font-size: 13px;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                    height: parent.height;
+                }
+            }
+        }
+
+        if connected && page == 0: ScrollView {
+            VerticalLayout {
+                padding: 28px;
+                spacing: 18px;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: 16px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Heading { text: status-title; }
+                        Dim { text: status-detail; }
+                    }
+                    if can-share: VerticalLayout {
+                        alignment: start;
+                        horizontal-stretch: 0;
+                        Button {
+                        horizontal-stretch: 0;
+                        text: paused ? "Resume sharing" : "Pause sharing";
+                        primary: paused;
+                        clicked => { toggle-pause(); }
+                    }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Stat { value: power-now; label: "friends' power draw now"; note: power-note; }
+                    Stat { value: speed; label: "average speed"; note: speed-note; }
+                    Stat { value: first-token; label: "average time to first token"; }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Stat { value: today-energy; label: "shared today"; note: today-note; }
+                    Stat { value: week-energy; label: "shared in the last 7 days"; note: week-note; }
+                }
+                Section { text: "Using your machine now"; }
+                if live.length == 0: Dim { text: "Nobody right now."; }
+                for u in live: HorizontalLayout {
+                    spacing: 12px;
+                    Label { text: u.name; width: 180px; }
+                    Dim { text: u.detail; }
+                }
+                Section { text: "Privacy setup"; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    RowDot { on: privacy-ok; }
+                    Dim { text: privacy; }
+                }
+            }
+        }
+
+        if connected && page == 1: ScrollView {
+            VerticalLayout {
+                padding: 28px;
+                spacing: 14px;
+                alignment: start;
+                Heading { text: "Friends"; }
+                Card {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        Section { text: "Invite a friend"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            invite-name := LineEdit { placeholder-text: "What you'll call them"; }
+                            Button {
+                                horizontal-stretch: 0;
+                                text: "Make invite code";
+                                enabled: invite-name.text != "";
+                                clicked => { make-invite(invite-name.text); }
+                            }
+                        }
+                        if invite-code != "": CodeBox {
+                            code: invite-code;
+                            hint: "Send this to them in any chat. It works once, for 24 hours, while ibd runs here. They paste it under \"Got a code?\" in their app, or run: ibd join <code> <your name>";
+                            copy(c) => { copy(c); }
+                        }
+                        Section { text: "Got a code?"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            join-code := LineEdit { placeholder-text: "Paste the code"; }
+                            join-name := LineEdit { placeholder-text: "What you'll call them"; width: 200px; }
+                            Button {
+                                horizontal-stretch: 0;
+                                text: "Join";
+                                enabled: join-code.text != "";
+                                clicked => { join(join-code.text, join-name.text); }
+                            }
+                        }
+                        if people-message != "": Message { text: people-message; bad: people-message-bad; }
+                    }
+                }
+                if friends.length == 0: Dim { text: "No friends yet. Invite someone above."; }
+                for f in friends: VerticalLayout {
+                    spacing: 4px;
+                    if f.person != "": HorizontalLayout {
+                        padding-top: 8px;
+                        spacing: 8px;
+                        Section { text: f.person; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            horizontal-stretch: 0;
+                            text: "Remove";
+                            clicked => { remove-friend(f.person); }
+                        }
+                    }
+                    if f.warning != "": Message { text: f.warning; bad: true; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        padding-left: 4px;
+                        RowDot { on: f.online; }
+                        Label { text: f.machine; width: 150px; }
+                        Dim { text: f.state; width: 220px; }
+                        Dim { text: f.models; }
+                    }
+                }
+            }
+        }
+
+        if connected && page == 2: ScrollView {
+            VerticalLayout {
+                padding: 28px;
+                spacing: 12px;
+                alignment: start;
+                Heading { text: "Usage"; }
+                Dim { text: usage-summary; }
+                Section { text: "On your machine"; }
+                UsageTable { rows: served; empty: "Nobody has used your machine yet."; }
+                Section { text: "You on theirs"; }
+                UsageTable { rows: used; empty: "You haven't used anyone's machine yet."; }
+            }
+        }
+
+        if connected && page == 3: ScrollView {
+            VerticalLayout {
+                padding: 28px;
+                spacing: 14px;
+                alignment: start;
+                Heading { text: "Your machines"; }
+                Dim { text: "Your machines use each other freely: no allowances or budgets, and they're tried before friends' machines."; }
+                for m in machines: HorizontalLayout {
+                    spacing: 10px;
+                    RowDot { on: m.online; }
+                    Label { text: m.machine; width: 170px; }
+                    Dim { text: m.state; horizontal-stretch: 1; }
+                    if first-machine && !m.this-machine: Button {
+                        horizontal-stretch: 0;
+                        text: "Remove";
+                        clicked => { remove-machine(m.machine); }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        Section { text: "Add a machine"; }
+                        if first-machine: HorizontalLayout { alignment: start; Button {
+                            text: "Make a code for a new machine";
+                            clicked => { make-link(); }
+                        } }
+                        if !first-machine: Dim { text: "Add machines from your first machine: it holds the key that signs your list of machines."; }
+                        if link-code != "": CodeBox {
+                            code: link-code;
+                            hint: "On the new machine, start ibd and run: ibd join <code>   (works once, for 24 hours). Keep it private: it makes a machine yours.";
+                            copy(c) => { copy(c); }
+                        }
+                        if machines-message != "": Message { text: machines-message; bad: machines-message-bad; }
+                    }
+                }
+            }
+        }
+
+        if connected && page == 4: ScrollView {
+            VerticalLayout {
+                padding: 28px;
+                spacing: 12px;
+                alignment: start;
+                Heading { text: "Settings"; }
+                Section { text: "When to share"; }
+                SettingRow {
+                    label: "Mode";
+                    ComboBox {
+                        model: ["While I'm away (desktop)", "Always (server)", "When asked (server)"];
+                        current-index <=> mode-index;
+                    }
+                }
+                if mode-note != "": Message { text: mode-note; bad: false; }
+                if mode-index == 2: SettingRow {
+                    label: "Unload after (minutes without requests)";
+                    LineEdit { text <=> unload-min; input-type: decimal; }
+                }
+                Section { text: "Electricity"; }
+                SettingRow {
+                    label: "Price per kWh";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { text <=> currency; width: 60px; }
+                        LineEdit { text <=> price; input-type: decimal; placeholder-text: "not set"; }
+                    }
+                }
+                SettingRow {
+                    label: "Daily budget (kWh)";
+                    LineEdit { text <=> daily-budget; input-type: decimal; placeholder-text: "no limit"; }
+                }
+                SettingRow {
+                    label: "Weekly budget (kWh)";
+                    LineEdit { text <=> weekly-budget; input-type: decimal; placeholder-text: "no limit"; }
+                }
+                Section { text: "Each friend, per day"; }
+                SettingRow {
+                    label: "Energy (kWh)";
+                    LineEdit { text <=> friend-kwh; input-type: decimal; placeholder-text: "no limit"; }
+                }
+                SettingRow {
+                    label: "Tokens";
+                    LineEdit { text <=> friend-tokens; input-type: number; placeholder-text: "no limit"; }
+                }
+                Dim { text: "Budgets and allowances only keep friends out; your own machines can always use this one. Sharing hours and per-friend limits are in config.toml."; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Button { text: "Save"; primary: true; clicked => { save-settings(); } }
+                    if settings-message != "": Message { text: settings-message; bad: settings-message-bad; }
+                }
+            }
+        }
+    }
+}
+

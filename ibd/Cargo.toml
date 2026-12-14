@@ -26,6 +26,7 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 toml = "1.2.3"
+toml_edit = "0.25"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wayland-client = "0.31.15"

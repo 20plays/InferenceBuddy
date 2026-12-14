@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=InferenceBuddy
+Comment=Share your idle AI machine with friends
+Exec=inferencebuddy
+Icon=network-workgroup
+Categories=Network;Utility;

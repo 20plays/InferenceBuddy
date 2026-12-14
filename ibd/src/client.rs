@@ -53,14 +53,121 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/usage", get(usage_view))
         .route("/ib/join", axum::routing::post(join))
         .route("/ib/device/remove", axum::routing::post(device_remove))
+        .route("/ib/device/link", axum::routing::post(device_link))
+        .route("/ib/invite", axum::routing::post(invite))
+        .route("/ib/friend/remove", axum::routing::post(friend_remove))
+        .route("/ib/settings", get(settings_get).post(settings_set))
         .route("/ib/test/idle/{state}", axum::routing::post(set_idle))
         .route("/v1/models", get(models))
         .fallback(forward)
+        .layer(axum::middleware::from_fn(local_only))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!("OpenAI-compatible endpoint on http://{listen}/v1");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// The /ib/ control routes are for the app and the CLI on this machine only: refuse
+/// requests that name another host (DNS rebinding) or come from a web page.
+async fn local_only(req: Request, next: axum::middleware::Next) -> Response {
+    if req.uri().path().starts_with("/ib/") {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let host = host.rsplit_once(':').map_or(host, |(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host });
+        let local = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+        if !local || req.headers().contains_key(header::ORIGIN) {
+            return err(StatusCode::FORBIDDEN, "only programs on this machine may use /ib/");
+        }
+    }
+    next.run(req).await
+}
+
+#[derive(serde::Deserialize)]
+struct InviteBody {
+    name: String,
+}
+
+/// POST /ib/invite: a one-use code for a new friend (as `ibd invite`).
+async fn invite(State(s): State<ClientState>, Json(b): Json<InviteBody>) -> Response {
+    let name = b.name.trim();
+    if name.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "give the friend a name");
+    }
+    let me = s.friends.me();
+    let r = me.person.parse().map_err(anyhow::Error::from).and_then(|p| {
+        crate::invite::create(&s.home, crate::invite::Kind::Friend, name, p, s.endpoint.id())
+    });
+    match r {
+        Ok(code) => Json(serde_json::json!({"code": code})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+/// POST /ib/device/link: a one-use code that makes another machine ours (first machine only).
+async fn device_link(State(s): State<ClientState>) -> Response {
+    if crate::identity::person_key(&s.home).is_none() {
+        return err(StatusCode::BAD_REQUEST, "only your first machine can add machines");
+    }
+    let me = s.friends.me();
+    let r = me.person.parse().map_err(anyhow::Error::from).and_then(|p| {
+        crate::invite::create(&s.home, crate::invite::Kind::Device, "", p, s.endpoint.id())
+    });
+    match r {
+        Ok(code) => Json(serde_json::json!({"code": code})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+/// POST /ib/friend/remove: as `ibd friend remove` (the friend list file is watched).
+async fn friend_remove(State(s): State<ClientState>, Json(b): Json<NameBody>) -> Response {
+    let r = (|| -> Result<()> {
+        let mut friends = crate::config::load_friends(&s.home)?;
+        let Some(f) = friends.friends.iter_mut().find(|f| f.name == b.name && !f.removed) else {
+            bail!("no friend named {}", b.name);
+        };
+        f.removed = true;
+        f.updated = crate::history::now();
+        crate::config::save_friends(&s.home, &friends)
+    })();
+    match r {
+        Ok(()) => Json(serde_json::json!({"message": format!("removed {}", b.name)})).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+fn settings_json(s: &ClientState, cfg: &crate::config::Config) -> serde_json::Value {
+    serde_json::json!({
+        "settings": crate::config::Settings::of(cfg),
+        // The mode in use; a different one in the file applies when ibd restarts.
+        "running_mode": s.owner.mode(),
+        "sharing": cfg.owner.enabled && cfg.owner.runtime.is_some(),
+        "first_machine": crate::identity::person_key(&s.home).is_some(),
+    })
+}
+
+/// GET /ib/settings: what the app can change.
+async fn settings_get(State(s): State<ClientState>) -> Response {
+    match crate::config::load_config(&s.home) {
+        Ok(cfg) => Json(settings_json(&s, &cfg)).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+/// POST /ib/settings: save to config.toml and apply what can be applied now.
+async fn settings_set(State(s): State<ClientState>, Json(b): Json<crate::config::Settings>) -> Response {
+    match crate::config::save_settings(&s.home, &b) {
+        Ok(cfg) => {
+            s.owner.apply_settings(&cfg);
+            info!(paused = cfg.owner.paused, "settings changed from the app");
+            Json(settings_json(&s, &cfg)).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
 }
 
 async fn status(State(s): State<ClientState>) -> impl IntoResponse {
@@ -114,13 +221,8 @@ async fn join(State(s): State<ClientState>, Json(b): Json<JoinBody>) -> Response
     }
 }
 
-#[derive(serde::Deserialize)]
-struct DeviceBody {
-    name: String,
-}
-
 /// POST /ib/device/remove: take one of our machines off our list (first machine only).
-async fn device_remove(State(s): State<ClientState>, Json(b): Json<DeviceBody>) -> Response {
+async fn device_remove(State(s): State<ClientState>, Json(b): Json<NameBody>) -> Response {
     let r = (|| -> Result<String> {
         let key = crate::identity::person_key(&s.home).ok_or_else(|| anyhow!("only your first machine can remove machines"))?;
         let me = s.friends.me();
@@ -373,7 +475,7 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
     }
     let mut summary = s.owner.ledger.summary(&me);
     summary.used.energy_wh = used_wh;
-    let e = &s.owner.energy;
+    let e = s.owner.energy();
     let today = s.owner.meter.today();
     Json(serde_json::json!({
         "served": rows(s.owner.ledger.served()),

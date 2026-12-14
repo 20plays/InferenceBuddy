@@ -29,7 +29,7 @@ Later, for a public network: community-run coordinators for public pools, and po
 ## Components
 
 1. **`ibd` daemon**: a Rust systemd user service. It runs whether or not the window is open. It handles idle detection, runtime start/stop, iroh networking, history, limits and the privacy checks.
-2. **Desktop app**: a native GUI built with **Slint** (pure Rust, no Qt build step). It talks to the daemon over a local socket (D-Bus or a Unix socket).
+2. **Desktop app** (`ibapp/`, binary `inferencebuddy`): a native GUI built with **Slint** (winit + femtovg, no Qt). It is only a window on the daemon: it polls ibd's local `/ib/` HTTP routes every 2 s and calls them for actions (`/ib/settings`, `/ib/invite`, `/ib/join`, `/ib/device/link`, `/ib/device/remove`, `/ib/friend/remove`). ibd refuses `/ib/` requests whose Host isn't local or that carry an Origin (web pages, DNS rebinding). Headless machines run ibd alone and are managed with the CLI; the app showing and configuring your other machines over the own-machine link is the next step, then a tray icon.
 3. **`ib-coordinator`** (optional): a small directory service for pools and presence. Anyone can host one.
 4. **Client side**: the same daemon also acts as the requester. It exposes a local OpenAI-compatible endpoint (e.g. `127.0.0.1:11500/v1`), so any existing tool can send work to the pool.
 
@@ -167,6 +167,8 @@ Live watts per friend: the GPU's draw above the baseline plus `extra_watts`, spl
 ## Decided
 
 - **GUI toolkit: Slint** (2026-12-13). The owner preferred how it looks over Kirigami.
+- **Headless machines** (2026-12-14): no GUI on them. The app runs on desktops; servers are managed with the CLI, and later from the desktop app over the own-machine link. No web UI (a second interface and a listening port to protect).
+- **App settings apply live** except the mode (it decides how idleness is watched), which applies at restart; the app says so. Pausing is its own flag (`owner.paused`), separate from the debugger lockout, which only a restart clears.
 
 ## Open questions
 

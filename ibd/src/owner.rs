@@ -41,7 +41,10 @@ pub struct OwnerShared {
     pub schedule: crate::schedule::Schedule,
     pub ledger: Arc<crate::usage::Ledger>,
     pub meter: Arc<crate::energy::Meter>,
-    pub energy: crate::config::EnergyConfig,
+    /// Energy rules; the app can change them while ibd runs.
+    energy: std::sync::RwLock<crate::config::EnergyConfig>,
+    /// The owner paused sharing with friends (owner.paused; own machines still get in).
+    pub paused: AtomicBool,
     /// When sharing is allowed (energy.hours); empty = any time.
     pub hours: crate::schedule::Schedule,
     /// The model is loaded (energy is being counted).
@@ -96,7 +99,8 @@ impl OwnerShared {
             schedule,
             ledger,
             meter,
-            energy,
+            energy: std::sync::RwLock::new(energy),
+            paused: AtomicBool::new(false),
             hours,
             loaded: AtomicBool::new(false),
             changes: watch::channel(0).0,
@@ -115,7 +119,10 @@ impl OwnerShared {
 
     /// Why the owner's energy rules don't allow sharing right now, if they don't.
     pub fn policy_block(&self) -> Option<String> {
-        let e = &self.energy;
+        if self.paused.load(Ordering::SeqCst) {
+            return Some("paused by you".into());
+        }
+        let e = self.energy();
         let t = crate::history::now();
         if !self.hours.is_empty() && self.hours.spans(t, t + 1).is_empty() {
             return Some("outside sharing hours".into());
@@ -136,7 +143,24 @@ impl OwnerShared {
         self.available.load(Ordering::SeqCst)
     }
 
-    fn mode(&self) -> crate::config::ShareMode {
+    pub fn energy(&self) -> crate::config::EnergyConfig {
+        self.energy.read().unwrap().clone()
+    }
+
+    /// Apply changed settings from the app: energy rules, pause, unload timer. The
+    /// sharing mode needs a restart (it decides how idleness is watched).
+    pub fn apply_settings(&self, cfg: &crate::config::Config) {
+        let mut e = cfg.energy.clone();
+        // Sharing hours aren't edited from the app; keep the ones ibd started with.
+        e.hours = self.energy.read().unwrap().hours.clone();
+        *self.energy.write().unwrap() = e;
+        self.paused.store(cfg.owner.paused, Ordering::SeqCst);
+        *self.unload_after.lock().unwrap() = Duration::from_secs(cfg.owner.unload_after_s);
+        self.wake.notify_one();
+        self.changes.send_modify(|n| *n += 1);
+    }
+
+    pub fn mode(&self) -> crate::config::ShareMode {
         *self.mode.lock().unwrap()
     }
 
@@ -659,7 +683,7 @@ impl Handler {
             return reply(&mut send, 503, "not_available").await;
         }
         // The owner's daily allowance for this friend (none for our own machines).
-        let (cap_kwh, cap_tokens) = self.shared.energy.caps_for(&who.name);
+        let (cap_kwh, cap_tokens) = self.shared.energy().caps_for(&who.name);
         let today = self.shared.meter.today();
         let id = &who.key;
         if !who.own

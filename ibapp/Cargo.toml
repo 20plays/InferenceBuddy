@@ -1,0 +1,21 @@
+[package]
+name = "ibapp"
+version = "0.1.0"
+edition = "2024"
+description = "InferenceBuddy app window: shows and controls the ibd running on this machine"
+
+[[bin]]
+name = "inferencebuddy"
+path = "src/main.rs"
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
+serde_json = "1"
+toml = "1"
+dirs = "7"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+png = "0.18"
+
+[build-dependencies]
+slint-build = "1.19"
