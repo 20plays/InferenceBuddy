@@ -195,7 +195,8 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
             idle::IdleSource::Wayland(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
         })?;
         idle_test_tx = tx;
-        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, grace: Duration::from_secs(cfg.owner.grace_s),
+        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, keep_serving: Duration::from_secs(cfg.owner.keep_serving_s),
+            finish_running: Duration::from_secs(cfg.owner.finish_running_s),
             gpu_busy_max: if force_idle { None } else { cfg.owner.gpu_busy_max },
         };
         controller_task = Some(tokio::spawn(ctl.run(idle_rx, shutdown.clone())));

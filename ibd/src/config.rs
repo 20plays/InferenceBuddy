@@ -31,14 +31,20 @@ pub struct OwnerConfig {
     pub enabled: bool,
     /// How long the desktop must be idle before the model is loaded.
     pub idle_after_s: u64,
-    /// When the owner comes back, how long running requests get to finish.
-    pub grace_s: u64,
+    /// When the owner comes back: keep accepting new requests for this long (0 = stop
+    /// taking new requests right away). Coming back to idle in the meantime cancels the stop.
+    pub keep_serving_s: u64,
+    /// After that, how long requests already running may continue before they are cut and
+    /// the model is unloaded. Set it to session_max_s to always let them finish.
+    #[serde(alias = "grace_s")]
+    pub finish_running_s: u64,
     /// Hard cap on one request's duration (the first, simplest energy limit).
     pub session_max_s: u64,
     /// Which `[runtime.<name>]` profile to serve.
     pub runtime: Option<String>,
-    /// "strict": respect every keep-awake request (games, video, apps).
-    /// "input": idle means no keyboard/mouse input, whatever apps ask for.
+    /// "input" (default): idle means no keyboard or mouse input.
+    /// "strict": also wait until no app is keeping the screen awake (games, video, but also
+    /// some light background apps), so sharing may rarely start.
     pub idle_mode: IdleMode,
     /// Don't load the model while the GPU is busier than this (percent). None = no check.
     pub gpu_busy_max: Option<u8>,
@@ -51,8 +57,8 @@ pub struct OwnerConfig {
 #[serde(rename_all = "lowercase")]
 pub enum IdleMode {
     #[default]
-    Strict,
     Input,
+    Strict,
 }
 
 impl Default for OwnerConfig {
@@ -60,10 +66,11 @@ impl Default for OwnerConfig {
         Self {
             enabled: true,
             idle_after_s: 300,
-            grace_s: 10,
+            keep_serving_s: 0,
+            finish_running_s: 10,
             session_max_s: 600,
             runtime: None,
-            idle_mode: IdleMode::Strict,
+            idle_mode: IdleMode::Input,
             gpu_busy_max: Some(30),
             schedule: Vec::new(),
         }
@@ -157,11 +164,19 @@ pub const DEFAULT_CONFIG: &str = r#"# InferenceBuddy daemon config
 [owner]
 enabled = true
 idle_after_s = 300     # desktop idle this long -> load the model
-grace_s = 10           # owner came back -> running requests get this long
 session_max_s = 600    # one request may run at most this long
-idle_mode = "strict"   # "strict": games/video/apps keeping the screen awake block sharing
-                       # "input": only keyboard and mouse count
 gpu_busy_max = 30      # don't load the model while the GPU is busier than this (%)
+
+# What counts as idle:
+#   "input"  (default) no keyboard or mouse input for idle_after_s.
+#   "strict" also wait until no app is keeping the screen awake. Games and video do that,
+#            but so do some light background apps, so sharing may rarely start.
+idle_mode = "input"
+
+# When you come back:
+keep_serving_s = 0       # keep taking new requests this long (e.g. 600 if you don't mind)
+finish_running_s = 10    # then let running requests continue this long before cutting them
+                         # and unloading the model (set to session_max_s to always finish)
 # runtime = "rusting"  # which [runtime.*] profile to serve
 
 # When you expect this machine to be free. Friends see it next to the real history.

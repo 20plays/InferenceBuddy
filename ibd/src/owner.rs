@@ -108,13 +108,21 @@ impl OwnerShared {
 pub struct Controller {
     pub shared: Arc<OwnerShared>,
     pub runtime: Runtime,
-    pub grace: Duration,
+    pub keep_serving: Duration,
+    pub finish_running: Duration,
     pub gpu_busy_max: Option<u8>,
+}
+
+enum WindDown {
+    /// The owner went idle again before the model was unloaded: keep serving.
+    Resumed,
+    Stopped,
 }
 
 impl Controller {
     /// Follow the idle signal: idle -> start runtime and accept requests;
-    /// owner back -> stop accepting, give running requests `grace`, then stop the runtime.
+    /// owner back -> optionally keep serving a while, stop taking new requests, let running
+    /// ones finish for a while, then unload the model.
     pub async fn run(mut self, mut idle: watch::Receiver<bool>, shutdown: CancellationToken) {
         let mut serving = false;
         loop {
@@ -139,8 +147,7 @@ impl Controller {
                     Ok(()) => {
                         *self.shared.models.lock().unwrap() = self.runtime.models().await;
                         *self.shared.cancel.lock().unwrap() = CancellationToken::new();
-                        self.shared.available.store(true, Ordering::SeqCst);
-                        self.shared.history.set_available(true);
+                        self.set_available(true);
                         self.shared.set_status("serving");
                         serving = true;
                         info!("available to friends");
@@ -158,9 +165,13 @@ impl Controller {
                     }
                 }
             } else if !is_idle && serving {
-                self.drain_and_stop().await;
-                serving = false;
-                self.shared.set_status("waiting for idle");
+                match self.wind_down(Some(&mut idle)).await {
+                    WindDown::Resumed => continue,
+                    WindDown::Stopped => {
+                        serving = false;
+                        self.shared.set_status("waiting for idle");
+                    }
+                }
             }
             tokio::select! {
                 r = idle.changed() => if r.is_err() { break },
@@ -168,26 +179,70 @@ impl Controller {
             }
         }
         if serving {
-            self.drain_and_stop().await;
+            self.wind_down(None).await;
         }
     }
 
-    async fn drain_and_stop(&mut self) {
-        self.shared.available.store(false, Ordering::SeqCst);
-        self.shared.history.set_available(false);
-        self.shared.set_status("owner back, finishing requests");
-        let deadline = Instant::now() + self.grace;
+    fn set_available(&self, on: bool) {
+        self.shared.available.store(on, Ordering::SeqCst);
+        self.shared.history.set_available(on);
+    }
+
+    /// The owner came back (`idle` is Some) or the daemon is shutting down (None).
+    async fn wind_down(&mut self, mut idle: Option<&mut watch::Receiver<bool>>) -> WindDown {
+        let went_idle = |rx: &mut watch::Receiver<bool>| *rx.borrow_and_update();
+
+        // Phase 1: keep taking new requests for a while, if the owner allows it.
+        if let Some(rx) = idle.as_deref_mut()
+            && !self.keep_serving.is_zero()
+        {
+            self.shared.set_status(format!("owner back, still serving for {}s", self.keep_serving.as_secs()));
+            let deadline = tokio::time::sleep(self.keep_serving);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    r = rx.changed() => {
+                        if r.is_ok() && went_idle(rx) {
+                            self.shared.set_status("serving");
+                            info!("idle again, still available");
+                            return WindDown::Resumed;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: no new requests; running ones get finish_running to complete.
+        self.set_available(false);
+        let deadline = Instant::now() + if idle.is_some() { self.finish_running } else { Duration::from_secs(3) };
         while self.shared.inflight() > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.shared.set_status(format!("owner back, finishing {} request(s)", self.shared.inflight()));
+            if let Some(rx) = idle.as_deref_mut() {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    r = rx.changed() => if r.is_ok() && went_idle(rx) {
+                        self.set_available(true);
+                        self.shared.set_status("serving");
+                        info!("idle again, still available");
+                        return WindDown::Resumed;
+                    }
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         }
         let cut = self.shared.inflight();
         if cut > 0 {
-            info!(requests = cut, "grace period over, ending running requests");
+            info!(requests = cut, "time is up, ending running requests");
         }
+
+        // Phase 3: cut what's left and unload the model (frees its VRAM and RAM).
         self.shared.cancel.lock().unwrap().cancel();
         self.shared.set_status("unloading model");
         self.runtime.stop().await;
         info!("no longer available");
+        WindDown::Stopped
     }
 }
 
