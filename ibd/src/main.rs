@@ -3,6 +3,7 @@ mod config;
 mod friends;
 mod history;
 mod schedule;
+mod usage;
 mod identity;
 mod idle;
 mod owner;
@@ -178,7 +179,8 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         });
     }
     let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
-    let shared = owner::OwnerShared::new(history.clone(), sched);
+    let ledger = Arc::new(usage::Ledger::open(home));
+    let shared = owner::OwnerShared::new(history.clone(), sched, ledger);
     let shutdown = CancellationToken::new();
     let router = Router::builder(endpoint.clone());
     let mut controller_task = None;

@@ -80,6 +80,10 @@ pub struct Info {
     pub recent_available: Vec<crate::history::Span>,
     #[serde(default)]
     pub stats: Option<Stats>,
+    /// This person's own token totals: what friends ran on their machine, and what they
+    /// ran on friends' machines.
+    #[serde(default)]
+    pub usage: Option<crate::usage::Summary>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

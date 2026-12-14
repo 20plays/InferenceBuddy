@@ -18,6 +18,7 @@ use axum::{
     routing::get,
 };
 use iroh::{Endpoint, EndpointId, endpoint::Connection};
+use futures_util::StreamExt;
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
@@ -246,11 +247,24 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 let mut resp = Response::builder()
                     .status(StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY))
                     .header("x-inferencebuddy-friend", &friend.name);
+                // Count our own usage as the response streams to the caller. The guard
+                // records it when the stream ends, including if the caller hangs up.
+                let guard = UsageGuard {
+                    counter: Some(crate::usage::Counter::new(rh.content_type.as_deref(), body.len())),
+                    ledger: s.owner.ledger.clone(),
+                    friend: *id,
+                };
                 if let Some(ct) = rh.content_type {
                     resp = resp.header(header::CONTENT_TYPE, ct);
                 }
+                let counted = ReaderStream::new(recv).scan(guard, |g, chunk| {
+                    if let (Ok(bytes), Some(c)) = (&chunk, g.counter.as_mut()) {
+                        c.feed(bytes);
+                    }
+                    std::future::ready(Some(chunk))
+                });
                 return resp
-                    .body(Body::from_stream(ReaderStream::new(recv)))
+                    .body(Body::from_stream(counted))
                     .unwrap_or_else(|_| err(StatusCode::BAD_GATEWAY, "bad response"));
             }
             Err(e) => {
@@ -266,6 +280,20 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
 const DIAL_TIMEOUT: Duration = Duration::from_secs(6);
 const BACKOFF_MIN: Duration = Duration::from_secs(60);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+struct UsageGuard {
+    counter: Option<crate::usage::Counter>,
+    ledger: Arc<crate::usage::Ledger>,
+    friend: EndpointId,
+}
+
+impl Drop for UsageGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.counter.take() {
+            self.ledger.add_used(&self.friend, c.finish());
+        }
+    }
+}
 
 async fn connection(s: &ClientState, id: EndpointId) -> Result<Connection> {
     if let Some((until, _)) = s.backoff.lock().unwrap().get(&id)

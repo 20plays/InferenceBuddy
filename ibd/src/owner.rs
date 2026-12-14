@@ -37,12 +37,17 @@ pub struct OwnerShared {
     pub aliases: Mutex<Vec<String>>,
     pub history: Arc<crate::history::History>,
     pub schedule: crate::schedule::Schedule,
+    pub ledger: Arc<crate::usage::Ledger>,
     /// Bumped whenever the status changes, so presence can be pushed to friends.
     pub changes: watch::Sender<u64>,
 }
 
 impl OwnerShared {
-    pub fn new(history: Arc<crate::history::History>, schedule: crate::schedule::Schedule) -> Arc<Self> {
+    pub fn new(
+        history: Arc<crate::history::History>,
+        schedule: crate::schedule::Schedule,
+        ledger: Arc<crate::usage::Ledger>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             available: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
@@ -54,6 +59,7 @@ impl OwnerShared {
             aliases: Mutex::new(Vec::new()),
             history,
             schedule,
+            ledger,
             changes: watch::channel(0).0,
         })
     }
@@ -91,6 +97,7 @@ impl OwnerShared {
                     .then(|| overlap(&expected, &available) as f32 / expected_secs as f32),
                 history_days: (t - first) as f32 / 86400.0,
             }),
+            usage: Some(self.ledger.summary()),
         }
     }
 
@@ -355,6 +362,7 @@ impl Handler {
             v["model"] = real.into();
             body = serde_json::to_vec(&v)?;
         }
+        let req_len = body.len();
         let method: reqwest::Method = head.method.parse()?;
         let mut req = http.request(method, format!("{endpoint}{}", head.path)).body(body);
         if let Some(ct) = &head.content_type {
@@ -385,11 +393,17 @@ impl Handler {
         let rh = RespHead { status: resp.status().as_u16(), content_type, ib_error: None };
         proto::write_head(&mut send, &rh).await?;
 
+        let mut counter = crate::usage::Counter::new(rh.content_type.as_deref(), req_len);
         let mut stream = resp.bytes_stream();
         let outcome: Option<&str> = loop {
             tokio::select! {
                 chunk = stream.next() => match chunk {
-                    Some(Ok(bytes)) => send.write_all(&bytes).await?,
+                    Some(Ok(bytes)) => {
+                        counter.feed(&bytes);
+                        if send.write_all(&bytes).await.is_err() {
+                            break Some("requester_gone");
+                        }
+                    }
                     Some(Err(e)) => { warn!("runtime stream error: {e}"); break Some("runtime_error") }
                     None => break None,
                 },
@@ -399,8 +413,11 @@ impl Handler {
         };
         // Dropping the stream closes the HTTP connection to the runtime.
         drop(stream);
+        let tokens = counter.finish();
+        self.shared.ledger.add_served(&peer, tokens);
         match outcome {
             None => send.finish()?,
+            Some("requester_gone") => {}
             Some(reason) if is_sse => {
                 // Tell the requester why the stream ended, in a form OpenAI clients surface.
                 let msg = serde_json::json!({"error": {"message": cut_message(reason), "type": "inferencebuddy", "code": reason}});
@@ -414,6 +431,9 @@ impl Handler {
             friend = %who,
             status = rh.status,
             secs = started.elapsed().as_secs_f32(),
+            tokens_in = tokens.prompt,
+            tokens_out = tokens.completion,
+            estimated = tokens.estimated,
             "{outcome}"
         );
         Ok(())
