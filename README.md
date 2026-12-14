@@ -54,9 +54,9 @@ Point any OpenAI client at `http://127.0.0.1:11500/v1`. `GET /v1/models` lists m
 
 Each daemon tells its friends when its availability changes (and every minute), so requests only go to friends who said they're available.
 
-- `ibd status`: what your daemon is doing.
-- `ibd friends`: who's available now, how often they're available, how reliable their schedule is, and their token totals.
-- `ibd usage`: tokens and energy each friend used on your machine (with cost), what you used on theirs, today's energy against your budget, and your totals. Counts come from the model's own usage report when it gives one; otherwise they're estimated and marked `~`.
+- `ibd status`: what your daemon is doing; your machine's average speed (tok/s) and time to first token; the GPU's power draw now and how many watts each friend's running requests draw above your idle desktop. `--json` prints everything.
+- `ibd friends`: who's available now, how often they're available, how reliable their schedule is, their token totals, and their machine's speed and time to first token.
+- `ibd usage`: tokens and energy each friend used on your machine (with cost), average speed and time to first token per friend, what you used on theirs, today's energy against your budget, and your totals. Counts come from the model's own usage report when it gives one; otherwise they're estimated and marked `~`.
 
 ## Privacy
 

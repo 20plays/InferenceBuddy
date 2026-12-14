@@ -28,6 +28,8 @@ use crate::{
 pub struct OwnerShared {
     available: AtomicBool,
     inflight: AtomicUsize,
+    /// Running requests per friend, for each friend's live power draw.
+    inflight_by: Mutex<std::collections::HashMap<EndpointId, usize>>,
     cancel: Mutex<CancellationToken>,
     pub status: Mutex<String>,
     pub idle: AtomicBool,
@@ -67,6 +69,7 @@ impl OwnerShared {
         Ok(Arc::new(Self {
             available: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
+            inflight_by: Mutex::new(Default::default()),
             cancel: Mutex::new(CancellationToken::new()),
             status: Mutex::new("waiting for idle".into()),
             idle: AtomicBool::new(false),
@@ -111,6 +114,16 @@ impl OwnerShared {
     }
     pub fn inflight(&self) -> usize {
         self.inflight.load(Ordering::SeqCst)
+    }
+    /// Each friend with requests running now, and the watts charged to them right now
+    /// (the request draw split evenly between running requests, as energy is).
+    pub fn live_watts(&self) -> Vec<(EndpointId, usize, f64)> {
+        let by = self.inflight_by.lock().unwrap();
+        let total: usize = by.values().sum();
+        let w = self.meter.request_watts(total);
+        by.iter()
+            .map(|(id, n)| (*id, *n, if total > 0 { w * *n as f64 / total as f64 } else { 0.0 }))
+            .collect()
     }
     pub fn info(&self) -> proto::Info {
         let mut models = self.models.lock().unwrap().clone();
@@ -444,9 +457,23 @@ fn cut_message(reason: &str) -> &'static str {
     }
 }
 
-struct InflightGuard(Arc<OwnerShared>);
+struct InflightGuard(Arc<OwnerShared>, EndpointId);
+impl InflightGuard {
+    fn new(shared: Arc<OwnerShared>, peer: EndpointId) -> Self {
+        shared.inflight.fetch_add(1, Ordering::SeqCst);
+        *shared.inflight_by.lock().unwrap().entry(peer).or_default() += 1;
+        Self(shared, peer)
+    }
+}
 impl Drop for InflightGuard {
     fn drop(&mut self) {
+        let mut by = self.0.inflight_by.lock().unwrap();
+        if let Some(n) = by.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                by.remove(&self.1);
+            }
+        }
         self.0.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -484,8 +511,7 @@ impl Handler {
         let Some(link) = &self.runtime else {
             return reply(&mut send, 503, "not_available").await;
         };
-        self.shared.inflight.fetch_add(1, Ordering::SeqCst);
-        let _guard = InflightGuard(self.shared.clone());
+        let _guard = InflightGuard::new(self.shared.clone(), peer);
         // Checked after counting ourselves in, so a drain can't miss this request.
         if !self.shared.available() {
             return reply(&mut send, 503, "not_available").await;
@@ -567,9 +593,11 @@ impl Handler {
         };
         // Dropping the stream closes the HTTP connection to the runtime.
         drop(stream);
+        let (first, last) = counter.times();
         let tokens = counter.finish();
+        let timing = crate::usage::Counter::timing(started, first, last, tokens.completion);
         let wh = self.shared.meter.charge(&peer, energy_start, tokens.prompt + tokens.completion);
-        self.shared.ledger.add_served(&peer, tokens, wh);
+        self.shared.ledger.add_served(&peer, tokens, wh, timing);
         self.shared.changes.send_modify(|v| *v += 1);
         match outcome {
             None => send.finish()?,
@@ -591,6 +619,8 @@ impl Handler {
             tokens_out = tokens.completion,
             estimated = tokens.estimated,
             wh = format!("{wh:.3}"),
+            ttft = timing.map(|t| format!("{:.2}", t.ttft_secs)).unwrap_or_default(),
+            tok_s = timing.and_then(|t| t.decode).map(|(n, s)| format!("{:.1}", n as f64 / s)).unwrap_or_default(),
             "{outcome}"
         );
         Ok(())

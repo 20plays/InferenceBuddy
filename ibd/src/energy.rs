@@ -122,6 +122,16 @@ impl Meter {
         }
     }
 
+    /// Watts that `inflight` running requests draw right now: the GPU above the baseline
+    /// plus extra_watts, as `tick` counts it. 0 with nothing running.
+    pub fn request_watts(&self, inflight: usize) -> f64 {
+        if inflight == 0 {
+            return 0.0;
+        }
+        let Some(w) = gpu_watts() else { return 0.0 };
+        (w - self.state.lock().unwrap().baseline_w).max(0.0) + self.extra_watts
+    }
+
     pub fn share_index(&self) -> f64 {
         self.state.lock().unwrap().share_index
     }

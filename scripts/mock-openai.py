@@ -2,7 +2,8 @@
 """Tiny fake OpenAI-compatible server for testing ibd without loading a real model.
 
 Usage: mock-openai.py [port]   (or PORT env). Streams one word every DELAY seconds (default 0.2),
-WORDS words in total (default 10). Also accepts POST /v1/vram like RustingStrata.
+WORDS words in total (default 10), after FIRST_DELAY seconds (default 0, like prefill).
+Reports usage at the end when the request asks for it (stream_options.include_usage). Also accepts POST /v1/vram like RustingStrata.
 With MOCK_API_KEY set, every request needs `Authorization: Bearer <key>`.
 With MOCK_ALLOW_PTRACE=1, any process may attach a debugger (to test ibd's debugger check).
 Non-streaming replies say which top-level request fields arrived ("fields: ...").
@@ -13,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = int(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PORT", "18080"))
 DELAY = float(os.environ.get("DELAY", "0.2"))
 WORDS = int(os.environ.get("WORDS", "10"))
+FIRST_DELAY = float(os.environ.get("FIRST_DELAY", "0"))
 KEY = os.environ.get("MOCK_API_KEY")
 if os.environ.get("MOCK_ALLOW_PTRACE") == "1":
     import ctypes
@@ -61,11 +63,16 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
+        time.sleep(FIRST_DELAY)
         for i in range(WORDS):
             chunk = {"choices": [{"delta": {"content": f"word{i} "}}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
             self.wfile.flush()
-            time.sleep(DELAY)
+            if i < WORDS - 1:
+                time.sleep(DELAY)
+        if (req.get("stream_options") or {}).get("include_usage"):
+            usage = {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": WORDS}}
+            self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
 
 

@@ -46,8 +46,12 @@ enum Cmd {
         #[arg(long)]
         force_idle: bool,
     },
-    /// Show what the running daemon is doing.
-    Status,
+    /// Show what the running daemon is doing: sharing, speed, power right now.
+    Status {
+        /// Print the raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show friends: available now, history, schedule, reliability, token totals.
     Friends,
     /// Show token usage: friends on your machine, you on theirs.
@@ -113,12 +117,16 @@ async fn async_main() -> Result<()> {
             println!("{}", key.public());
         }
         Cmd::Friend { cmd } => friend_cmd(&home, cmd)?,
-        Cmd::Status => {
+        Cmd::Status { json } => {
             let cfg = config::load_config(&home)?;
             let url = format!("http://{}/ib/status", cfg.client.listen);
             let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
             let v: serde_json::Value = resp.json().await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print_status(&v);
+            }
         }
         Cmd::Friends => {
             let cfg = config::load_config(&home)?;
@@ -338,6 +346,53 @@ fn kwh(wh: f64) -> String {
     if wh < 1000.0 { format!("{wh:.0} Wh") } else { format!("{:.2} kWh", wh / 1000.0) }
 }
 
+/// "92 tok/s" / "0.41 s", or "-" when there is nothing measured yet.
+fn speed_cols(t: &serde_json::Value) -> (String, String) {
+    let tok = t["decode_tokens"].as_f64().unwrap_or(0.0);
+    let secs = t["decode_secs"].as_f64().unwrap_or(0.0);
+    let est = if t["decode_estimated"].as_u64().unwrap_or(0) > 0 { "~" } else { "" };
+    let n = t["ttft_count"].as_f64().unwrap_or(0.0);
+    (
+        if secs > 0.0 { format!("{:.1}{est}", tok / secs) } else { "-".into() },
+        if n > 0.0 { format!("{:.2} s", t["ttft_secs"].as_f64().unwrap_or(0.0) / n) } else { "-".into() },
+    )
+}
+
+fn print_status(v: &serde_json::Value) {
+    let o = &v["owner"];
+    let info = &o["info"];
+    let state = if info["available"].as_bool() == Some(true) { "sharing" } else { "not sharing" };
+    println!("This machine: {state} ({})", info["status"].as_str().unwrap_or("?"));
+    if let Some(p) = o["privacy"].as_str() {
+        println!("Privacy: {p}");
+    }
+    let s = &o["speed"];
+    match s["tok_per_sec"].as_f64() {
+        Some(t) => println!(
+            "Speed: {t:.1} tok/s{} on average, first token after {:.2} s (over {} streamed replies)",
+            if s["estimated"].as_u64().unwrap_or(0) > 0 { " (some counts estimated)" } else { "" },
+            s["ttft_secs"].as_f64().unwrap_or(0.0),
+            s["replies"].as_u64().unwrap_or(0),
+        ),
+        None => println!("Speed: not measured yet (needs a streamed reply from a friend)"),
+    }
+    let gpu = o["gpu_watts"].as_f64().map_or("unknown".into(), |w| format!("{w:.0} W"));
+    println!(
+        "Power now: GPU {gpu} in total; friends' requests {:.0} W above idle ({} running)",
+        o["sharing_watts"].as_f64().unwrap_or(0.0),
+        o["inflight"].as_u64().unwrap_or(0)
+    );
+    for f in o["live"].as_array().into_iter().flatten() {
+        println!(
+            "  {:<18} {:>4.0} W  ({} request(s))",
+            f["name"].as_str().unwrap_or("?"),
+            f["watts"].as_f64().unwrap_or(0.0),
+            f["requests"].as_u64().unwrap_or(0)
+        );
+    }
+    println!("(ibd usage: tokens and kWh so far; ibd friends: friends' machines; --json: everything)");
+}
+
 fn print_usage(v: &serde_json::Value) {
     let e = &v["energy"];
     let price = e["price_per_kwh"].as_f64();
@@ -358,19 +413,23 @@ fn print_usage(v: &serde_json::Value) {
             println!("  nothing yet\n");
             continue;
         }
+        let served = key == "served";
         println!(
-            "  {:<18} {:>8} {:>8} {:>8} {:>10} {:>9} {:>8}",
-            "FRIEND", "REQUESTS", "INPUT", "OUTPUT", "TOKENS", "ENERGY", if key == "served" { "COST" } else { "" }
+            "  {:<18} {:>8} {:>8} {:>8} {:>10} {:>9} {:>8}{}",
+            "FRIEND", "REQUESTS", "INPUT", "OUTPUT", "TOKENS", "ENERGY", if served { "COST" } else { "" },
+            if served { format!(" {:>8} {:>8}", "TOK/S", "1ST TOK") } else { String::new() }
         );
         for r in rows {
             let t = &r["totals"];
             let (n, i, o, tot) = totals_line(t);
             let wh = t["energy_wh"].as_f64().unwrap_or(0.0);
+            let (tps, ttft) = speed_cols(t);
             println!(
-                "  {:<18} {n:>8} {i:>8} {o:>8} {tot:>10} {:>9} {:>8}",
+                "  {:<18} {n:>8} {i:>8} {o:>8} {tot:>10} {:>9} {:>8}{}",
                 r["name"].as_str().unwrap_or("?"),
                 kwh(wh),
-                if key == "served" { cost(wh) } else { String::new() }
+                if served { cost(wh) } else { String::new() },
+                if served { format!(" {tps:>8} {ttft:>8}") } else { String::new() }
             );
         }
         println!();
@@ -390,6 +449,10 @@ fn print_usage(v: &serde_json::Value) {
         kwh(e["week_wh"].as_f64().unwrap_or(0.0)),
         price.map_or(String::new(), |_| format!(", costing about {} this week", cost(e["week_wh"].as_f64().unwrap_or(0.0)))),
     );
+    let (tps, ttft) = speed_cols(&s["served"]);
+    if tps != "-" || ttft != "-" {
+        println!("Your machine: {tps} tok/s on average, first token after {ttft}.");
+    }
     println!("(~ = some token counts were estimated because the model didn't report usage)");
 }
 
@@ -441,6 +504,10 @@ fn print_friends(rows: &serde_json::Value) {
                 totals_line(&info["usage"]["used"]).3,
                 totals_line(&info["usage"]["served"]).3
             );
+            let (tps, ttft) = speed_cols(&info["usage"]["served"]);
+            if tps != "-" {
+                println!("{:<14} speed: {tps} tok/s, first token after {ttft}", "");
+            }
         }
         for s in r["snoop"].as_array().into_iter().flatten() {
             let via = s["via"].as_str().map(|v| format!(" (reported by {v})")).unwrap_or_default();

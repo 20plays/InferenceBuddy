@@ -61,12 +61,31 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
 }
 
 async fn status(State(s): State<ClientState>) -> impl IntoResponse {
+    let live: Vec<_> = s
+        .owner
+        .live_watts()
+        .into_iter()
+        .map(|(id, n, w)| {
+            let name = s.friends.name_of(&id).unwrap_or_else(|| id.fmt_short().to_string());
+            serde_json::json!({"name": name, "requests": n, "watts": w})
+        })
+        .collect();
+    let served = s.owner.ledger.summary().served;
     Json(serde_json::json!({
         "id": s.endpoint.id().to_string(),
         "owner": {
             "desktop_idle": s.owner.idle.load(std::sync::atomic::Ordering::SeqCst),
             "inflight": s.owner.inflight(),
             "gpu_watts": crate::energy::gpu_watts(),
+            // Watts that friends' requests draw right now, above the idle desktop.
+            "sharing_watts": s.owner.meter.request_watts(s.owner.inflight()),
+            "live": live,
+            "speed": {
+                "tok_per_sec": served.tok_per_sec(),
+                "ttft_secs": served.avg_ttft(),
+                "replies": served.ttft_count,
+                "estimated": served.decode_estimated,
+            },
             "info": s.owner.info(),
             "privacy": s.owner.privacy.lock().unwrap().as_ref().map(|p| p.summary()),
         },

@@ -139,6 +139,10 @@ Each daemon pushes a short status to every friend whenever it changes (loaded, s
 
 Both sides count tokens for every request as the response streams past, keeping only the numbers. The owner records what each friend used on their machine; the requester records what it used on each friend's. Each person's totals (used and served) are part of their presence, so friends can see them. When the runtime doesn't report usage, counts are estimated and marked.
 
+The owner also times streamed replies, the way `bench_rs.py` does: time to first token (from the request reaching ibd to the first streamed text, so prefill and any wait in the runtime count) and decode speed (output tokens after the first, over the time from first to last streamed text). Only sums are kept, per friend, and shared in presence, so friends see each machine's speed. Non-streamed replies aren't timed (prefill and decoding can't be told apart). Measured with RustingStrata through a friend (2026-12-14, 6 replies of 400 tokens): ibd's figures matched the client's own timing within 0.3 tok/s and 0.01 s.
+
+Live watts per friend: the GPU's draw above the baseline plus `extra_watts`, split evenly between running requests, the same split the kWh accounting uses.
+
 ## Availability and schedules
 
 - Every daemon records its own availability (online, and actually serving) as time spans. Friends fetch it straight from the owner over iroh, which already proves who sent it; signing the records only becomes necessary once coordinators relay them.

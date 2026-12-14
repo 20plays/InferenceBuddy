@@ -5,11 +5,17 @@
 //! When the runtime reports `usage` (OpenAI format) we use it; otherwise output tokens are
 //! estimated from streamed chunks and input tokens from request size, and the request is
 //! marked as estimated.
+//!
+//! The owner also times streamed replies: time to first token (from the request reaching
+//! ibd to the first streamed text, so it includes prefill and any queue in the runtime),
+//! and decode speed (output tokens over the time between the first and last streamed text,
+//! the same as ~/AI/qwen4-gsq-rco/bench_rs.py measures). Only sums are kept.
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Instant,
 };
 
 use iroh::EndpointId;
@@ -35,6 +41,26 @@ pub struct Totals {
     /// requester through the owner's report).
     #[serde(default)]
     pub energy_wh: f64,
+    /// Sum of time-to-first-token over `ttft_count` streamed replies (owner side only).
+    #[serde(default)]
+    pub ttft_secs: f64,
+    #[serde(default)]
+    pub ttft_count: u64,
+    /// Output tokens and seconds spent generating them, for decode speed.
+    #[serde(default)]
+    pub decode_tokens: u64,
+    #[serde(default)]
+    pub decode_secs: f64,
+    /// Decode samples whose token counts were estimated from streamed chunks.
+    #[serde(default)]
+    pub decode_estimated: u64,
+}
+
+/// One timed reply: seconds to the first token, and (tokens, seconds) of decoding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timing {
+    pub ttft_secs: f64,
+    pub decode: Option<(u64, f64)>,
 }
 
 impl Totals {
@@ -47,7 +73,23 @@ impl Totals {
             self.estimated_requests += 1;
         }
     }
+    fn add_timing(&mut self, t: Timing, estimated: bool) {
+        self.ttft_secs += t.ttft_secs;
+        self.ttft_count += 1;
+        if let Some((n, secs)) = t.decode {
+            self.decode_tokens += n;
+            self.decode_secs += secs;
+            if estimated {
+                self.decode_estimated += 1;
+            }
+        }
+    }
     fn merge(&mut self, o: &Totals) {
+        self.ttft_secs += o.ttft_secs;
+        self.ttft_count += o.ttft_count;
+        self.decode_tokens += o.decode_tokens;
+        self.decode_secs += o.decode_secs;
+        self.decode_estimated += o.decode_estimated;
         self.requests += o.requests;
         self.prompt_tokens += o.prompt_tokens;
         self.completion_tokens += o.completion_tokens;
@@ -57,6 +99,14 @@ impl Totals {
     #[allow(dead_code)]
     pub fn total(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
+    }
+    /// Average output tokens per second while generating.
+    pub fn tok_per_sec(&self) -> Option<f64> {
+        (self.decode_secs > 0.0).then(|| self.decode_tokens as f64 / self.decode_secs)
+    }
+    /// Average seconds to the first token.
+    pub fn avg_ttft(&self) -> Option<f64> {
+        (self.ttft_count > 0).then(|| self.ttft_secs / self.ttft_count as f64)
     }
 }
 
@@ -69,6 +119,9 @@ pub struct Counter {
     reported: Option<(u64, u64)>,
     chunks: u64,
     prompt_estimate: u64,
+    /// When the first and last streamed text arrived.
+    first: Option<Instant>,
+    last: Option<Instant>,
 }
 
 const JSON_CAP: usize = 8 * 1024 * 1024;
@@ -82,10 +135,16 @@ impl Counter {
             reported: None,
             chunks: 0,
             prompt_estimate: (request_len / 4) as u64,
+            first: None,
+            last: None,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.feed_at(bytes, Instant::now());
+    }
+
+    pub fn feed_at(&mut self, bytes: &[u8], now: Instant) {
         if !self.sse {
             if self.buf.len() + bytes.len() <= JSON_CAP {
                 self.buf.extend_from_slice(bytes);
@@ -95,14 +154,14 @@ impl Counter {
         self.buf.extend_from_slice(bytes);
         while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=nl).collect();
-            self.sse_line(&line);
+            self.sse_line(&line, now);
         }
         if self.buf.len() > JSON_CAP {
             self.buf.clear();
         }
     }
 
-    fn sse_line(&mut self, line: &[u8]) {
+    fn sse_line(&mut self, line: &[u8], now: Instant) {
         let Some(data) = line.strip_prefix(b"data:") else { return };
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(data.trim_ascii()) else { return };
         if let Some(u) = usage_of(&v) {
@@ -113,7 +172,25 @@ impl Counter {
         let reasoning = choice["delta"]["reasoning_content"].as_str().unwrap_or("");
         if !text.is_empty() || !reasoning.is_empty() {
             self.chunks += 1;
+            self.first.get_or_insert(now);
+            self.last = Some(now);
         }
+    }
+
+    /// Timing of a streamed reply, counted from `started` (None if nothing was streamed).
+    /// Call after `finish` with its token count.
+    pub fn timing(started: Instant, first: Option<Instant>, last: Option<Instant>, completion: u64) -> Option<Timing> {
+        let first = first?;
+        let ttft_secs = first.saturating_duration_since(started).as_secs_f64();
+        let span = last.map_or(0.0, |l| l.saturating_duration_since(first).as_secs_f64());
+        // The first token arrives at `first`; the rest are generated over `span`.
+        let decode = (completion >= 2 && span > 0.001).then(|| (completion - 1, span));
+        Some(Timing { ttft_secs, decode })
+    }
+
+    /// When the first and last streamed text arrived.
+    pub fn times(&self) -> (Option<Instant>, Option<Instant>) {
+        (self.first, self.last)
     }
 
     pub fn finish(mut self) -> Tokens {
@@ -169,8 +246,15 @@ impl Ledger {
         Self { path, data: Mutex::new(data) }
     }
 
-    pub fn add_served(&self, friend: &EndpointId, t: Tokens, wh: f64) {
-        self.data.lock().unwrap().served.entry(friend.to_string()).or_default().add(t, wh);
+    pub fn add_served(&self, friend: &EndpointId, t: Tokens, wh: f64, timing: Option<Timing>) {
+        {
+            let mut d = self.data.lock().unwrap();
+            let e = d.served.entry(friend.to_string()).or_default();
+            e.add(t, wh);
+            if let Some(tm) = timing {
+                e.add_timing(tm, t.estimated);
+            }
+        }
         self.save();
     }
 
@@ -232,6 +316,29 @@ mod tests {
             c.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"x \"}}]}\n\n");
         }
         assert_eq!(c.finish(), Tokens { prompt: 100, completion: 5, estimated: true });
+    }
+
+    #[test]
+    fn times_streamed_reply() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let mut c = Counter::new(Some("text/event-stream"), 400);
+        for i in 0..5u64 {
+            // First text after 2 s, then one token every 0.1 s.
+            let at = t0 + Duration::from_millis(2000 + 100 * i);
+            c.feed_at(b"data: {\"choices\":[{\"delta\":{\"content\":\"x \"}}]}\n\n", at);
+        }
+        let (first, last) = c.times();
+        let t = c.finish();
+        let tm = Counter::timing(t0, first, last, t.completion).unwrap();
+        assert!((tm.ttft_secs - 2.0).abs() < 1e-9);
+        let (n, secs) = tm.decode.unwrap();
+        assert_eq!(n, 4);
+        assert!((n as f64 / secs - 10.0).abs() < 1e-6);
+        let mut tot = Totals::default();
+        tot.add_timing(tm, true);
+        assert!((tot.tok_per_sec().unwrap() - 10.0).abs() < 1e-6);
+        assert!((tot.avg_ttft().unwrap() - 2.0).abs() < 1e-9);
     }
 
     #[test]
