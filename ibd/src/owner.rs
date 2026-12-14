@@ -415,6 +415,7 @@ impl Handler {
         drop(stream);
         let tokens = counter.finish();
         self.shared.ledger.add_served(&peer, tokens);
+        self.shared.changes.send_modify(|v| *v += 1);
         match outcome {
             None => send.finish()?,
             Some("requester_gone") => {}

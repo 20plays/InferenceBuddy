@@ -48,6 +48,7 @@ impl Totals {
         self.completion_tokens += o.completion_tokens;
         self.estimated_requests += o.estimated_requests;
     }
+    #[allow(dead_code)]
     pub fn total(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
     }

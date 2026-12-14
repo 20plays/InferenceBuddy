@@ -49,6 +49,7 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
     let app = Router::new()
         .route("/ib/status", get(status))
         .route("/ib/friends", get(friends_view))
+        .route("/ib/usage", get(usage_view))
         .route("/ib/test/idle/{state}", axum::routing::post(set_idle))
         .route("/v1/models", get(models))
         .fallback(forward)
@@ -181,6 +182,27 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
     Json(rows).into_response()
 }
 
+/// GET /ib/usage: tokens friends used on this machine, and tokens we used on theirs.
+async fn usage_view(State(s): State<ClientState>) -> Response {
+    let name = |id: &str| {
+        id.parse::<EndpointId>()
+            .ok()
+            .and_then(|id| s.friends.name_of(&id))
+            .unwrap_or_else(|| format!("former friend {}", &id[..id.len().min(10)]))
+    };
+    let rows = |m: std::collections::BTreeMap<String, crate::usage::Totals>| {
+        m.into_iter()
+            .map(|(id, t)| serde_json::json!({"name": name(&id), "id": id, "totals": t}))
+            .collect::<Vec<_>>()
+    };
+    Json(serde_json::json!({
+        "served": rows(s.owner.ledger.served()),
+        "used": rows(s.owner.ledger.used()),
+        "summary": s.owner.ledger.summary(),
+    }))
+    .into_response()
+}
+
 /// Model a request asks for, if any. "any"/"auto"/"" mean whatever is available.
 fn requested_model(body: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -251,7 +273,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 // records it when the stream ends, including if the caller hangs up.
                 let guard = UsageGuard {
                     counter: Some(crate::usage::Counter::new(rh.content_type.as_deref(), body.len())),
-                    ledger: s.owner.ledger.clone(),
+                    owner: s.owner.clone(),
                     friend: *id,
                 };
                 if let Some(ct) = rh.content_type {
@@ -283,14 +305,16 @@ const BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 struct UsageGuard {
     counter: Option<crate::usage::Counter>,
-    ledger: Arc<crate::usage::Ledger>,
+    owner: Arc<OwnerShared>,
     friend: EndpointId,
 }
 
 impl Drop for UsageGuard {
     fn drop(&mut self) {
         if let Some(c) = self.counter.take() {
-            self.ledger.add_used(&self.friend, c.finish());
+            self.owner.ledger.add_used(&self.friend, c.finish());
+            // Friends see our totals in our presence: send an update.
+            self.owner.changes.send_modify(|v| *v += 1);
         }
     }
 }

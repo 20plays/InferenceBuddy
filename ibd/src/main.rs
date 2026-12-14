@@ -44,8 +44,10 @@ enum Cmd {
     },
     /// Show what the running daemon is doing.
     Status,
-    /// Show friends: available now, history, schedule, reliability.
+    /// Show friends: available now, history, schedule, reliability, token totals.
     Friends,
+    /// Show token usage: friends on your machine, you on theirs.
+    Usage,
     /// Diagnose idle detection: print idle events with and without inhibitors.
     IdleProbe {
         #[arg(long, default_value_t = 10)]
@@ -112,6 +114,12 @@ async fn main() -> Result<()> {
             let url = format!("http://{}/ib/friends", cfg.client.listen);
             let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
             print_friends(&resp.json().await?);
+        }
+        Cmd::Usage => {
+            let cfg = config::load_config(&home)?;
+            let url = format!("http://{}/ib/usage", cfg.client.listen);
+            let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
+            print_usage(&resp.json().await?);
         }
         Cmd::IdleProbe { after, run_for } => {
             tokio::task::spawn_blocking(move || {
@@ -260,6 +268,53 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     Ok(())
 }
 
+/// 1234 -> "1.2k", 1234567 -> "1.2M".
+fn short(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+fn totals_line(t: &serde_json::Value) -> (String, String, String, String) {
+    let g = |k: &str| t[k].as_u64().unwrap_or(0);
+    let est = if g("estimated_requests") > 0 { " ~" } else { "" };
+    (
+        g("requests").to_string(),
+        short(g("prompt_tokens")),
+        short(g("completion_tokens")),
+        format!("{}{est}", short(g("prompt_tokens") + g("completion_tokens"))),
+    )
+}
+
+fn print_usage(v: &serde_json::Value) {
+    for (key, title) in [
+        ("served", "Friends using your machine"),
+        ("used", "You, on friends' machines"),
+    ] {
+        println!("{title}:");
+        let rows = v[key].as_array().cloned().unwrap_or_default();
+        if rows.is_empty() {
+            println!("  nothing yet\n");
+            continue;
+        }
+        println!("  {:<20} {:>9} {:>9} {:>9} {:>10}", "FRIEND", "REQUESTS", "INPUT", "OUTPUT", "TOTAL");
+        for r in rows {
+            let (n, i, o, t) = totals_line(&r["totals"]);
+            println!("  {:<20} {n:>9} {i:>9} {o:>9} {t:>10}", r["name"].as_str().unwrap_or("?"));
+        }
+        println!();
+    }
+    let s = &v["summary"];
+    println!(
+        "Your account: you used {} tokens on friends' machines; friends used {} on yours.",
+        totals_line(&s["used"]).3,
+        totals_line(&s["served"]).3
+    );
+    println!("(~ = some requests were estimated because the model didn't report usage)");
+}
+
 fn print_friends(rows: &serde_json::Value) {
     use chrono::{Local, TimeZone};
     let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else {
@@ -300,6 +355,14 @@ fn print_friends(rows: &serde_json::Value) {
         if let Some(next) = info["expected_next"].as_array().and_then(|a| a.first()) {
             let (a, b) = (next["from"].as_i64().unwrap_or(0), next["to"].as_i64().unwrap_or(0));
             println!("{:<14} next expected: {} - {} (your time)", "", when(a), when(b));
+        }
+        if !info["usage"].is_null() {
+            println!(
+                "{:<14} tokens: used {} on friends' machines, served {} to friends",
+                "",
+                totals_line(&info["usage"]["used"]).3,
+                totals_line(&info["usage"]["served"]).3
+            );
         }
         if let Some(days) = stats["history_days"].as_f64().filter(|d| *d < 7.0) {
             let span = if days < 1.0 { format!("{:.0} hours", days * 24.0) } else { format!("{days:.1} days") };
