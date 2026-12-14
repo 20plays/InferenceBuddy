@@ -75,10 +75,11 @@ fn restrict(spec: &Spec) -> Result<&'static str> {
             rs = rs.add_rule(PathBeneath::new(fd, read))?;
         }
     }
-    // GPU device nodes need read, write and ioctl; /dev/shm is RAM.
-    rs = rs.add_rule(PathBeneath::new(PathFd::new("/dev")?, all))?;
+    // GPU device nodes need read, write and ioctl. Nothing in /dev may be created, so
+    // nothing can be left in /dev/shm (RAM shared with every program, kept until reboot).
+    rs = rs.add_rule(PathBeneath::new(PathFd::new("/dev")?, read | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::IoctlDev))?;
     // A process may adjust its own /proc entries (e.g. oom_score_adj).
-    rs = rs.add_rule(PathBeneath::new(PathFd::new("/proc")?, read | AccessFs::WriteFile))?;
+    rs = rs.add_rule(PathBeneath::new(PathFd::new("/proc")?, read | AccessFs::WriteFile | AccessFs::Truncate))?;
     for p in &spec.write {
         rs = rs.add_rule(PathBeneath::new(PathFd::new(p)?, all))?;
     }

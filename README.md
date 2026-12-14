@@ -22,7 +22,9 @@ Early development. The daemon (`ibd/`) has been tested as two instances on one P
 - the session limit and the "owner came back" stop work;
 - the model sandbox, swap-off and the debugger check work.
 
-Not yet tested: real KDE idle detection, a real model (inside the sandbox too), and two separate PCs. See DESIGN.md.
+- RustingStrata with the real model inside the sandbox: loads, answers through a friend, and unloads cleanly.
+
+Not yet tested: real KDE idle detection and two separate PCs. See DESIGN.md.
 
 ## Using the daemon
 
@@ -58,7 +60,7 @@ Each daemon tells its friends when its availability changes (and every minute), 
 
 ## Privacy
 
-Prompts are private by default, as far as software on someone else's computer allows.
+ibd keeps prompts as private as software on someone else's computer can.
 
 **On the machine running the model:**
 - **ibd never writes prompts or replies anywhere.** It logs only who sent a request and how many tokens it used, it discards the model's own output, its memory is never swapped to disk, and other programs can't read it.
@@ -73,15 +75,25 @@ Prompts are private by default, as far as software on someone else's computer al
 
 **Choosing whom to trust:**
 - `ibd friends` shows each friend's privacy report, e.g. `managed, sandboxed, no swap, ptrace restricted, api key, no debugger`.
-- `client.require` in your config lists the checks a friend's machine must pass to get your prompts.
+- `client.require` in your config lists the checks a friend's machine must pass to get your prompts. It's empty by default, so your prompts go to any available friend until you set it.
 
 **The limit:** the report comes from the owner's own copy of ibd. These protections stop accidents, other software and casual looking. They can't stop an owner who deliberately sets out to read prompts, for example as root or with a modified ibd, because the model has to see the prompt in plain text to answer it. Only share prompts with friends you'd trust with them. DESIGN.md lists what each check does and doesn't cover.
 
-For a sandboxed runtime, list the folders it needs to read. For RustingStrata:
+For a sandboxed runtime, list the folders it needs to read (the start script's own folder is included). This profile has been tested with RustingStrata 1.8.2 inside the sandbox:
 
 ```toml
+[runtime.rusting]
+name = "Qwen4-35B-A3B (RustingStrata)"
+start = ["~/AI/qwen4-gsq-rco/run-rusting.sh"]
+env = { PORT = "18090" }
+endpoint = "http://127.0.0.1:18090"
+ready_timeout_s = 300
+post_start = [{ method = "POST", path = "/v1/vram", body = '{"reserve_mib":2048}' }]
+refuse_if_running = ["rustingstrata"]
 read = ["~/AI/rustingstrata", "~/.cache/rusting_strata"]
 api_key_env = "STRATA_API_KEY"
 ```
+
+In the sandbox, RustingStrata can't update its own usage stats file (`~/.local/share/rusting_strata/usage.json`) or check for updates; both are harmless. If your start command is an interpreter such as `python3`, give its full path: anything found through a PATH folder in your home isn't readable in the sandbox.
 
 `scripts/mock-openai.py` is a fake model server for testing without loading a real model.

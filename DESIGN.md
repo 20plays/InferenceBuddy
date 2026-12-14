@@ -99,7 +99,7 @@ Be honest about the limit: **software can't fully hide prompts from someone who 
 
 **The model process (managed profiles).** ibd starts it as `systemd-run --user --scope -p MemorySwapMax=0 -- ibd __sandbox-exec SPEC -- <start command>`. `__sandbox-exec` sets `RLIMIT_CORE=0` and applies a Landlock ruleset (ABI 10, best effort) to the whole process tree:
 - Reads: system folders, the start program's folder, `cwd`, and the profile's `read` list.
-- Writes: only a private folder in `$XDG_RUNTIME_DIR` (RAM). It's set as `TMPDIR` and deleted at unload. Also `/dev`, for GPU ioctls.
+- Writes: only a private folder in `$XDG_RUNTIME_DIR` (RAM). It's set as `TMPDIR` and deleted at unload. Existing device nodes in `/dev` can be written and ioctl'd, for the GPU, but nothing can be created there, so nothing is left in `/dev/shm`. A process may write its own `/proc` entries (e.g. `oom_score_adj`).
 - Network: no TCP connect, no UDP, no connecting to pathname unix sockets (D-Bus, X11, Wayland), no signals or abstract sockets outside the sandbox. TCP bind is allowed only on the endpoint's port.
 - Output is discarded.
 - `api_key_env` gives the runtime a fresh random API key at every start, and ibd sends it as a bearer token.
