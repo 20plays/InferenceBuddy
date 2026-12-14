@@ -42,6 +42,8 @@ pub struct ClientState {
     pub presence: crate::presence::PresenceBook,
     pub owner: Arc<OwnerShared>,
     pub home: std::path::PathBuf,
+    /// control.token: required on the /ib/ routes.
+    pub token: String,
     /// Only with --force-idle: lets tests flip the idle signal.
     pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
@@ -60,23 +62,35 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/test/idle/{state}", axum::routing::post(set_idle))
         .route("/v1/models", get(models))
         .fallback(forward)
-        .layer(axum::middleware::from_fn(local_only))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!("OpenAI-compatible endpoint on http://{listen}/v1");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
-/// The /ib/ control routes are for the app and the CLI on this machine only: refuse
-/// requests that name another host (DNS rebinding) or come from a web page.
-async fn local_only(req: Request, next: axum::middleware::Next) -> Response {
+/// The /ib/ control routes are for the app and the CLI of this machine's user only: the
+/// request must come over loopback, name a local host (no DNS rebinding), carry no Origin
+/// (no web pages), and show control.token, which only this user can read.
+async fn local_only(
+    State(s): State<ClientState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
     if req.uri().path().starts_with("/ib/") {
-        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let h = req.headers();
+        let host = h.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
         let host = host.rsplit_once(':').map_or(host, |(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host });
-        let local = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
-        if !local || req.headers().contains_key(header::ORIGIN) {
+        let local = peer.ip().is_loopback() && matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+        if !local || h.contains_key(header::ORIGIN) {
             return err(StatusCode::FORBIDDEN, "only programs on this machine may use /ib/");
+        }
+        let token = h.get(crate::identity::TOKEN_HEADER).map(|t| t.as_bytes()).unwrap_or(b"");
+        // blake3 hashes compare in constant time.
+        if blake3::hash(token) != blake3::hash(s.token.as_bytes()) {
+            return err(StatusCode::UNAUTHORIZED, "missing or wrong control token (control.token in ibd's home)");
         }
     }
     next.run(req).await

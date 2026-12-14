@@ -155,45 +155,20 @@ async fn async_main() -> Result<()> {
             println!("This machine's ibd must be running when they do.");
         }
         Cmd::Join { code, name } => {
-            let cfg = config::load_config(&home)?;
-            let url = format!("http://{}/ib/join", cfg.client.listen);
-            let resp = reqwest::Client::new()
-                .post(&url)
-                .json(&serde_json::json!({"code": code, "name": name}))
-                .send()
-                .await
-                .with_context(|| format!("start ibd first ({url})"))?;
-            let ok = resp.status().is_success();
-            let v: serde_json::Value = resp.json().await?;
-            if !ok {
-                bail!("{}", v["error"]["message"].as_str().unwrap_or("join failed"));
-            }
+            let v = daemon(&home, "/ib/join", Some(serde_json::json!({"code": code, "name": name}))).await?;
             println!("{}", v["message"].as_str().unwrap_or("done"));
         }
         Cmd::Device { cmd } => device_cmd(&home, cmd).await?,
         Cmd::Status { json } => {
-            let cfg = config::load_config(&home)?;
-            let url = format!("http://{}/ib/status", cfg.client.listen);
-            let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
-            let v: serde_json::Value = resp.json().await?;
+            let v = daemon(&home, "/ib/status", None).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
                 print_status(&v);
             }
         }
-        Cmd::Friends => {
-            let cfg = config::load_config(&home)?;
-            let url = format!("http://{}/ib/friends", cfg.client.listen);
-            let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
-            print_friends(&resp.json().await?);
-        }
-        Cmd::Usage => {
-            let cfg = config::load_config(&home)?;
-            let url = format!("http://{}/ib/usage", cfg.client.listen);
-            let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
-            print_usage(&resp.json().await?);
-        }
+        Cmd::Friends => print_friends(&daemon(&home, "/ib/friends", None).await?),
+        Cmd::Usage => print_usage(&daemon(&home, "/ib/usage", None).await?),
         Cmd::IdleProbe { after, run_for } => {
             tokio::task::spawn_blocking(move || {
                 idle::probe(Duration::from_secs(after), Duration::from_secs(run_for))
@@ -203,6 +178,29 @@ async fn async_main() -> Result<()> {
         Cmd::Run { force_idle } => run(&home, force_idle).await?,
     }
     Ok(())
+}
+
+/// Call the running daemon's /ib/ route (GET without a body, POST with one).
+async fn daemon(home: &std::path::Path, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let cfg = config::load_config(home)?;
+    let token = identity::control_token(home)?;
+    let url = format!("http://{}{path}", cfg.client.listen);
+    let c = reqwest::Client::new();
+    let req = match body {
+        Some(b) => c.post(&url).json(&b),
+        None => c.get(&url),
+    };
+    let resp = req
+        .header(identity::TOKEN_HEADER, token)
+        .send()
+        .await
+        .with_context(|| format!("is ibd running? ({url})"))?;
+    let ok = resp.status().is_success();
+    let v: serde_json::Value = resp.json().await?;
+    if !ok {
+        bail!("{}", v["error"]["message"].as_str().unwrap_or("ibd refused"));
+    }
+    Ok(v)
 }
 
 async fn device_cmd(home: &std::path::Path, cmd: DeviceCmd) -> Result<()> {
@@ -224,19 +222,7 @@ async fn device_cmd(home: &std::path::Path, cmd: DeviceCmd) -> Result<()> {
             }
         }
         DeviceCmd::Remove { name } => {
-            let cfg = config::load_config(home)?;
-            let url = format!("http://{}/ib/device/remove", cfg.client.listen);
-            let resp = reqwest::Client::new()
-                .post(&url)
-                .json(&serde_json::json!({"name": name}))
-                .send()
-                .await
-                .with_context(|| format!("start ibd first ({url})"))?;
-            let ok = resp.status().is_success();
-            let v: serde_json::Value = resp.json().await?;
-            if !ok {
-                bail!("{}", v["error"]["message"].as_str().unwrap_or("failed"));
-            }
+            let v = daemon(home, "/ib/device/remove", Some(serde_json::json!({"name": name}))).await?;
             println!("{}", v["message"].as_str().unwrap_or("done"));
         }
     }
@@ -406,6 +392,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         backoff: backoff.clone(),
         owner: shared,
         home: home.to_path_buf(),
+        token: identity::control_token(home)?,
         idle_test: idle_test_tx.map(Arc::new),
     };
     client::spawn_presence(state.clone());

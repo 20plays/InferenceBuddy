@@ -36,7 +36,7 @@ pub fn person_key(home: &Path) -> Option<SecretKey> {
     Some(SecretKey::from_bytes(&<[u8; 32]>::try_from(bytes.as_slice()).ok()?))
 }
 
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let _ = fs::remove_file(&tmp);
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
@@ -45,6 +45,22 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     fs::rename(&tmp, path)?;
     Ok(())
 }
+
+/// The secret that programs on this machine show ibd to use its /ib/ control routes
+/// (control.token, mode 0600: only this user can read it). Made once.
+pub fn control_token(home: &Path) -> Result<String> {
+    let path = home.join("control.token");
+    if let Ok(t) = fs::read_to_string(&path)
+        && t.trim().len() >= 32
+    {
+        return Ok(t.trim().to_string());
+    }
+    let t = crate::sandbox::random_hex(32);
+    write_private(&path, &t)?;
+    Ok(t)
+}
+
+pub const TOKEN_HEADER: &str = "x-ibd-token";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Device {

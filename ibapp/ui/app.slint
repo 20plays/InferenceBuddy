@@ -213,6 +213,10 @@ export component AppWindow inherits Window {
     in property <string> mode-note;
     in property <string> settings-message;
     in property <bool> settings-message-bad;
+    in property <bool> settings-loaded;
+    in property <string> settings-error;
+    // A Remove button clicked once: "friend:<name>" or "machine:<name>". The second click removes.
+    in-out property <string> pending-remove;
 
     callback toggle-pause();
     callback make-invite(string);
@@ -246,11 +250,11 @@ export component AppWindow inherits Window {
                     RowDot { on: connected && sharing-on; }
                     Dim { text: !connected ? "ibd not running" : paused ? "Paused" : sharing-on ? "Sharing" : "Not sharing now"; }
                 }
-                NavItem { text: "Overview"; active: page == 0; clicked => { page = 0; } }
-                NavItem { text: "Friends"; active: page == 1; clicked => { page = 1; } }
-                NavItem { text: "Usage"; active: page == 2; clicked => { page = 2; } }
-                NavItem { text: "Your machines"; active: page == 3; clicked => { page = 3; } }
-                NavItem { text: "Settings"; active: page == 4; clicked => { page = 4; reload-settings(); } }
+                NavItem { text: "Overview"; active: page == 0; clicked => { page = 0; pending-remove = ""; } }
+                NavItem { text: "Friends"; active: page == 1; clicked => { page = 1; pending-remove = ""; } }
+                NavItem { text: "Usage"; active: page == 2; clicked => { page = 2; pending-remove = ""; } }
+                NavItem { text: "Your machines"; active: page == 3; clicked => { page = 3; pending-remove = ""; } }
+                NavItem { text: "Settings"; active: page == 4; clicked => { page = 4; pending-remove = ""; reload-settings(); } }
             }
         }
 
@@ -375,10 +379,18 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         Section { text: f.person; }
                         Rectangle { horizontal-stretch: 1; }
+                        if pending-remove == "friend:" + f.person: Dim { text: "Remove from all your machines?"; }
                         Button {
                             horizontal-stretch: 0;
-                            text: "Remove";
-                            clicked => { remove-friend(f.person); }
+                            text: pending-remove == "friend:" + f.person ? "Yes, remove" : "Remove";
+                            clicked => {
+                                if pending-remove == "friend:" + f.person {
+                                    pending-remove = "";
+                                    remove-friend(f.person);
+                                } else {
+                                    pending-remove = "friend:" + f.person;
+                                }
+                            }
                         }
                     }
                     if f.warning != "": Message { text: f.warning; bad: true; }
@@ -420,10 +432,18 @@ export component AppWindow inherits Window {
                     RowDot { on: m.online; }
                     Label { text: m.machine; width: 170px; }
                     Dim { text: m.state; horizontal-stretch: 1; }
+                    if pending-remove == "machine:" + m.machine: Dim { text: "Friends will refuse it; adding it back needs a new code."; }
                     if first-machine && !m.this-machine: Button {
                         horizontal-stretch: 0;
-                        text: "Remove";
-                        clicked => { remove-machine(m.machine); }
+                        text: pending-remove == "machine:" + m.machine ? "Yes, remove" : "Remove";
+                        clicked => {
+                            if pending-remove == "machine:" + m.machine {
+                                pending-remove = "";
+                                remove-machine(m.machine);
+                            } else {
+                                pending-remove = "machine:" + m.machine;
+                            }
+                        }
                     }
                 }
                 Card {
@@ -453,6 +473,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 alignment: start;
                 Heading { text: "Settings"; }
+                if settings-error != "": Message { text: "Can't read the settings: " + settings-error; bad: true; }
                 Section { text: "When to share"; }
                 SettingRow {
                     label: "Mode";
@@ -496,7 +517,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 12px;
                     alignment: start;
-                    Button { text: "Save"; primary: true; clicked => { save-settings(); } }
+                    Button { text: "Save"; primary: true; enabled: settings-loaded; clicked => { save-settings(); } }
                     if settings-message != "": Message { text: settings-message; bad: settings-message-bad; }
                 }
             }

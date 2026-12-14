@@ -26,7 +26,7 @@ Early development. The daemon (`ibd/`) has been tested as several instances on o
 - own machines: served without allowances, kept out of the sharing totals, and still served when the energy budget has run out for friends;
 - on_demand: loads at the first request (2 s with the fake server), unloads when quiet; always: loads at start;
 - a debugger on one of someone's machines blocks all their machines, even after they remove that machine;
-- the app window: every page against running daemons, plus pause/resume, invite and machine codes, and saving settings (in a virtual display);
+- the app window, in a virtual display: every page against running daemons, pause/resume, invite and machine codes, Copy, saving settings (a bad number is refused), and removing a machine with a confirm step; friend removal reaches your other machines and the friend is refused;
 - RustingStrata with the real model inside the sandbox: loads, answers through a friend at the same speed as without ibd, saves its expert profile, and unloads cleanly.
 
 Not yet tested: real KDE idle detection and two separate PCs. See DESIGN.md.

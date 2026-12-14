@@ -38,18 +38,36 @@ fn ibd_address(home: &std::path::Path) -> String {
 
 struct Api {
     base: String,
+    home: PathBuf,
     agent: ureq::Agent,
 }
 
 impl Api {
+    /// ibd's control.token (mode 0600), read each time in case ibd made a new one.
+    fn token(&self) -> String {
+        std::fs::read_to_string(self.home.join("control.token")).unwrap_or_default().trim().to_string()
+    }
+
     fn get(&self, path: &str) -> Result<Value, String> {
-        let mut r = self.agent.get(format!("{}{path}", self.base)).call().map_err(|e| e.to_string())?;
-        r.body_mut().read_json::<Value>().map_err(|e| e.to_string())
+        let mut r = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("x-ibd-token", self.token())
+            .call()
+            .map_err(|e| e.to_string())?;
+        let ok = r.status().is_success();
+        let v = r.body_mut().read_json::<Value>().map_err(|e| e.to_string())?;
+        if ok { Ok(v) } else { Err(v["error"]["message"].as_str().unwrap_or("ibd refused").to_string()) }
     }
 
     /// POST; Ok(reply) on 2xx, Err(ibd's message) otherwise.
     fn post(&self, path: &str, body: Value) -> Result<Value, String> {
-        let mut r = self.agent.post(format!("{}{path}", self.base)).send_json(&body).map_err(|e| e.to_string())?;
+        let mut r = self
+            .agent
+            .post(format!("{}{path}", self.base))
+            .header("x-ibd-token", self.token())
+            .send_json(&body)
+            .map_err(|e| e.to_string())?;
         let ok = r.status().is_success();
         let v = r.body_mut().read_json::<Value>().unwrap_or(Value::Null);
         if ok {
@@ -86,6 +104,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let home = home();
     let api = Api {
         base: format!("http://{}", ibd_address(&home)),
+        home: home.clone(),
         agent: ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(5)))
@@ -93,7 +112,6 @@ fn main() -> Result<(), slint::PlatformError> {
             .into(),
     };
     let ui = AppWindow::new()?;
-    ui.set_connect_hint("systemctl --user start ibd     (or run: ibd run)".into());
 
     let (tx, rx) = mpsc::channel::<Cmd>();
     let weak = ui.as_weak();
@@ -171,6 +189,9 @@ fn snapshots(ui: &AppWindow, dir: PathBuf) {
                 ui.set_page(4);
                 ui.invoke_reload_settings();
             }
+            5.. if !cfg!(debug_assertions) => {
+                let _ = slint::quit_event_loop();
+            }
             5 => {
                 ui.set_page(0);
                 ui.invoke_toggle_pause();
@@ -182,6 +203,7 @@ fn snapshots(ui: &AppWindow, dir: PathBuf) {
             7 => {
                 ui.set_page(3);
                 ui.invoke_make_link();
+                ui.set_pending_remove("machine:homeserver".into());
             }
             8 => {
                 ui.set_page(4);
@@ -192,6 +214,12 @@ fn snapshots(ui: &AppWindow, dir: PathBuf) {
             9 => {
                 ui.set_weekly_budget("".into());
                 ui.invoke_save_settings();
+                ui.invoke_copy("copied-by-ibapp".into());
+            }
+            10 => {
+                ui.set_page(3);
+                ui.set_pending_remove("".into());
+                ui.invoke_remove_machine("homeserver".into());
             }
             _ => {
                 let _ = slint::quit_event_loop();
@@ -206,7 +234,8 @@ fn worker(api: Api, rx: mpsc::Receiver<Cmd>, ui: slint::Weak<AppWindow>) {
     loop {
         let snap = Snapshot::fetch(&api);
         let settings = if load_settings { api.get("/ib/settings").ok() } else { None };
-        load_settings = settings.is_none() && snap.is_none();
+        // Keep asking until the form has been filled once (Save stays off until then).
+        load_settings = settings.is_none();
         let ui2 = ui.clone();
         if ui
             .upgrade_in_event_loop(move |w| {
@@ -352,6 +381,7 @@ fn fill_settings(w: &AppWindow, v: &Value) {
     w.set_friend_kwh(opt("friend_daily_kwh").into());
     w.set_friend_tokens(opt("friend_daily_tokens").into());
     w.set_settings_message("".into());
+    w.set_settings_loaded(true);
 }
 
 fn trim_num(x: f64) -> String {
@@ -359,7 +389,8 @@ fn trim_num(x: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// One poll of ibd.
+/// One poll of ibd. Connected = /ib/status answered; the rest may fail on their own
+/// (e.g. a typo in config.toml breaks only settings).
 struct Snapshot {
     status: Value,
     friends: Value,
@@ -368,12 +399,13 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn fetch(api: &Api) -> Option<Self> {
-        Some(Self {
-            status: api.get("/ib/status").ok()?,
-            friends: api.get("/ib/friends").ok()?,
-            usage: api.get("/ib/usage").ok()?,
-            settings: api.get("/ib/settings").ok()?,
+    fn fetch(api: &Api) -> Result<Self, String> {
+        let status = api.get("/ib/status")?;
+        Ok(Self {
+            status,
+            friends: api.get("/ib/friends").unwrap_or(Value::Null),
+            usage: api.get("/ib/usage").unwrap_or(Value::Null),
+            settings: api.get("/ib/settings").unwrap_or_else(|e| json!({"error": e})),
         })
     }
 }
@@ -412,12 +444,22 @@ fn machine_state(online: bool, info: &Value) -> String {
     }
 }
 
-fn show(w: &AppWindow, snap: Option<Snapshot>) {
-    let Some(Snapshot { status, friends, usage, settings }) = snap else {
-        w.set_connected(false);
-        return;
+fn show(w: &AppWindow, snap: Result<Snapshot, String>) {
+    let Snapshot { status, friends, usage, settings } = match snap {
+        Ok(s) => s,
+        Err(e) => {
+            w.set_connected(false);
+            // Running but refusing us (e.g. no access to control.token) vs not running.
+            w.set_connect_hint(if e.contains("token") || e.contains("only programs") {
+                format!("ibd refused the app: {e}")
+            } else {
+                "systemctl --user start ibd     (or run: ibd run)".into()
+            }.into());
+            return;
+        }
     };
     w.set_connected(true);
+    w.set_settings_error(settings["error"].as_str().unwrap_or("").into());
     let o = &status["owner"];
     let info = &o["info"];
     let set = &settings["settings"];
