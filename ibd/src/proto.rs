@@ -66,4 +66,27 @@ pub struct Info {
     pub runtime: Option<String>,
     /// Model ids and aliases this machine serves while available.
     pub models: Vec<String>,
+    /// The owner's expected-free schedule, human readable, in their time zone.
+    #[serde(default)]
+    pub schedule: Vec<String>,
+    /// Expected-free spans for the next 7 days (UTC unix seconds).
+    #[serde(default)]
+    pub expected_next: Vec<crate::history::Span>,
+    /// When the machine was actually available over the last 7 days.
+    #[serde(default)]
+    pub recent_available: Vec<crate::history::Span>,
+    #[serde(default)]
+    pub stats: Option<Stats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Stats {
+    /// Share of the last 7 days (since the first record, if newer) it was available.
+    pub available_7d: f32,
+    /// Share of the last 7 days the daemon was running at all.
+    pub online_7d: f32,
+    /// Of the time the schedule promised in the last 14 days, the share it was available.
+    pub reliability_14d: Option<f32>,
+    /// How many days of history these numbers are based on.
+    pub history_days: f32,
 }

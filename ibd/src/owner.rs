@@ -35,10 +35,12 @@ pub struct OwnerShared {
     /// Model ids reported by the runtime (filled when it is loaded).
     pub models: Mutex<Vec<String>>,
     pub aliases: Mutex<Vec<String>>,
+    pub history: Arc<crate::history::History>,
+    pub schedule: crate::schedule::Schedule,
 }
 
 impl OwnerShared {
-    pub fn new() -> Arc<Self> {
+    pub fn new(history: Arc<crate::history::History>, schedule: crate::schedule::Schedule) -> Arc<Self> {
         Arc::new(Self {
             available: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
@@ -48,6 +50,8 @@ impl OwnerShared {
             runtime_name: Mutex::new(None),
             models: Mutex::new(Vec::new()),
             aliases: Mutex::new(Vec::new()),
+            history,
+            schedule,
         })
     }
     pub fn available(&self) -> bool {
@@ -59,11 +63,31 @@ impl OwnerShared {
     pub fn info(&self) -> proto::Info {
         let mut models = self.models.lock().unwrap().clone();
         models.extend(self.aliases.lock().unwrap().iter().cloned());
+        use crate::history::{covered, now, overlap};
+        let t = now();
+        let h = &self.history;
+        let first = h.first_record().unwrap_or(t);
+        let week = (t - 7 * 86400).max(first);
+        let fortnight = (t - 14 * 86400).max(first);
+        let pct = |secs: i64, from: i64| if t > from { secs as f32 / (t - from) as f32 } else { 0.0 };
+        let available = h.available_spans(fortnight);
+        let expected = self.schedule.spans(fortnight, t);
+        let expected_secs = covered(&expected, fortnight, t);
         proto::Info {
             available: self.available(),
             status: self.status.lock().unwrap().clone(),
             runtime: self.runtime_name.lock().unwrap().clone(),
             models,
+            schedule: self.schedule.describe(),
+            expected_next: self.schedule.spans(t, t + 7 * 86400),
+            recent_available: h.available_spans(t - 7 * 86400),
+            stats: Some(proto::Stats {
+                available_7d: pct(covered(&available, week, t), week),
+                online_7d: pct(covered(&h.online_spans(week), week, t), week),
+                reliability_14d: (expected_secs > 0)
+                    .then(|| overlap(&expected, &available) as f32 / expected_secs as f32),
+                history_days: (t - first) as f32 / 86400.0,
+            }),
         }
     }
 
@@ -116,6 +140,7 @@ impl Controller {
                         *self.shared.models.lock().unwrap() = self.runtime.models().await;
                         *self.shared.cancel.lock().unwrap() = CancellationToken::new();
                         self.shared.available.store(true, Ordering::SeqCst);
+                        self.shared.history.set_available(true);
                         self.shared.set_status("serving");
                         serving = true;
                         info!("available to friends");
@@ -149,6 +174,7 @@ impl Controller {
 
     async fn drain_and_stop(&mut self) {
         self.shared.available.store(false, Ordering::SeqCst);
+        self.shared.history.set_available(false);
         self.shared.set_status("owner back, finishing requests");
         let deadline = Instant::now() + self.grace;
         while self.shared.inflight() > 0 && Instant::now() < deadline {

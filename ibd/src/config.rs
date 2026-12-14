@@ -42,6 +42,9 @@ pub struct OwnerConfig {
     pub idle_mode: IdleMode,
     /// Don't load the model while the GPU is busier than this (percent). None = no check.
     pub gpu_busy_max: Option<u8>,
+    /// When the owner expects the machine to be free (shown to friends next to the
+    /// real history).
+    pub schedule: Vec<crate::schedule::Window>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -62,6 +65,7 @@ impl Default for OwnerConfig {
             runtime: None,
             idle_mode: IdleMode::Strict,
             gpu_busy_max: Some(30),
+            schedule: Vec::new(),
         }
     }
 }
@@ -153,6 +157,12 @@ idle_mode = "strict"   # "strict": games/video/apps keeping the screen awake blo
                        # "input": only keyboard and mouse count
 gpu_busy_max = 30      # don't load the model while the GPU is busier than this (%)
 # runtime = "rusting"  # which [runtime.*] profile to serve
+
+# When you expect this machine to be free. Friends see it next to the real history.
+# [[owner.schedule]]
+# days = "weekdays"    # "daily", "weekdays", "weekends", or "mon,wed,fri"
+# from = "23:00"
+# to = "08:00"         # earlier than `from` = past midnight
 
 [client]
 listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1

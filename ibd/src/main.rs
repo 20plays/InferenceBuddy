@@ -1,6 +1,8 @@
 mod client;
 mod config;
 mod friends;
+mod history;
+mod schedule;
 mod identity;
 mod idle;
 mod owner;
@@ -146,7 +148,18 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let endpoint = Endpoint::builder(presets::N0).secret_key(key).bind().await?;
     info!(id = %endpoint.id(), "this machine's id");
 
-    let shared = owner::OwnerShared::new();
+    let history = Arc::new(history::History::open(home));
+    {
+        let h = history.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(history::HEARTBEAT_SECS)).await;
+                h.heartbeat();
+            }
+        });
+    }
+    let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
+    let shared = owner::OwnerShared::new(history.clone(), sched);
     let shutdown = CancellationToken::new();
     let mut router = Router::builder(endpoint.clone());
     let mut controller_task = None;
@@ -206,5 +219,6 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         let _ = t.await;
     }
     let _ = router.shutdown().await;
+    history.heartbeat();
     Ok(())
 }
