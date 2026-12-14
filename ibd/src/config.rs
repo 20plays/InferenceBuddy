@@ -1,0 +1,182 @@
+//! Config and data directory layout.
+//!
+//! Everything lives in one "home" directory (default `~/.local/share/inferencebuddy`,
+//! override with `--home` or `IBD_HOME`) so two instances can run side by side for testing:
+//!   config.toml   owner settings, client settings, runtime profiles
+//!   friends.toml  people allowed to use this machine and to be used by it
+//!   secret.key    this machine's identity (mode 0600)
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub owner: OwnerConfig,
+    #[serde(default)]
+    pub client: ClientConfig,
+    #[serde(default)]
+    pub runtime: BTreeMap<String, RuntimeProfile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct OwnerConfig {
+    /// Share this machine with friends at all.
+    pub enabled: bool,
+    /// How long the desktop must be idle before the model is loaded.
+    pub idle_after_s: u64,
+    /// When the owner comes back, how long running requests get to finish.
+    pub grace_s: u64,
+    /// Hard cap on one request's duration (the first, simplest energy limit).
+    pub session_max_s: u64,
+    /// Which `[runtime.<name>]` profile to serve.
+    pub runtime: Option<String>,
+}
+
+impl Default for OwnerConfig {
+    fn default() -> Self {
+        Self { enabled: true, idle_after_s: 300, grace_s: 10, session_max_s: 600, runtime: None }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    /// Local OpenAI-compatible endpoint that forwards to friends' machines.
+    pub listen: String,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self { listen: "127.0.0.1:11500".into() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuntimeProfile {
+    pub name: Option<String>,
+    /// Command to start the runtime. `~/` is expanded. Ignored when `manage = false`.
+    #[serde(default)]
+    pub start: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+    /// Base URL of the runtime's OpenAI-compatible API, e.g. http://127.0.0.1:18080
+    pub endpoint: String,
+    /// "METHOD /path" that returns 2xx once the model is loaded.
+    #[serde(default = "default_probe")]
+    pub ready_probe: String,
+    #[serde(default = "default_ready_timeout")]
+    pub ready_timeout_s: u64,
+    #[serde(default)]
+    pub post_start: Vec<HttpHook>,
+    #[serde(default = "default_stop_timeout")]
+    pub stop_timeout_s: u64,
+    /// false = the runtime is already running and managed by someone else;
+    /// the daemon only probes it and never starts or stops it.
+    #[serde(default = "default_true")]
+    pub manage: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HttpHook {
+    pub method: String,
+    pub path: String,
+    pub body: Option<String>,
+}
+
+fn default_probe() -> String {
+    "GET /v1/models".into()
+}
+fn default_ready_timeout() -> u64 {
+    300
+}
+fn default_stop_timeout() -> u64 {
+    15
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Friends {
+    #[serde(default, rename = "friend")]
+    pub friends: Vec<Friend>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Friend {
+    pub name: String,
+    /// iroh endpoint id (public key).
+    pub id: String,
+}
+
+pub const DEFAULT_CONFIG: &str = r#"# InferenceBuddy daemon config
+
+[owner]
+enabled = true
+idle_after_s = 300     # desktop idle this long -> load the model
+grace_s = 10           # owner came back -> running requests get this long
+session_max_s = 600    # one request may run at most this long
+# runtime = "rusting"  # which [runtime.*] profile to serve
+
+[client]
+listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
+
+# Example profile wrapping an existing launch script:
+# [runtime.rusting]
+# name = "Qwen4-35B-A3B (RustingStrata)"
+# start = ["~/AI/qwen4-gsq-rco/run-rusting.sh"]
+# env = { PORT = "18080" }
+# endpoint = "http://127.0.0.1:18080"
+# ready_probe = "GET /v1/models"
+# ready_timeout_s = 300
+# post_start = [{ method = "POST", path = "/v1/vram", body = '{"reserve_mib":2048}' }]
+# stop_timeout_s = 15
+# manage = true   # false = attach to a server you start yourself
+"#;
+
+pub fn home_dir(arg: Option<PathBuf>) -> Result<PathBuf> {
+    let dir = match arg.or_else(|| std::env::var_os("IBD_HOME").map(PathBuf::from)) {
+        Some(d) => d,
+        None => dirs::data_dir().context("no data dir")?.join("inferencebuddy"),
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
+pub fn load_config(home: &Path) -> Result<Config> {
+    let path = home.join("config.toml");
+    if !path.exists() {
+        std::fs::write(&path, DEFAULT_CONFIG)?;
+    }
+    let text = std::fs::read_to_string(&path)?;
+    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+}
+
+pub fn load_friends(home: &Path) -> Result<Friends> {
+    let path = home.join("friends.toml");
+    if !path.exists() {
+        return Ok(Friends::default());
+    }
+    let text = std::fs::read_to_string(&path)?;
+    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+}
+
+pub fn save_friends(home: &Path, friends: &Friends) -> Result<()> {
+    std::fs::write(home.join("friends.toml"), toml::to_string_pretty(friends)?)?;
+    Ok(())
+}
+
+pub fn expand_tilde(s: &str) -> String {
+    match (s.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        _ => s.to_string(),
+    }
+}

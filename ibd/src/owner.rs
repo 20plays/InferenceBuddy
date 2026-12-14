@@ -1,0 +1,244 @@
+//! Owner side: load the model while the desktop is idle and serve friends' requests.
+
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use futures_util::StreamExt;
+use iroh::{
+    EndpointId,
+    endpoint::{Connection, RecvStream, SendStream},
+    protocol::{AcceptError, ProtocolHandler},
+};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::{
+    proto::{self, ReqHead, RespHead},
+    runtime::Runtime,
+};
+
+/// State shared between the idle controller, the request handler and the status page.
+#[derive(Debug)]
+pub struct OwnerShared {
+    available: AtomicBool,
+    inflight: AtomicUsize,
+    cancel: Mutex<CancellationToken>,
+    pub status: Mutex<String>,
+    pub idle: AtomicBool,
+}
+
+impl OwnerShared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            available: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
+            cancel: Mutex::new(CancellationToken::new()),
+            status: Mutex::new("waiting for idle".into()),
+            idle: AtomicBool::new(false),
+        })
+    }
+    pub fn available(&self) -> bool {
+        self.available.load(Ordering::SeqCst)
+    }
+    pub fn inflight(&self) -> usize {
+        self.inflight.load(Ordering::SeqCst)
+    }
+    fn set_status(&self, s: impl Into<String>) {
+        *self.status.lock().unwrap() = s.into();
+    }
+}
+
+pub struct Controller {
+    pub shared: Arc<OwnerShared>,
+    pub runtime: Runtime,
+    pub grace: Duration,
+}
+
+impl Controller {
+    /// Follow the idle signal: idle -> start runtime and accept requests;
+    /// owner back -> stop accepting, give running requests `grace`, then stop the runtime.
+    pub async fn run(mut self, mut idle: watch::Receiver<bool>, shutdown: CancellationToken) {
+        let mut serving = false;
+        loop {
+            let is_idle = *idle.borrow_and_update();
+            self.shared.idle.store(is_idle, Ordering::SeqCst);
+            if is_idle && !serving {
+                self.shared.set_status("loading model");
+                match self.runtime.start().await {
+                    Ok(()) => {
+                        *self.shared.cancel.lock().unwrap() = CancellationToken::new();
+                        self.shared.available.store(true, Ordering::SeqCst);
+                        self.shared.set_status("serving");
+                        serving = true;
+                        info!("available to friends");
+                    }
+                    Err(e) => {
+                        warn!("could not start runtime: {e:#}");
+                        self.shared.set_status(format!("runtime error: {e:#}"));
+                        // Retry on the next idle change, or after a minute.
+                        tokio::select! {
+                            _ = idle.changed() => {}
+                            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                            _ = shutdown.cancelled() => break,
+                        }
+                        continue;
+                    }
+                }
+            } else if !is_idle && serving {
+                self.drain_and_stop().await;
+                serving = false;
+                self.shared.set_status("waiting for idle");
+            }
+            tokio::select! {
+                r = idle.changed() => if r.is_err() { break },
+                _ = shutdown.cancelled() => break,
+            }
+        }
+        if serving {
+            self.drain_and_stop().await;
+        }
+    }
+
+    async fn drain_and_stop(&mut self) {
+        self.shared.available.store(false, Ordering::SeqCst);
+        self.shared.set_status("owner back, finishing requests");
+        let deadline = Instant::now() + self.grace;
+        while self.shared.inflight() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let cut = self.shared.inflight();
+        if cut > 0 {
+            info!(requests = cut, "grace period over, ending running requests");
+        }
+        self.shared.cancel.lock().unwrap().cancel();
+        self.shared.set_status("unloading model");
+        self.runtime.stop().await;
+        info!("no longer available");
+    }
+}
+
+/// Handles incoming iroh connections from friends.
+#[derive(Debug, Clone)]
+pub struct Handler {
+    pub shared: Arc<OwnerShared>,
+    pub friends: Arc<HashSet<EndpointId>>,
+    pub endpoint: String,
+    pub http: reqwest::Client,
+    pub session_max: Duration,
+}
+
+impl ProtocolHandler for Handler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        // Strangers are dropped before a single byte is read.
+        if !self.friends.contains(&peer) {
+            info!(peer = %peer.fmt_short(), "refused connection from non-friend");
+            conn.close(1u32.into(), b"not a friend");
+            return Ok(());
+        }
+        while let Ok((send, recv)) = conn.accept_bi().await {
+            let h = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = h.serve(peer, send, recv).await {
+                    warn!(peer = %peer.fmt_short(), "request failed: {e:#}");
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+struct InflightGuard(Arc<OwnerShared>);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn reply(send: &mut SendStream, status: u16, err: &str) -> anyhow::Result<()> {
+    let head = RespHead { status, content_type: None, ib_error: Some(err.into()) };
+    proto::write_head(send, &head).await?;
+    send.finish()?;
+    Ok(())
+}
+
+impl Handler {
+    async fn serve(&self, peer: EndpointId, mut send: SendStream, mut recv: RecvStream) -> anyhow::Result<()> {
+        let head: ReqHead = proto::read_head(&mut recv).await?;
+        let body = recv.read_to_end(proto::MAX_BODY).await?;
+        if !proto::path_allowed(&head.path) {
+            return reply(&mut send, 403, "path_not_allowed").await;
+        }
+        self.shared.inflight.fetch_add(1, Ordering::SeqCst);
+        let _guard = InflightGuard(self.shared.clone());
+        // Checked after counting ourselves in, so a drain can't miss this request.
+        if !self.shared.available() {
+            return reply(&mut send, 503, "not_available").await;
+        }
+        let cancel = self.shared.cancel.lock().unwrap().clone();
+        let started = Instant::now();
+        // Only metadata is logged, never request or response text.
+        info!(peer = %peer.fmt_short(), path = %head.path, bytes = body.len(), "request");
+
+        let method: reqwest::Method = head.method.parse()?;
+        let mut req = self.http.request(method, format!("{}{}", self.endpoint, head.path)).body(body);
+        if let Some(ct) = &head.content_type {
+            req = req.header("content-type", ct);
+        }
+        let resp = tokio::select! {
+            r = req.send() => r,
+            _ = cancel.cancelled() => { send.reset(1u32.into())?; return Ok(()) }
+        };
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("runtime request failed: {e}");
+                return reply(&mut send, 502, "runtime_error").await;
+            }
+        };
+        let rh = RespHead {
+            status: resp.status().as_u16(),
+            content_type: resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from),
+            ib_error: None,
+        };
+        proto::write_head(&mut send, &rh).await?;
+
+        let deadline = tokio::time::sleep(self.session_max);
+        tokio::pin!(deadline);
+        let mut stream = resp.bytes_stream();
+        let outcome = loop {
+            tokio::select! {
+                chunk = stream.next() => match chunk {
+                    Some(Ok(bytes)) => send.write_all(&bytes).await?,
+                    Some(Err(e)) => break format!("runtime stream error: {e}"),
+                    None => break "done".into(),
+                },
+                _ = cancel.cancelled() => break "cut: owner came back".into(),
+                _ = &mut deadline => break "cut: session limit".into(),
+            }
+        };
+        if outcome == "done" {
+            send.finish()?;
+        } else {
+            send.reset(1u32.into())?;
+        }
+        info!(
+            peer = %peer.fmt_short(),
+            status = rh.status,
+            secs = started.elapsed().as_secs_f32(),
+            "{outcome}"
+        );
+        Ok(())
+    }
+}

@@ -18,3 +18,16 @@ Share idle PC compute with friends so you can all run AI models.
 ## Status
 
 Idea stage. No code yet.
+
+## Trying the daemon (milestone 1)
+
+```bash
+cargo build
+./target/debug/ibd id                       # your id: send it to a friend
+./target/debug/ibd friend add sam <sams-id>
+./target/debug/ibd run                      # edit ~/.local/share/inferencebuddy/config.toml first
+./target/debug/ibd status
+```
+
+Point any OpenAI client at `http://127.0.0.1:11500/v1`. Requests go to the first friend whose machine is idle and serving.
+`scripts/mock-openai.py` is a fake model server for testing without loading a real model.
