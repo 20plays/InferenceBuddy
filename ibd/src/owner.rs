@@ -1,7 +1,6 @@
 //! Owner side: load the model while the desktop is idle and serve friends' requests.
 
 use std::{
-    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -142,7 +141,7 @@ impl Controller {
 #[derive(Debug, Clone)]
 pub struct Handler {
     pub shared: Arc<OwnerShared>,
-    pub friends: Arc<HashSet<EndpointId>>,
+    pub friends: crate::friends::FriendBook,
     pub endpoint: String,
     pub http: reqwest::Client,
     pub session_max: Duration,
@@ -158,6 +157,11 @@ impl ProtocolHandler for Handler {
             return Ok(());
         }
         while let Ok((send, recv)) = conn.accept_bi().await {
+            // Removed from the friend list while connected: drop them.
+            if !self.friends.contains(&peer) {
+                conn.close(1u32.into(), b"not a friend");
+                break;
+            }
             let h = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = h.serve(peer, send, recv).await {
@@ -207,7 +211,8 @@ impl Handler {
         let cancel = self.shared.cancel.lock().unwrap().clone();
         let started = Instant::now();
         // Only metadata is logged, never request or response text.
-        info!(peer = %peer.fmt_short(), path = %head.path, bytes = body.len(), "request");
+        let who = self.friends.name_of(&peer).unwrap_or_else(|| peer.fmt_short().to_string());
+        info!(friend = %who, path = %head.path, bytes = body.len(), "request");
 
         let method: reqwest::Method = head.method.parse()?;
         let mut req = self.http.request(method, format!("{}{}", self.endpoint, head.path)).body(body);
@@ -265,7 +270,7 @@ impl Handler {
         }
         let outcome = outcome.unwrap_or("done");
         info!(
-            peer = %peer.fmt_short(),
+            friend = %who,
             status = rh.status,
             secs = started.elapsed().as_secs_f32(),
             "{outcome}"

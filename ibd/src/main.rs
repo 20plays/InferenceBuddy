@@ -1,12 +1,13 @@
 mod client;
 mod config;
+mod friends;
 mod identity;
 mod idle;
 mod owner;
 mod proto;
 mod runtime;
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -111,7 +112,7 @@ fn friend_cmd(home: &std::path::Path, cmd: FriendCmd) -> Result<()> {
             }
             friends.friends.push(Friend { name: name.clone(), id: parsed.to_string() });
             config::save_friends(home, &friends)?;
-            println!("added {name}. Restart ibd to apply.");
+            println!("added {name}.");
         }
         FriendCmd::Remove { name } => {
             let before = friends.friends.len();
@@ -120,7 +121,7 @@ fn friend_cmd(home: &std::path::Path, cmd: FriendCmd) -> Result<()> {
                 bail!("no friend named {name}");
             }
             config::save_friends(home, &friends)?;
-            println!("removed {name}. Restart ibd to apply.");
+            println!("removed {name}.");
         }
         FriendCmd::List => {
             for f in &friends.friends {
@@ -137,17 +138,10 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         warn!("could not disable core dumps: {e}");
     }
     let cfg = config::load_config(home)?;
-    let friends_cfg = config::load_friends(home)?;
-    let key = identity::load_or_create(home)?;
+        let key = identity::load_or_create(home)?;
 
-    let mut friends = Vec::new();
-    for f in friends_cfg.friends {
-        match f.id.parse::<EndpointId>() {
-            Ok(id) => friends.push((f, id)),
-            Err(e) => warn!(friend = %f.name, "skipping friend with bad id: {e}"),
-        }
-    }
-    let friend_ids: Arc<HashSet<EndpointId>> = Arc::new(friends.iter().map(|(_, id)| *id).collect());
+    let friends = friends::FriendBook::load(home)?;
+    friends.spawn_watch(home.to_path_buf());
 
     let endpoint = Endpoint::builder(presets::N0).secret_key(key).bind().await?;
     info!(id = %endpoint.id(), "this machine's id");
@@ -168,7 +162,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
             proto::ALPN,
             owner::Handler {
                 shared: shared.clone(),
-                friends: friend_ids.clone(),
+                friends: friends.clone(),
                 endpoint: rt.endpoint().to_string(),
                 http: rt.http().clone(),
                 session_max: Duration::from_secs(cfg.owner.session_max_s),
@@ -191,7 +185,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
 
     let state = client::ClientState {
         endpoint: endpoint.clone(),
-        friends: Arc::new(friends),
+        friends,
         conns: Default::default(),
         owner: shared,
         runtime_name,

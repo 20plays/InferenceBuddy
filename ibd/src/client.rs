@@ -18,7 +18,7 @@ use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 use crate::{
-    config::Friend,
+
     owner::OwnerShared,
     proto::{self, ReqHead, RespHead},
 };
@@ -26,7 +26,7 @@ use crate::{
 #[derive(Clone)]
 pub struct ClientState {
     pub endpoint: Endpoint,
-    pub friends: Arc<Vec<(Friend, EndpointId)>>,
+    pub friends: crate::friends::FriendBook,
     pub conns: Arc<Mutex<HashMap<EndpointId, Connection>>>,
     pub owner: Arc<OwnerShared>,
     pub runtime_name: Option<String>,
@@ -56,7 +56,7 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
             "inflight": s.owner.inflight(),
             "runtime": s.runtime_name,
         },
-        "friends": s.friends.iter().map(|(f, _)| &f.name).collect::<Vec<_>>(),
+        "friends": s.friends.snapshot().into_iter().map(|(f, _)| f.name).collect::<Vec<_>>(),
     }))
 }
 
@@ -91,10 +91,11 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     if !proto::path_allowed(&path) {
         return err(StatusCode::NOT_FOUND, "not an allowed /v1 path");
     }
-    if s.friends.is_empty() {
+    let friends = s.friends.snapshot();
+    if friends.is_empty() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no friends added yet");
     }
-    for (friend, id) in s.friends.iter() {
+    for (friend, id) in friends.iter() {
         let head = ReqHead { method: method.clone(), path: path.clone(), content_type: content_type.clone() };
         match try_friend(&s, *id, &head, &body).await {
             Ok((rh, _)) if rh.ib_error.as_deref() == Some("not_available") => {
