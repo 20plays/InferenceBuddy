@@ -579,6 +579,7 @@ fn print_friends(rows: &serde_json::Value) {
     // Your own machines first, then each friend's machines together.
     let mut rows: Vec<&serde_json::Value> = rows.iter().collect();
     rows.sort_by_key(|r| (r["own"].as_bool() != Some(true), r["name"].as_str().unwrap_or("").to_string()));
+    let mut warned = std::collections::HashSet::new();
     for r in rows {
         let person = r["name"].as_str().unwrap_or("?");
         let machine = r["machine"].as_str().unwrap_or("");
@@ -624,10 +625,13 @@ fn print_friends(rows: &serde_json::Value) {
                 println!("{:<22} speed: {tps} tok/s, first token after {ttft}", "");
             }
         }
-        for s in r["snoop"].as_array().into_iter().flatten() {
+        // Shown once per person: it covers all their machines.
+        let key = r["key"].as_str().unwrap_or("").to_string();
+        let first_of_person = warned.insert(key);
+        for s in r["snoop"].as_array().into_iter().flatten().filter(|_| first_of_person) {
             let via = s["via"].as_str().map(|v| format!(" (reported by {v})")).unwrap_or_default();
             let at = s["at"].as_i64().unwrap_or(0);
-            println!("{:<22} WARNING: a debugger attached to their model on {}{via}", "", when(at));
+            println!("{:<22} WARNING: a debugger attached to a model of theirs on {}{via}; none of their machines get your prompts", "", when(at));
         }
         // A friend who doesn't share has no privacy report to show.
         let shares = !info["runtime"].is_null();

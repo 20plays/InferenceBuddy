@@ -17,11 +17,15 @@ Share idle PC compute with friends so you can all run AI models.
 
 ## Status
 
-Early development. The daemon (`ibd/`) has been tested as two instances on one PC with a fake model server. Tested so far:
+Early development. The daemon (`ibd/`) has been tested as several instances on one PC with a fake model server. Tested so far:
 - requests stream over iroh, and strangers are refused;
 - the session limit and the "owner came back" stop work;
 - the model sandbox, swap-off and the debugger check work;
 - snooping reports reach friends, survive the owner deleting their record, and reach a friend who was offline at the time through another friend;
+- invites: pairing both ways, a used or expired code refused; linking a second machine, which friends learn about by themselves and which gets the friend list; removing a machine, which friends then refuse;
+- own machines: served without allowances, kept out of the sharing totals, and still served when the energy budget has run out for friends;
+- on_demand: loads at the first request (2 s with the fake server), unloads when quiet; always: loads at start;
+- a debugger on one of someone's machines blocks all their machines, even after they remove that machine;
 - RustingStrata with the real model inside the sandbox: loads, answers through a friend at the same speed as without ibd, saves its expert profile, and unloads cleanly.
 
 Not yet tested: real KDE idle detection and two separate PCs. See DESIGN.md.
@@ -55,6 +59,8 @@ Run it in the background (starts with your desktop session):
 mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now ibd
 ```
+
+On a server, also run `loginctl enable-linger` once, so the service runs without anyone logged in. Without a systemd user session, ibd can't keep the model out of swap and won't share (its status says so).
 
 Point any OpenAI client at `http://127.0.0.1:11500/v1`. `GET /v1/models` lists models your available friends serve, and a request goes to a friend serving the model it names.
 

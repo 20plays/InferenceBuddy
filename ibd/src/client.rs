@@ -331,7 +331,8 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
                 "online": seen.as_ref().is_some_and(|x| x.fresh()),
                 "last_seen": seen.as_ref().map(|x| x.unix),
                 "info": seen.map(|x| x.info),
-                "snoop": s.presence.snoops().about(&id).into_iter()
+                // Reports about any of this person's machines, removed ones included.
+                "snoop": s.presence.snoops().about_person_detail(&f.key).into_iter()
                     .map(|(at, via)| serde_json::json!({"at": at, "via": via}))
                     .collect::<Vec<_>>(),
             })

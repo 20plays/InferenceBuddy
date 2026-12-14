@@ -157,7 +157,7 @@ pub fn wrap(start: &[String], spec: &Spec, no_swap: bool) -> Result<(PathBuf, Ve
 pub fn private_dir(tag: &str) -> Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .context("XDG_RUNTIME_DIR is not set; can't make a private folder in RAM")?
+        .context("XDG_RUNTIME_DIR is not set, so there's no private folder in RAM (run ibd as a systemd user service; on a server also `loginctl enable-linger`)")?
         .join("inferencebuddy");
     std::fs::create_dir_all(&base)?;
     use std::os::unix::fs::PermissionsExt;

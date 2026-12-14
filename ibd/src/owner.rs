@@ -354,7 +354,13 @@ impl Controller {
                                 self.runtime.stop().await;
                                 let why = missing.join(", ");
                                 warn!(missing = %why, "not sharing: this machine doesn't pass every privacy check");
-                                self.shared.set_status(format!("not sharing: lacks {why}"));
+                                let hint = if missing.contains(&"no_swap") && !crate::sandbox::swap_scope_works() {
+                                    // Typical on a server started outside a login session.
+                                    " (needs a systemd user session: run ibd as a user service and `loginctl enable-linger`)"
+                                } else {
+                                    ""
+                                };
+                                self.shared.set_status(format!("not sharing: lacks {why}{hint}"));
                                 self.shared.stay_off.store(true, Ordering::SeqCst);
                                 continue;
                             }
@@ -729,6 +735,10 @@ impl Handler {
         };
         // Dropping the stream closes the HTTP connection to the runtime.
         drop(stream);
+        // A long reply counts as recent use: on_demand doesn't unload right after it.
+        if outcome.is_none() {
+            self.shared.note_demand(who.own);
+        }
         let (first, last) = counter.times();
         let tokens = counter.finish();
         let timing = crate::usage::Counter::timing(started, first, last, tokens.completion);
