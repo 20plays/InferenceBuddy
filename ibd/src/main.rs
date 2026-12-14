@@ -177,10 +177,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         let (idle_rx, tx) = idle::spawn(if force_idle {
             idle::IdleSource::Forced
         } else {
-            idle::IdleSource::Wayland(Duration::from_secs(cfg.owner.idle_after_s))
+            idle::IdleSource::Wayland(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
         })?;
         idle_test_tx = tx;
-        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, grace: Duration::from_secs(cfg.owner.grace_s) };
+        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, grace: Duration::from_secs(cfg.owner.grace_s),
+            gpu_busy_max: if force_idle { None } else { cfg.owner.gpu_busy_max },
+        };
         controller_task = Some(tokio::spawn(ctl.run(idle_rx, shutdown.clone())));
     } else {
         info!("not sharing this machine (no owner.runtime set); requester only");

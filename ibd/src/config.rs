@@ -37,11 +37,32 @@ pub struct OwnerConfig {
     pub session_max_s: u64,
     /// Which `[runtime.<name>]` profile to serve.
     pub runtime: Option<String>,
+    /// "strict": respect every keep-awake request (games, video, apps).
+    /// "input": idle means no keyboard/mouse input, whatever apps ask for.
+    pub idle_mode: IdleMode,
+    /// Don't load the model while the GPU is busier than this (percent). None = no check.
+    pub gpu_busy_max: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdleMode {
+    #[default]
+    Strict,
+    Input,
 }
 
 impl Default for OwnerConfig {
     fn default() -> Self {
-        Self { enabled: true, idle_after_s: 300, grace_s: 10, session_max_s: 600, runtime: None }
+        Self {
+            enabled: true,
+            idle_after_s: 300,
+            grace_s: 10,
+            session_max_s: 600,
+            runtime: None,
+            idle_mode: IdleMode::Strict,
+            gpu_busy_max: Some(30),
+        }
     }
 }
 
@@ -124,6 +145,9 @@ enabled = true
 idle_after_s = 300     # desktop idle this long -> load the model
 grace_s = 10           # owner came back -> running requests get this long
 session_max_s = 600    # one request may run at most this long
+idle_mode = "strict"   # "strict": games/video/apps keeping the screen awake block sharing
+                       # "input": only keyboard and mouse count
+gpu_busy_max = 30      # don't load the model while the GPU is busier than this (%)
 # runtime = "rusting"  # which [runtime.*] profile to serve
 
 [client]

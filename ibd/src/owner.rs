@@ -59,6 +59,7 @@ pub struct Controller {
     pub shared: Arc<OwnerShared>,
     pub runtime: Runtime,
     pub grace: Duration,
+    pub gpu_busy_max: Option<u8>,
 }
 
 impl Controller {
@@ -70,6 +71,19 @@ impl Controller {
             let is_idle = *idle.borrow_and_update();
             self.shared.idle.store(is_idle, Ordering::SeqCst);
             if is_idle && !serving {
+                // Someone else (a game, the owner's own model) is using the GPU: wait.
+                if let Some(max) = self.gpu_busy_max
+                    && let Some(busy) = crate::idle::gpu_busy_percent()
+                    && busy > max
+                {
+                    self.shared.set_status(format!("GPU busy ({busy}%), waiting"));
+                    tokio::select! {
+                        _ = idle.changed() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                        _ = shutdown.cancelled() => break,
+                    }
+                    continue;
+                }
                 self.shared.set_status("loading model");
                 match self.runtime.start().await {
                     Ok(()) => {
