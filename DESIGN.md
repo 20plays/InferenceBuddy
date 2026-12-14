@@ -98,7 +98,7 @@ What the daemon does:
 
 ## Availability and schedules
 
-- Every daemon records its own availability (idle, serving, offline) in small time buckets and signs them.
+- Every daemon records its own availability (online, and actually serving) as time spans. Friends fetch it straight from the owner over iroh, which already proves who sent it; signing the records only becomes necessary once coordinators relay them.
 - Owners post an **expected schedule**, e.g. "usually free weeknights 23:00–08:00".
 - The app shows both together, expected versus actual, plus a reliability score: how often the machine was really available when it said it would be.
 

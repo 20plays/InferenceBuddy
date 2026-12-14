@@ -42,6 +42,8 @@ enum Cmd {
     },
     /// Show what the running daemon is doing.
     Status,
+    /// Show friends: available now, history, schedule, reliability.
+    Friends,
     /// Diagnose idle detection: print idle events with and without inhibitors.
     IdleProbe {
         #[arg(long, default_value_t = 10)]
@@ -92,6 +94,12 @@ async fn main() -> Result<()> {
             let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
             let v: serde_json::Value = resp.json().await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::Friends => {
+            let cfg = config::load_config(&home)?;
+            let url = format!("http://{}/ib/friends", cfg.client.listen);
+            let resp = reqwest::get(&url).await.with_context(|| format!("is ibd running? ({url})"))?;
+            print_friends(&resp.json().await?);
         }
         Cmd::IdleProbe { after, run_for } => {
             tokio::task::spawn_blocking(move || {
@@ -221,4 +229,50 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let _ = router.shutdown().await;
     history.heartbeat();
     Ok(())
+}
+
+fn print_friends(rows: &serde_json::Value) {
+    use chrono::{Local, TimeZone};
+    let Some(rows) = rows.as_array().filter(|r| !r.is_empty()) else {
+        println!("No friends yet. Add one with: ibd friend add <name> <id>");
+        return;
+    };
+    let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{:.0}%", v * 100.0));
+    let when = |ts: i64| {
+        Local.timestamp_opt(ts, 0).single().map_or("?".into(), |d| d.format("%a %H:%M").to_string())
+    };
+    println!("{:<14} {:<26} {:>9} {:>11}  MODELS", "FRIEND", "NOW", "AVAIL 7D", "RELIABLE");
+    for r in rows {
+        let name = r["name"].as_str().unwrap_or("?");
+        let info = &r["info"];
+        if info.is_null() {
+            println!("{name:<14} {:<26} {:>9} {:>11}  -", "unreachable / not sharing", "-", "-");
+            continue;
+        }
+        let now = if info["available"].as_bool() == Some(true) {
+            "available".to_string()
+        } else {
+            info["status"].as_str().unwrap_or("?").to_string()
+        };
+        let stats = &info["stats"];
+        let models: Vec<&str> = info["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect();
+        println!(
+            "{name:<14} {:<26} {:>9} {:>11}  {}",
+            now.chars().take(26).collect::<String>(),
+            pct(stats["available_7d"].as_f64()),
+            pct(stats["reliability_14d"].as_f64()),
+            if models.is_empty() { "-".into() } else { models.join(", ") }
+        );
+        for line in info["schedule"].as_array().into_iter().flatten().filter_map(|l| l.as_str()) {
+            println!("{:<14} expects to be free: {line}", "");
+        }
+        if let Some(next) = info["expected_next"].as_array().and_then(|a| a.first()) {
+            let (a, b) = (next["from"].as_i64().unwrap_or(0), next["to"].as_i64().unwrap_or(0));
+            println!("{:<14} next expected: {} - {} (your time)", "", when(a), when(b));
+        }
+        if let Some(days) = stats["history_days"].as_f64().filter(|d| *d < 7.0) {
+            let span = if days < 1.0 { format!("{:.0} hours", days * 24.0) } else { format!("{days:.1} days") };
+            println!("{:<14} (only {span} of history so far, so these numbers are rough)", "");
+        }
+    }
 }
