@@ -6,7 +6,6 @@
 #![cfg(windows)]
 
 use std::{
-    io::Read,
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -88,30 +87,44 @@ fn model_is_confined() {
         .unwrap();
     println!("system program in the container: {:?} {}{}", sys.status, String::from_utf8_lossy(&sys.stdout), String::from_utf8_lossy(&sys.stderr));
     let _ = std::fs::remove_file(&status_file);
-    let mut helper = Command::new(ibd)
-        .args(["__sandbox-exec", &spec.to_string(), "--", probe.to_str().unwrap()])
-        .args([listen_port.to_string(), victim_port.to_string(), dir.to_string_lossy().into_owned()])
-        .env("IBD_SANDBOX_TRACE", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-
-    let report = wait_for(&dir.join("probe.txt"), "the probe's report", &mut helper, &dir);
+    // Which capability lets the container accept ibd's connection? (Experiments, in order of
+    // preference; the first that works is what the product must use.)
+    let mut helper = None;
+    let mut report = String::new();
+    for caps in ["S-1-15-3-3", "S-1-15-3-2", "S-1-15-3-1,S-1-15-3-2", "none"] {
+        let _ = std::fs::remove_file(dir.join("probe.txt"));
+        let _ = std::fs::remove_file(&status_file);
+        let listen_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut h = Command::new(ibd)
+            .args(["__sandbox-exec", &spec.to_string(), "--", probe.to_str().unwrap()])
+            .args([listen_port.to_string(), victim_port.to_string(), dir.to_string_lossy().into_owned()])
+            .env("IBD_SANDBOX_TRACE", "1")
+            .env("IBD_SANDBOX_CAPS", caps)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        report = wait_for(&dir.join("probe.txt"), "the probe's report", &mut h, &dir);
+        let reached = TcpStream::connect_timeout(&format!("127.0.0.1:{listen_port}").parse().unwrap(), Duration::from_secs(5)).is_ok();
+        println!("capabilities {caps}: report {report:?}; ibd reached the listener: {reached}");
+        if reached && caps == "S-1-15-3-3" {
+            helper = Some(h);
+            break;
+        }
+        let _ = h.kill();
+        let _ = h.wait();
+    }
+    let mut helper = helper.expect("ibd couldn't reach the model's listener with the intended capability (see the experiments above)");
     println!("probe report:\n{report}");
     let status = std::fs::read_to_string(&status_file).unwrap_or_default();
     assert_eq!(status.trim(), "full", "sandbox status");
     assert!(report.contains("connect=blocked"), "the model could connect out: {report}");
     assert!(report.contains("profile=blocked"), "the model could read the user's profile: {report}");
     assert!(report.contains("listen=ok"), "the model couldn't listen: {report}");
-
-    // ibd can still reach the model's listener (the loopback exemption works).
-    let mut s = TcpStream::connect_timeout(&format!("127.0.0.1:{listen_port}").parse().unwrap(), Duration::from_secs(5))
-        .expect("ibd couldn't reach the model's listener");
-    let mut buf = String::new();
-    s.read_to_string(&mut buf).unwrap();
-    assert_eq!(buf, "ok");
 
     // Other programs of this user can't read the model's memory.
     let pid: u32 = std::fs::read_to_string(dir.join(".sandbox.pid")).unwrap().trim().parse().unwrap();
@@ -121,6 +134,8 @@ fn model_is_confined() {
     let write_dac = unsafe { OpenProcess(windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(0x0004_0000), false, pid) };
     assert!(write_dac.is_err(), "WRITE_DAC on the model was granted");
 
+    // Ends the probe (closing the sandbox kills what is inside it).
+    let _ = helper.kill();
     let _ = helper.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }

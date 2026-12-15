@@ -30,4 +30,6 @@ fn main() {
     {
         let _ = s.write_all(b"ok");
     }
+    // Stay alive: the test inspects this process, then ends it by closing the sandbox.
+    std::thread::sleep(Duration::from_secs(120));
 }

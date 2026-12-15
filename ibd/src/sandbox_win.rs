@@ -179,18 +179,24 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
     // A container with no capabilities can't accept connections at all, loopback exemption or
     // not. "privateNetworkClientServer" (S-1-15-3-3) is the smallest one that lets it listen;
     // the firewall filter installed by the setup still blocks every connection it makes.
-    let cap_sid = {
-        let text = wide(LISTEN_CAPABILITY);
-        let mut sid = PSID::default();
-        unsafe { windows::Win32::Security::Authorization::ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut sid) }
-            .map_err(|e| anyhow::anyhow!("capability SID: {e}"))?;
-        sid
+    // IBD_SANDBOX_CAPS (with IBD_SANDBOX_TRACE) overrides the list, for the acceptance test's
+    // experiments: comma-separated capability SIDs, or "none".
+    let wanted: Vec<String> = match (std::env::var_os("IBD_SANDBOX_TRACE"), std::env::var("IBD_SANDBOX_CAPS")) {
+        (Some(_), Ok(list)) => list.split(',').filter(|c| *c != "none" && !c.is_empty()).map(String::from).collect(),
+        _ => vec![LISTEN_CAPABILITY.to_string()],
     };
-    let mut cap = SID_AND_ATTRIBUTES { Sid: cap_sid, Attributes: 4 /* SE_GROUP_ENABLED */ };
+    let mut cap_list: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+    for text in &wanted {
+        let w = wide(text);
+        let mut cap_sid = PSID::default();
+        unsafe { windows::Win32::Security::Authorization::ConvertStringSidToSidW(PCWSTR(w.as_ptr()), &mut cap_sid) }
+            .map_err(|e| anyhow::anyhow!("capability SID {text}: {e}"))?;
+        cap_list.push(SID_AND_ATTRIBUTES { Sid: cap_sid, Attributes: 4 /* SE_GROUP_ENABLED */ });
+    }
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid,
-        Capabilities: &mut cap,
-        CapabilityCount: 1,
+        Capabilities: if cap_list.is_empty() { null_mut() } else { cap_list.as_mut_ptr() },
+        CapabilityCount: cap_list.len() as u32,
         Reserved: 0,
     };
     let mut size = 0usize;
