@@ -33,6 +33,12 @@ fn wait_for(path: &Path, what: &str, helper: &mut std::process::Child, dir: &Pat
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         println!("  {}: {:?}", f.file_name().to_string_lossy(), std::fs::read_to_string(f.path()).unwrap_or_default());
     }
+    let mut p = Some(dir.join("sandbox_probe.exe"));
+    while let Some(q) = p {
+        let out = Command::new("icacls").arg(&q).output().unwrap();
+        println!("icacls {}:\n{}", q.display(), String::from_utf8_lossy(&out.stdout));
+        p = q.parent().map(Path::to_path_buf).filter(|d| d.parent().is_some());
+    }
     panic!("timed out waiting for {what} ({}); helper exit: {exit:?}", path.display());
 }
 

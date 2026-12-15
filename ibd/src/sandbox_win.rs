@@ -698,7 +698,9 @@ fn grant_ancestors(path: &Path, sid: PSID, seen: &mut HashSet<PathBuf>) {
             break;
         }
         if d.is_dir() {
-            let _ = grant_dir_handle(&d, sid, TRAVERSE);
+            if let Err(e) = grant_dir_handle(&d, sid, TRAVERSE) {
+                trace(&format!("ancestor {}: {e:#}", d.display()));
+            }
         }
     }
 }
