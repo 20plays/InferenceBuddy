@@ -67,13 +67,16 @@ pub fn profile(spec: &Spec) -> String {
          (allow iokit-open)\n\
          (allow file-read-metadata)\n\
          (allow file-ioctl)\n\
+         (allow system-info)\n\
+         (allow process-info* (target self))\n\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n",
     );
     for dir in SYSTEM_READ {
-        p += &rule("allow file-read*", Path::new(dir));
+        p += &rule("allow file-read* file-map-executable", Path::new(dir));
     }
     for path in &spec.read {
-        p += &rule("allow file-read*", path);
+        // The runtime and its libraries live in these folders.
+        p += &rule("allow file-read* file-map-executable", path);
     }
     for path in &spec.write {
         // The private folder gets everything; a listed file may only be rewritten.
