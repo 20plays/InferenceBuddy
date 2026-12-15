@@ -16,7 +16,9 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
 pub const EXEC_ARG: &str = "__sandbox-exec";
@@ -225,17 +227,15 @@ mod linux {
 mod windows {
     use super::*;
 
-    pub fn exec_main() -> Result<()> {
-        // Windows has no Landlock trampoline: the sandbox is applied by the parent when it
-        // creates the child. Reaching this entry point means an old shortcut or unit file.
-        bail!("{EXEC_ARG} is a Linux-only entry point")
-    }
+    pub use crate::sandbox_win::{exec_main, process_dacl_hardened};
 
-    /// Windows creates the child directly; the AppContainer/job setup lives in the
-    /// Windows sandbox backend. Until that is applied, report no sandbox.
-    pub fn wrap(start: &[String], _spec: &Spec, _no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
-        let prog = PathBuf::from(&start[0]);
-        Ok((prog, start[1..].iter().map(OsString::from).collect()))
+    /// Windows creates the child itself, so `ibd` starts its own binary as the helper that
+    /// applies the AppContainer, job object and process DACL, then waits for the model.
+    pub fn wrap(start: &[String], spec: &Spec, _no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
+        let mut args: Vec<OsString> =
+            vec![EXEC_ARG.into(), serde_json::to_string(spec)?.into(), "--".into()];
+        args.extend(start.iter().map(OsString::from));
+        Ok((own_exe()?, args))
     }
 
     /// A private folder on disk, readable only by this user. Deleted at unload. Unlike
@@ -252,19 +252,22 @@ mod windows {
         Ok(dir)
     }
 
+    /// Windows keeps swap in one pagefile for the whole machine, so this is a machine
+    /// setting rather than a per-process scope: off means no pagefile and no hibernation
+    /// file, for the model and for ibd alike.
     pub fn swap_off_for(_pid: u32) -> bool {
-        // Filled in by the Windows memory posture. Conservative until then: the model is
-        // never assumed to be out of swap.
-        false
+        crate::platform_win::pagefile_off() && crate::platform_win::hibernation_off()
     }
 
+    /// ibd cannot turn swap off by itself on Windows; the owner does it once in Settings.
+    #[allow(dead_code)] // main.rs only re-runs itself inside a scope on Linux.
     pub fn swap_scope_works() -> bool {
         false
     }
 
     /// What the owner can do about `no_swap`.
     pub fn swap_hint() -> &'static str {
-        " (turn the pagefile and hibernation off in Windows settings)"
+        " (turn the pagefile and hibernation off in Windows settings, then restart Windows)"
     }
 
     pub fn own_exe() -> Result<PathBuf> {

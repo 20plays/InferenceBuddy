@@ -15,8 +15,11 @@ use serde::{Deserialize, Serialize};
 /// that do, and a machine that doesn't won't share.
 pub const CHECKS: &[(&str, &str)] = &[
     ("managed", "ibd starts the model itself: its output is discarded and core dumps are off"),
-    ("sandboxed", "the model can't create files or use the network (Landlock); it may only update the files listed"),
-    ("no_swap", "prompts can't be swapped to disk"),
+    (
+        "sandboxed",
+        "the model can't create files or use the network (Landlock on Linux, an AppContainer on Windows); it may only update the files listed",
+    ),
+    ("no_swap", "prompts can't be swapped to disk (no pagefile or hibernate file on Windows)"),
     ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1, or a per-process DACL on Windows)"),
     ("api_key", "other programs on the machine can't use the model's API"),
     ("no_debugger", "no debugger has attached to the model in the last 30 days"),

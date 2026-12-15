@@ -115,7 +115,7 @@ fn set_windows_dacl(path: &Path) -> io::Result<()> {
 
 /// This process's user, as the string form of its SID (`S-1-5-21-...`).
 #[cfg(windows)]
-fn user_sid_string() -> io::Result<String> {
+pub(crate) fn user_sid_string() -> io::Result<String> {
     use windows::{
         Win32::{
             Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},

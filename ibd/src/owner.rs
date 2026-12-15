@@ -501,6 +501,12 @@ impl Controller {
         let mut p = self.shared.privacy.lock().unwrap();
         let p = p.get_or_insert_with(Default::default);
         p.managed = self.runtime.profile.manage;
+        #[cfg(windows)]
+        {
+            // ibd starts the model with output discarded and WER dumps off. If the owner
+            // configured WER LocalDumps, a crash could still write the model's memory.
+            p.managed &= crate::platform_win::dumps_off();
+        }
         p.sandbox = run.sandbox.clone();
         p.model_swap_off = run.swap_off;
         p.api_key = run.api_key;
@@ -509,6 +515,11 @@ impl Controller {
         p.ptrace_scope = crate::privacy::ptrace_scope();
         p.disk_swap = crate::privacy::disk_swap();
         p.ibd_swap_off = crate::sandbox::swap_off_for(std::process::id());
+        #[cfg(windows)]
+        {
+            // Set and verified by the Windows sandbox when the model is started.
+            p.model_dacl = self.runtime.pgid().is_some_and(|pid| crate::platform_win::process_dacl_hardened(pid as u32));
+        }
     }
 
     fn set_available(&self, on: bool) {

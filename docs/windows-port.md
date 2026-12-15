@@ -1,9 +1,15 @@
 # Windows port: implementation plan
 
-Status: plan, owner chose **full hosting** (not use-only). Written against `main` at
-`945f0a9` (0.2.2 + release commit). Supersedes the earlier plan at `windows-port-plan`
-(`95e747d`), which predates `update.rs`, `router.rs`, `capacity.rs`, `calls.rs`,
-`model.rs` and `inspect.rs`.
+Status: **implemented through Phase 3 in this branch**; Phase 4 (app/service UX) and
+Phase 5 (installer, release) remain. The plan below is kept as written; where the code
+differs, the notes in each phase say so. Hosting is not claimed to work until a real
+Windows box passes the acceptance test in section 4: Wine cannot exercise AppContainer,
+the job object, WER, the firewall, or the GPU.
+
+Owner chose **full hosting** (not use-only). Written against `main` at `945f0a9`
+(0.2.2 + release commit). Supersedes the earlier plan at `windows-port-plan` (`95e747d`),
+which predates `update.rs`, `router.rs`, `capacity.rs`, `calls.rs`, `model.rs` and
+`inspect.rs`.
 
 Target: Windows 10/11, x86_64 first (ARM64 later if wanted), per-user, no admin for normal
 use. Linux behaviour must not change. Do not run `cargo fmt --all` in this repo (it breaks
@@ -125,6 +131,11 @@ tests and build are unchanged; `ibd.exe --help` and `ibd.exe id` work under Wine
 
 ### Phase 2 — daemon usable on Windows (1–2 days)
 
+Status: done. `ibd.exe run` starts, creates identity, binds the local API (with the same
+token auth), and serves `/ib/status`. `platform_win.rs` implements specs, idle, GPU busy
+and power, VRAM, pagefile/hibernation, WER dump detection, debugger/handle scanning, and
+the process DACL read-back; each returns "unknown/fail" when the OS doesn't answer.
+
 - Default home `%LOCALAPPDATA%\inferencebuddy` (never Roaming AppData, so `secret.key`
   can't roam to another machine).
 - Signals: `ctrl_c`, `ctrl_break`, `ctrl_close`, `ctrl_shutdown`; no SIGPIPE/SIGTERM.
@@ -145,6 +156,20 @@ iroh, and a Linux friend sees it online; Windows can stream a reply from a Linux
 model.
 
 ### Phase 3 — Windows sandbox and hosting (the large part)
+
+Status: implemented, not yet validated on real hardware. `ibd/src/sandbox_win.rs` is the
+whole backend; `sandbox::wrap` starts `ibd __sandbox-exec SPEC -- model...`, and the helper
+applies the sandbox, verifies it, writes the status file, and waits for the model. The
+one-time loopback exemption is `ibd sandbox-setup` (elevated); without it the model's port
+is unreachable and the run fails closed. Where the plan below differs:
+
+- the private folder gets an owner-only DACL, not a low-integrity label (the AppContainer
+  token is already the restricted side);
+- WER is handled by `SetErrorMode` (inherited before creation) plus the job's
+  `DIE_ON_UNHANDLED_EXCEPTION`; `managed` also fails if the owner configured WER
+  `LocalDumps`, since that could write a crash dump of the model;
+- `no_debugger` reads `ProcessDebugPort` and scans the system handle table for
+  `PROCESS_VM_READ` holders, while the process DACL is what prevents new attachments.
 
 Implement in `sandbox.rs` / `privacy.rs` (Windows branches), with small helpers:
 

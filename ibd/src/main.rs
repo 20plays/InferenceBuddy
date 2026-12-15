@@ -20,6 +20,8 @@ mod proto;
 mod privacy;
 mod runtime;
 mod sandbox;
+#[cfg(windows)]
+mod sandbox_win;
 mod snoop;
 mod strata;
 mod specs;
@@ -102,6 +104,9 @@ enum Cmd {
         #[arg(long)]
         install: bool,
     },
+    /// Windows: allow the model's sandbox to use the local network. Run once as
+    /// administrator; the app offers this too. Does nothing on Linux.
+    SandboxSetup,
 }
 
 #[derive(Subcommand)]
@@ -193,6 +198,12 @@ async fn async_main() -> Result<()> {
             .await??
         }
         Cmd::Run { force_idle } => run(&home, force_idle).await?,
+        Cmd::SandboxSetup => {
+            #[cfg(windows)]
+            println!("{}", sandbox_win::setup()?);
+            #[cfg(not(windows))]
+            println!("Nothing to set up: the Linux sandbox needs no one-time setup.");
+        }
     }
     Ok(())
 }
@@ -340,6 +351,8 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     }
     // Keep prompts out of core dumps and away from same-user ptrace.
     sandbox::disable_dumps();
+    #[cfg(windows)]
+    update::clean_previous();
     let cfg = config::load_config(home)?;
     let key = identity::load_or_create(home)?;
     let me = identity::ensure_person(home, &key)?;

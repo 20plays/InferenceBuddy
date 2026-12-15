@@ -229,6 +229,10 @@ impl Runtime {
         }
         if let Some(private) = &self.private {
             cmd.env("TMPDIR", private);
+            #[cfg(windows)]
+            {
+                cmd.env("TEMP", private).env("TMP", private);
+            }
             if let Some(cache) = &self.cache_home {
                 cmd.env("XDG_CACHE_HOME", cache);
             }
@@ -270,6 +274,7 @@ impl Runtime {
                 self.cleanup();
                 // Shells exit 126 when they may not run a program and 127 when it isn't there;
                 // in the sandbox, 126 nearly always means a program outside the allowed folders.
+                #[cfg(target_os = "linux")]
                 let hint = match status.code() {
                     Some(126) if self.profile.sandbox => {
                         " (it wasn't allowed to run a program: locked down, the model may only run programs from its \
@@ -280,7 +285,18 @@ impl Runtime {
                     Some(127) => " (a program it runs wasn't found: check the paths in the command or script)",
                     _ => "",
                 };
-                bail!("runtime exited during startup: {status}{hint}");
+                #[cfg(not(target_os = "linux"))]
+                let hint = "";
+                // The sandbox helper records why it couldn't apply the sandbox; that reason
+                // is the useful part of the message.
+                let reason = status_file
+                    .as_ref()
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "full")
+                    .map(|s| format!("\n{s}"))
+                    .unwrap_or_default();
+                bail!("runtime exited during startup: {status}{hint}{reason}");
             }
             if self.probe().await {
                 break;
@@ -296,7 +312,7 @@ impl Runtime {
         }
         privacy.swap_off = self.pgid().is_some_and(|p| crate::sandbox::swap_off_for(p as u32));
         if self.profile.sandbox && privacy.sandbox.as_deref() != Some("full") {
-            warn!(landlock = ?privacy.sandbox, "the model's sandbox is not fully enforced on this kernel");
+            warn!(sandbox = ?privacy.sandbox, "the model's sandbox is not fully enforced");
         }
         // The key only protects the model if the server checks it: ask without it.
         if privacy.api_key {
@@ -403,7 +419,7 @@ impl Runtime {
             }
             write.push(path);
         }
-        Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".landlock") })
+        Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".sandbox") })
     }
 }
 
