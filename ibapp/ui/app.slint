@@ -359,6 +359,8 @@ export component AppWindow inherits Window {
     in-out property <bool> ed-new;
     in-out property <string> ed-name;
     in-out property <string> ed-model-id;
+    // What was worked out from the script, shown in the editor.
+    in-out property <string> ed-found;
     in-out property <string> ed-server;
     in property <[string]> gguf-options;
     in-out property <int> gguf-index: -1;
@@ -380,7 +382,7 @@ export component AppWindow inherits Window {
     in-out property <string> ed-timeout;
     in-out property <bool> ed-advanced;
     in-out property <bool> sh-more;
-    in property <int> test-state; // 0 none, 1 running, 2 ok, 3 failed
+    in property <int> test-state; // 0 none, 1 running, 2 ok, 3 failed, 4 ok but friends would refuse it
     in property <string> test-msg;
 
     // ---- settings
@@ -1555,27 +1557,28 @@ export component AppWindow inherits Window {
                                 }
                                 if ed-kind == 1: FormRow {
                                     label: "Start command";
-                                    help: "The script that starts your model server, with any options. It runs locked down and is stopped when sharing ends.";
+                                    help: "The script that starts your model server, with any options. The rest is worked out from it when you press Test it.";
                                     control-width: 440px;
                                     Field { text <=> ed-command; placeholder: "~/AI/run-model.sh --port 18080"; mono: true; width: 440px; }
                                 }
                                 if ed-kind != 0: Divider { }
                                 if ed-kind != 0: FormRow {
                                     label: "Address";
-                                    help: "Where your server answers. The port is usually in your script.";
+                                    help: ed-kind == 1 ? "Where your server answers. Leave it empty to take it from your script." : "Where your server answers.";
                                     control-width: 440px;
                                     Field { text <=> ed-endpoint; placeholder: "http://127.0.0.1:18080"; mono: true; width: 440px; }
                                 }
                                 if ed-kind != 0: Divider { }
                                 if ed-kind != 0: FormRow {
                                     label: "Model ID";
-                                    help: ed-model-id == "" ? "The model name your server expects in requests. Leave it empty and press Test it: it's filled in if your server says." : "Requests to this machine use this model name.";
+                                    help: ed-model-id == "" ? "The model name your server expects in requests. Leave it empty: Test it asks your server." : "Requests to this machine use this model name. Test it checks it with your server.";
                                     control-width: 440px;
                                     Field { text <=> ed-model-id; placeholder: "e.g. qwen3-35b"; mono: true; width: 440px; }
                                 }
+                                if ed-found != "" && ed-kind == 1: Notice { tone: 2; text: ed-found; }
                                 if ed-kind == 2: Notice { tone: 3; text: "A model server you started yourself can't be locked down, so it fails the privacy checks: friends' machines won't send it prompts. Your own machines can still use it."; }
                                 if test-state != 0: Notice {
-                                    tone: test-state == 1 ? 1 : test-state == 2 ? 2 : 4;
+                                    tone: test-state == 1 ? 1 : test-state == 2 ? 2 : test-state == 4 ? 3 : 4;
                                     text: test-state == 1 ? "Starting the model locked down, the way friends would use it. Big models take a few minutes." : test-msg;
                                 }
                                 HorizontalLayout {

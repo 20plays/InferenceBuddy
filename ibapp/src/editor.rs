@@ -33,7 +33,7 @@ fn split_list(s: &str) -> Vec<String> {
 }
 
 /// Split a command line like a shell would (quotes, no expansion).
-fn shell_split(s: &str) -> Vec<String> {
+pub fn shell_split(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;

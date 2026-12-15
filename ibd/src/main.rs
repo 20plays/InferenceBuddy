@@ -9,6 +9,7 @@ mod schedule;
 mod usage;
 mod identity;
 mod idle;
+mod inspect;
 mod invite;
 mod owner;
 mod presence;

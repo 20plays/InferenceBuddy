@@ -626,6 +626,65 @@ impl Worker {
         });
     }
 
+    /// "My own script": read the script on the machine it runs on and fill in what's empty
+    /// (address, folders it needs, API key variable, engine set-up). Says what it found.
+    fn autofill(&mut self, form: &mut editor::Form) {
+        if form.kind != 1 || form.command.trim().is_empty() {
+            return;
+        }
+        let start = editor::shell_split(form.command.trim());
+        let cwd = Some(form.folder.trim()).filter(|c| !c.is_empty());
+        // An older ibd doesn't know this; then nothing is filled in.
+        let Ok(f) = self.tpost("/ib/runtime/inspect", json!({"start": start, "cwd": cwd})) else { return };
+        let mut found = Vec::new();
+        if form.endpoint.trim().is_empty()
+            && let Some(e) = f["endpoint"].as_str()
+        {
+            form.endpoint = e.into();
+            found.push(format!("it answers at {e}"));
+        }
+        let mut read: Vec<String> = form.read.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        let added: Vec<String> = f["read"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter(|x| !read.iter().any(|r| r == x)).map(String::from).collect();
+        if !added.is_empty() {
+            found.push(format!("it needs {}", added.join(", ")));
+            read.extend(added);
+            form.read = read.join(", ");
+        }
+        let engine = f["engine"].as_str().map(String::from);
+        if form.api_env.trim().is_empty()
+            && let Some(v) = f["api_key_env"].as_str()
+        {
+            form.api_env = v.into();
+            found.push(format!("it takes an API key through {v}"));
+        }
+        let hooks: Vec<String> = f["post_start"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| format!("{} {}{}", h["method"].as_str().unwrap_or("POST"), h["path"].as_str().unwrap_or(""), h["body"].as_str().map(|b| format!(" {b}")).unwrap_or_default()))
+            .collect();
+        if form.hooks.trim().is_empty() && !hooks.is_empty() {
+            form.hooks = hooks.join("; ");
+            if hooks.iter().any(|h| h.contains("/v1/vram")) {
+                found.push("it's told to leave 2 GiB of graphics memory for your desktop".into());
+            } else {
+                found.push(format!("it's set up after starting ({})", form.hooks));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let what = match engine {
+            Some(e) => format!("Set up for {e} from your script: {}.", found.join("; ")),
+            None => format!("Set up from your script: {}.", found.join("; ")),
+        };
+        let form = form.clone();
+        self.ui(move |w| {
+            set_editor(w, &form);
+            w.set_ed_found(what.into());
+        });
+    }
+
     fn open_editor(&mut self, key: Option<&str>) {
         let (form, extra, original) = match key.and_then(|k| self.profiles["profiles"].get(k).map(|p| (k, p.clone()))) {
             Some((k, p)) => {
@@ -649,6 +708,7 @@ impl Worker {
         self.editing = original;
         self.extra_args = extra;
         self.test_mine = false;
+        self.ui(|w| w.set_ed_found("".into()));
         let is_new = key.is_none();
         let gguf: Vec<String> = self.profiles["gguf"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
         self.ui(move |w| {
@@ -711,10 +771,11 @@ impl Worker {
         // A finished test fills in the model id the server reported, once, if it's empty.
         let fill_model = test.as_ref().filter(|t| t["ok"] == true).and_then(|t| {
             let id = format!("{}/{}", t["key"], t["secs"]);
-            let first = t["models"][0].as_str()?.to_string();
+            let all: Vec<String> = t["models"].as_array()?.iter().filter_map(|m| m.as_str().map(String::from)).collect();
+            let first = all.first()?.clone();
             (id != self.test_filled).then(|| {
                 self.test_filled = id;
-                first
+                (first, all)
             })
         });
         // Changing another machine: its own restart banner.
@@ -738,16 +799,23 @@ impl Worker {
                 w.set_page(9);
             }
             if let Some(t) = test.filter(|t| t.as_object().is_some_and(|o| !o.is_empty())) {
-                w.set_test_state(if t["running"] == true { 1 } else if t["ok"] == true { 2 } else { 3 });
-                let models = t["models"].as_array().map(|a| a.iter().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                w.set_test_state(if t["running"] == true { 1 } else if t["ok"] == true { if t["warn"] == true { 4 } else { 2 } } else { 3 });
                 let msg = t["message"].as_str().unwrap_or("").to_string();
-                w.set_test_msg(if models.is_empty() { msg } else { format!("{msg} It serves: {models}.") }.into());
+                w.set_test_msg(msg.into());
             }
-            if let Some(m) = fill_model
+            if let Some((first, all)) = fill_model
                 && w.get_editor_open()
-                && w.get_ed_model_id().trim().is_empty()
             {
-                w.set_ed_model_id(m.into());
+                let cur = w.get_ed_model_id().trim().to_string();
+                if cur.is_empty() {
+                    w.set_ed_model_id(first.into());
+                } else if !all.contains(&cur) {
+                    // The server doesn't know this name: use the one it reports.
+                    w.set_ed_model_id(first.clone().into());
+                    let note = w.get_ed_found();
+                    let fix = format!("The Model ID is now {first}, the name your server uses (it was {cur}).");
+                    w.set_ed_found(if note.is_empty() { fix.into() } else { format!("{note} {fix}").into() });
+                }
             }
         });
     }
@@ -961,7 +1029,8 @@ impl Worker {
                 self.load_runtimes();
                 self.open_editor(None);
             }
-            Cmd::SaveProfile(form, use_it) => {
+            Cmd::SaveProfile(mut form, use_it) => {
+                self.autofill(&mut form);
                 let p = match editor::to_profile(&form, &self.editing, &self.extra_args) {
                     Ok(p) => p,
                     Err(e) => return self.toast(e, 4),
@@ -998,7 +1067,8 @@ impl Worker {
                 self.result(r, |_| "Saved.".into());
                 self.load_runtimes();
             }
-            Cmd::TestProfile(form) => {
+            Cmd::TestProfile(mut form) => {
+                self.autofill(&mut form);
                 let p = match editor::to_profile(&form, &self.editing, &self.extra_args) {
                     Ok(p) => p,
                     Err(e) => return self.toast(e, 4),
@@ -1246,7 +1316,7 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                     }
                     if let Some(spec) = std::env::var("IBAPP_SNAPSHOT_EDITOR").ok().and_then(|v| v.strip_prefix("script|").map(String::from)) {
                         let (endpoint, model) = spec.split_once('|').map_or((spec.clone(), String::new()), |(e, m)| (e.to_string(), m.to_string()));
-                        if model.is_empty() {
+                        if model.is_empty() || std::env::var_os("IBAPP_SNAPSHOT_TEST").is_some() {
                             hold.set(5);
                         }
                         let w2 = ui.as_weak();
@@ -1255,10 +1325,12 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                             ui.set_ed_kind(1);
                             ui.set_ed_endpoint(endpoint.into());
                             snapshot_type(&ui);
-                            if model.is_empty() {
-                                ui.invoke_test_profile();
-                            } else {
+                            let test = model.is_empty() || std::env::var_os("IBAPP_SNAPSHOT_TEST").is_some();
+                            if !model.is_empty() {
                                 ui.set_ed_model_id(model.into());
+                            }
+                            if test {
+                                ui.invoke_test_profile();
                             }
                         });
                     }

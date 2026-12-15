@@ -13,7 +13,7 @@ The app is how you use InferenceBuddy on a desktop: everything ibd can do is in 
 - **Usage**: energy over the last week, and who used how much on whose machine.
 - **Model & schedule**: set up the model this machine shares. Say how it starts:
   - **A model file**: pick a GGUF file, and llama.cpp's `llama-server` runs it.
-  - **My own script**: the command that starts your model server, the address it answers on, and the **Model ID**: the model name your server expects in requests (for example `qwen3-35b`). Leave the ID empty and press **Test it**: it fills itself in if your server lists its models at `/v1/models`. If the server lists a different name than the one you typed, Test it says so.
+  - **My own script**: just the command that starts your model server. When you press **Test it** or **Save**, InferenceBuddy reads the script (and the scripts it runs) and fills in what's empty: the address it answers on, the folders outside the script's own that the locked-down model needs (a program or model kept elsewhere), and how its engine takes an API key. Known engines get their set-up too: RustingStrata is told to leave 2 GiB of graphics memory for your desktop. The test then asks the server for its **Model ID**, the model name it expects in requests, and uses that (replacing a name the server doesn't know). It also checks the server really refuses requests without the API key, and says if friends' machines would still refuse it, and why.
   - **Already running**: a server you started yourself, with its address and model ID.
 
   Everything else (the name friends see, other model names, context length, port, environment, sandbox folders) is under **More options**. Test it before sharing.

@@ -260,6 +260,26 @@ impl Runtime {
         if self.profile.sandbox && privacy.sandbox.as_deref() != Some("full") {
             warn!(landlock = ?privacy.sandbox, "the model's sandbox is not fully enforced on this kernel");
         }
+        // The key only protects the model if the server checks it: ask without it.
+        if privacy.api_key {
+            // A chat request (an empty one, so nothing runs): some servers, llama.cpp's among
+            // them, list their models to anyone. Only a refusal shows the key is checked.
+            let refused = self
+                .link
+                .http
+                .post(format!("{}/v1/chat/completions", self.link.endpoint))
+                .header("content-type", "application/json")
+                .body("{}")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .is_ok_and(|r| matches!(r.status().as_u16(), 401 | 403));
+            let open = !refused;
+            if open {
+                warn!(var = ?self.profile.api_key_env, "the model server answers without its API key; it doesn't read this variable");
+                privacy.api_key = false;
+            }
+        }
         self.privacy = privacy;
         for hook in &self.profile.post_start {
             let method: reqwest::Method = hook.method.parse().map_err(|_| anyhow!("bad method"))?;

@@ -74,6 +74,7 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/runtime/save", axum::routing::post(runtime_save))
         .route("/ib/runtime/delete", axum::routing::post(runtime_delete))
         .route("/ib/runtime/test", get(runtime_test_state).post(runtime_test))
+        .route("/ib/runtime/inspect", axum::routing::post(runtime_inspect))
         .route("/ib/groups", get(groups_view))
         .route("/ib/remote", axum::routing::post(remote))
         .route("/ib/restart", axum::routing::post(restart))
@@ -271,6 +272,20 @@ struct RuntimeBody {
     use_it: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct InspectBody {
+    start: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// POST /ib/runtime/inspect {start, cwd?}: what the start command and its script need
+/// (folders, address, API key variable). Reads files on this machine; runs nothing.
+async fn runtime_inspect(Json(b): Json<InspectBody>) -> Response {
+    let f = tokio::task::spawn_blocking(move || crate::inspect::inspect(&b.start, b.cwd.as_deref())).await.unwrap_or_default();
+    Json(f).into_response()
+}
+
 /// POST /ib/runtime/save {key, profile, use_it}
 async fn runtime_save(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) -> Response {
     let Some(p) = b.profile else { return err(StatusCode::BAD_REQUEST, "no profile") };
@@ -345,17 +360,43 @@ async fn runtime_test(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
             Ok(()) => {
                 // What the server itself lists, so the app can fill in the model id.
                 let reported = rt.reported_models().await;
+                // The privacy checks this model would pass, as friends' machines see them.
+                let run = rt.privacy.clone();
+                let posture = crate::privacy::Posture {
+                    managed: rt.profile.manage,
+                    sandbox: run.sandbox,
+                    model_swap_off: run.swap_off,
+                    ibd_swap_off: crate::sandbox::swap_off_for(std::process::id()),
+                    disk_swap: crate::privacy::disk_swap(),
+                    ptrace_scope: crate::privacy::ptrace_scope(),
+                    api_key: run.api_key,
+                    writes: run.writes,
+                    ..Default::default()
+                };
                 rt.stop().await;
                 let mut message = format!("Loaded in {secs:.0} s and answered. It was stopped again.");
-                match rt.configured_model() {
-                    Some(m) if !reported.is_empty() && !reported.contains(&m) => message.push_str(&format!(
-                        " But it says its model is called {}, not {m}: check the model ID.",
-                        reported.join(", ")
-                    )),
-                    None if reported.is_empty() => message.push_str(" It didn't say what its model is called: type the model ID your server expects."),
-                    _ => {}
+                let missing: Vec<&str> = posture
+                    .missing()
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        "managed" => None, // "already running" says so itself
+                        "sandboxed" => Some("it isn't fully locked down"),
+                        "no_swap" => Some("prompts could be swapped to disk"),
+                        "ptrace_restricted" => Some("other programs could read its memory (kernel.yama.ptrace_scope is 0)"),
+                        "api_key" if rt.profile.api_key_env.is_some() => {
+                            Some("other programs could use its API: the server answered without the API key, so it doesn't read that variable")
+                        }
+                        "api_key" => Some("other programs could use its API: set the variable it reads its API key from, under More options"),
+                        _ => None,
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    message.push_str(&format!(" Friends' machines won't send it prompts yet: {}.", missing.join("; ")));
                 }
-                serde_json::json!({"running": false, "ok": true, "key": b.key, "secs": secs, "models": reported, "message": message})
+                if reported.is_empty() && rt.configured_model().is_none() {
+                    message.push_str(" It didn't say what its model is called: type the model ID your server expects.");
+                }
+                serde_json::json!({"running": false, "ok": true, "warn": !missing.is_empty(), "key": b.key, "secs": secs, "models": reported, "message": message})
             }
             Err(e) => {
                 rt.stop().await;

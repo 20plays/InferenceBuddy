@@ -46,6 +46,7 @@ pub fn allowed(method: &str, path: &str) -> bool {
             | ("POST", "/ib/settings")
             | ("GET", "/ib/runtimes")
             | ("POST", "/ib/runtime/save")
+            | ("POST", "/ib/runtime/inspect")
             | ("POST", "/ib/runtime/delete")
             | ("GET", "/ib/runtime/test")
             | ("POST", "/ib/runtime/test")
