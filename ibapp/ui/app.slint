@@ -24,6 +24,7 @@ export struct ServeBar { frac: float }
 export struct DayBar { label: string, frac: float, value: string, today: bool }
 export struct CallRow { time: string, kind: string, model: string, who: string, initials: string, hue: int, tokens: string, speed: string, result: string, ok: bool }
 export struct WinRow { days: int, from: string, to: string }
+export struct ShopRow { id: string, name: string, summary: string, author: string, needs: string, tested: string, notes: string, fits: bool, why-not: string, installed: bool, active: bool }
 export struct ProfileRow { key: string, name: string, kind: string, summary: string, active: bool }
 export struct ChatMsg { role: int, text: string, meta: string, rich: styled-text }
 
@@ -289,7 +290,15 @@ export component AppWindow inherits Window {
     default-font-size: 13px;
 
     // ---- shell
-    in-out property <int> page: 0; // 0 home, 1 chat, 2 people, 3 machines, 4 usage, 5 model, 6 settings, 7 a group, 8 a person, 9 welcome, 10 add a machine
+    in property <[ShopRow]> shop;
+    // The download: idle, checking, downloading, verifying, done or error.
+    in property <string> shop-state: "idle";
+    in property <string> shop-id;
+    in property <string> shop-file;
+    in property <float> shop-frac;
+    in property <string> shop-text;
+    in property <string> shop-message;
+    in-out property <int> page: 0; // 0 home, 1 chat, 2 people, 3 machines, 4 usage, 5 model, 6 settings, 7 a group, 8 a person, 9 welcome, 10 add a machine, 11 model shop
     in property <int> conn: 0; // 0 starting, 1 connected, 2 failed
     in property <string> conn-detail;
     in property <string> conn-log;
@@ -494,6 +503,9 @@ export component AppWindow inherits Window {
     in-out property <string> w-name;
 
     callback navigate(int);
+    callback shop-deploy(string);
+    callback shop-cancel();
+    callback shop-remove(string);
     callback setup-hosting();
     callback toggle-pause();
     callback set-share-now(bool);
@@ -576,6 +588,7 @@ export component AppWindow inherits Window {
                 NavItem { text: "Usage"; icon: @image-url("assets/icons/chart-column.svg"); active: page == 4; clicked => { navigate(4); } }
                 Rectangle { height: 14px; }
                 Text { text: "Sharing"; color: Theme.text-3; font-size: Theme.t-xs; font-weight: 600; height: 24px; x: 10px; vertical-alignment: center; }
+                NavItem { text: "Model shop"; icon: @image-url("assets/icons/download.svg"); active: page == 11; clicked => { navigate(11); } }
                 NavItem { text: "Model & schedule"; icon: @image-url("assets/icons/cpu.svg"); active: page == 5; badge: sharing-state == 0 ? "Set up" : ""; clicked => { navigate(5); } }
                 NavItem { text: "Settings"; icon: @image-url("assets/icons/settings.svg"); active: page == 6; clicked => { navigate(6); } }
                 if target-name != "": Text { text: "Changing " + target-name; color: Theme.accent; font-size: Theme.t-xs; height: 20px; x: 10px; vertical-alignment: center; overflow: elide; }
@@ -1386,6 +1399,64 @@ export component AppWindow inherits Window {
             }
 
             // ---- add a machine
+            if conn == 1 && page == 11: ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 20px;
+                    spacing: 20px;
+                    alignment: start;
+                    Heading { title: "Model shop"; sub: "Ready-made setups, tested by people on real computers. Pick one that fits and it downloads, sets itself up and starts sharing."; }
+                    if shop-state == "downloading" || shop-state == "checking" || shop-state == "verifying": Panel {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+                            SectionTitle { text: shop-state == "checking" ? "Getting ready…" : shop-state == "verifying" ? "Checking " + shop-file : "Downloading " + shop-file; }
+                            Rectangle {
+                                height: 8px; border-radius: 4px; background: Theme.sunken;
+                                Rectangle { x: 0; width: parent.width * clamp(shop-frac, 0, 1); height: parent.height; border-radius: 4px; background: Theme.accent; }
+                            }
+                            HorizontalLayout {
+                                Muted { text: shop-text; horizontal-stretch: 1; }
+                                Button { text: "Cancel"; small: true; clicked => { shop-cancel(); } }
+                            }
+                            Faint { text: "You can keep using the app. If it stops, starting again carries on where it left off."; wrap: word-wrap; }
+                        }
+                    }
+                    if shop-state == "error": Notice { tone: 4; text: shop-message; }
+                    if shop.length == 0: Muted { text: "No setups yet."; }
+                    for r in shop: Panel {
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    Text { text: r.name; font-size: Theme.t-lg; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                                    Faint { text: "by " + r.author + " · " + r.needs; wrap: word-wrap; }
+                                }
+                                VerticalLayout {
+                                    alignment: start;
+                                    horizontal-stretch: 0;
+                                    if r.active: Text { text: "Sharing this"; color: Theme.good; font-weight: 600; }
+                                    if !r.active && r.installed && r.fits: Button { text: "Use it"; kind: 1; enabled: shop-state != "downloading" && shop-state != "checking" && shop-state != "verifying"; clicked => { shop-deploy(r.id); } }
+                                    if !r.installed && r.fits: Button { text: "Set it up"; kind: 1; has-icon: true; icon: @image-url("assets/icons/download.svg"); enabled: shop-state != "downloading" && shop-state != "checking" && shop-state != "verifying"; clicked => { shop-deploy(r.id); } }
+                                }
+                            }
+                            Muted { text: r.summary; wrap: word-wrap; }
+                            if !r.fits: Notice { tone: 3; text: "Not for this computer: " + r.why-not; }
+                            if r.fits && !r.installed: Faint { text: "Tested on: " + r.tested; wrap: word-wrap; }
+                            if r.notes != "": Faint { text: r.notes; wrap: word-wrap; }
+                            if r.installed: HorizontalLayout {
+                                alignment: end;
+                                Button { text: pending-remove == "shop:" + r.id ? "Really delete its files?" : "Delete files"; kind: 3; small: true; enabled: !r.active; clicked => { if (pending-remove == "shop:" + r.id) { pending-remove = ""; shop-remove(r.id); } else { pending-remove = "shop:" + r.id; } } }
+                            }
+                        }
+                    }
+                    Faint { text: "Anyone can add a setup: see the recipes folder in the project. Each one only lists downloads (checked against their hashes) and settings; the model always runs sandboxed."; wrap: word-wrap; }
+                }
+            }
             if conn == 1 && page == 10: ScrollView {
                 VerticalLayout {
                     padding: 32px;

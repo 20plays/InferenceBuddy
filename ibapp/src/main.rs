@@ -59,6 +59,9 @@ fn markdown_for_slint(src: &str) -> String {
 
 enum Cmd {
     Navigate(i32),
+    ShopDeploy(String),
+    ShopCancel,
+    ShopRemove(String),
     TogglePause,
     ShareNow(bool),
     Invite,
@@ -420,6 +423,9 @@ fn main() -> Result<(), slint::PlatformError> {
             s(Cmd::Navigate(p));
         });
     }
+    on!(on_shop_deploy, |id| Cmd::ShopDeploy(id.into()));
+    on!(on_shop_cancel, | | Cmd::ShopCancel);
+    on!(on_shop_remove, |id| Cmd::ShopRemove(id.into()));
     on!(on_toggle_pause, | | Cmd::TogglePause);
     on!(on_set_share_now, |on| Cmd::ShareNow(on));
     on!(on_invite, | | Cmd::Invite);
@@ -761,6 +767,47 @@ impl Worker {
         }
     }
 
+    /// The model shop: the recipes, which fit, and the download in progress.
+    fn load_shop(&mut self) {
+        let Ok(v) = self.api.get("/ib/shop") else { return };
+        let gb = |b: f64| format!("{:.1}", b / 1e9);
+        let p = &v["progress"];
+        let (done, total) = (p["done"].as_f64().unwrap_or(0.0), p["total"].as_f64().unwrap_or(0.0));
+        let state = p["state"].as_str().unwrap_or("idle").to_string();
+        let text = if total > 0.0 { format!("{} of {} GB", gb(done), gb(total)) } else { String::new() };
+        let frac = if total > 0.0 { (done / total) as f32 } else { 0.0 };
+        let file = p["file"].as_str().unwrap_or("").to_string();
+        let message = p["message"].as_str().unwrap_or("").to_string();
+        let id = p["id"].as_str().unwrap_or("").to_string();
+        let rows: Vec<ShopRow> = v["recipes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| ShopRow {
+                id: r["id"].as_str().unwrap_or("").into(),
+                name: r["name"].as_str().unwrap_or("").into(),
+                summary: r["summary"].as_str().unwrap_or("").into(),
+                author: r["author"].as_str().unwrap_or("").into(),
+                needs: format!("needs a {:.0} GB GPU, {:.0} GB of RAM and {:.0} GB of disk", r["vram_gib"].as_f64().unwrap_or(0.0), r["ram_gib"].as_f64().unwrap_or(0.0), r["disk_gib"].as_f64().unwrap_or(0.0)).into(),
+                tested: r["tested"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(" · ").into(),
+                notes: r["notes"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).collect::<Vec<_>>().join("\n").into(),
+                fits: r["fits"].as_bool().unwrap_or(false),
+                why_not: r["why_not"].as_str().unwrap_or("").into(),
+                installed: r["installed"].as_bool().unwrap_or(false),
+                active: r["active"].as_bool().unwrap_or(false),
+            })
+            .collect();
+        self.ui(move |w| {
+            w.set_shop(model(rows));
+            w.set_shop_state(state.into());
+            w.set_shop_id(id.into());
+            w.set_shop_file(file.into());
+            w.set_shop_frac(frac);
+            w.set_shop_text(text.into());
+            w.set_shop_message(message.into());
+        });
+    }
+
     fn load_runtimes(&mut self) {
         let v = match self.tget("/ib/runtimes") {
             Ok(v) => v,
@@ -922,6 +969,9 @@ impl Worker {
                 w.set_service_how(how.into());
             });
         }
+        if self.page == 11 {
+            self.load_shop();
+        }
         let get = |p: &str| self.api.get(p).unwrap_or(Value::Null);
         let models: Vec<String> = get("/v1/models")["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
         let person = self.person.as_ref().filter(|_| self.page == 8).and_then(|k| self.api.get(&format!("/ib/person/{k}")).ok());
@@ -1056,6 +1106,23 @@ impl Worker {
                 if p == 5 {
                     self.load_runtimes();
                 }
+                if p == 11 {
+                    self.load_shop();
+                }
+            }
+            Cmd::ShopDeploy(id) => {
+                let r = self.api.post("/ib/shop/deploy", json!({"id": id}));
+                self.result(r, |_| "Starting…".into());
+                self.load_shop();
+            }
+            Cmd::ShopCancel => {
+                let _ = self.api.post("/ib/shop/cancel", json!({}));
+                self.load_shop();
+            }
+            Cmd::ShopRemove(id) => {
+                let r = self.api.post("/ib/shop/remove", json!({"id": id}));
+                self.result(r, |_| "Deleted.".into());
+                self.load_shop();
             }
             Cmd::TogglePause => {
                 if let Ok(cur) = self.api.get("/ib/settings") {
