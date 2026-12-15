@@ -347,9 +347,11 @@ fn configure(process: HANDLE, job: HANDLE, sid: PSID) -> Result<()> {
         bail!("the model did not start in an AppContainer");
     }
     harden_process(process)?;
-    let sddl = dacl_sddl(process);
-    if !sddl.as_deref().is_some_and(sddl_is_hardened) {
-        bail!("the model's process DACL doesn't deny memory access (it reads back as {})", sddl.unwrap_or_default());
+    if !dacl_is_hardened(process) {
+        bail!(
+            "the model's process DACL doesn't deny memory access (it reads back as {})",
+            dacl_sddl(process).unwrap_or_default()
+        );
     }
     let _ = sid;
     Ok(())
@@ -954,17 +956,66 @@ pub fn process_dacl_hardened(pid: u32) -> bool {
 }
 
 fn dacl_is_hardened(process: HANDLE) -> bool {
-    dacl_sddl(process).is_some_and(|sddl| sddl_is_hardened(&sddl))
-}
-
-/// Does this DACL (in SDDL form) deny the owner memory access and limit their own rights?
-fn sddl_is_hardened(sddl: &str) -> bool {
-    let owner = crate::fs_private::user_sid_string().unwrap_or_default();
-    let deny = format!("D;;0x{DENIED:x};;;{owner}");
-    let sddl = sddl.to_ascii_uppercase();
-    // Both the denial and the owner-rights limit must be there, or the owner could just
-    // rewrite the DACL.
-    sddl.contains(&deny.to_ascii_uppercase()) && sddl.contains("(A;;RC;;;OW)")
+    use windows::Win32::Security::{
+        ACE_HEADER, EqualSid, GetAce, GetSecurityDescriptorDacl, Authorization::ConvertStringSidToSidW,
+    };
+    const ACCESS_ALLOWED: u8 = 0;
+    const ACCESS_DENIED: u8 = 1;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    unsafe {
+        let mut size = 0u32;
+        let _ = GetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION.0, None, 0, &mut size);
+        if size == 0 {
+            return false;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr().cast());
+        if GetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION.0, Some(sd), size, &mut size).is_err() {
+            return false;
+        }
+        let mut present = windows::core::BOOL(0);
+        let mut defaulted = windows::core::BOOL(0);
+        let mut acl: *mut ACL = null_mut();
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).is_err()
+            || !present.as_bool()
+            || acl.is_null()
+        {
+            return false;
+        }
+        // Read the ACEs themselves: the text form shows aliases ("LA") and symbolic rights.
+        let sid_of = |text: &str| {
+            let w = wide(text);
+            let mut sid = PSID::default();
+            ConvertStringSidToSidW(PCWSTR(w.as_ptr()), &mut sid).ok().map(|_| sid)
+        };
+        let owner_text = crate::fs_private::user_sid_string().unwrap_or_default();
+        let (Some(owner), Some(owner_rights)) = (sid_of(&owner_text), sid_of("S-1-3-4")) else {
+            return false;
+        };
+        let (mut denied, mut leak) = (false, false);
+        for i in 0..(*acl).AceCount as u32 {
+            let mut ace: *mut std::ffi::c_void = null_mut();
+            if GetAce(acl, i, &mut ace).is_err() || ace.is_null() {
+                continue;
+            }
+            let kind = (*(ace as *const ACE_HEADER)).AceType;
+            let mask = *(ace.cast::<u8>().add(4) as *const u32);
+            let sid = PSID(ace.cast::<u8>().add(8) as *mut std::ffi::c_void);
+            let ours = EqualSid(sid, owner).is_ok();
+            let rights = EqualSid(sid, owner_rights).is_ok();
+            if kind == ACCESS_DENIED && ours && mask & DENIED == DENIED {
+                denied = true;
+            }
+            // Nothing may give the owner memory access, or the right to rewrite the DACL.
+            if kind == ACCESS_ALLOWED && (ours || rights) && mask & (DENIED | WRITE_DAC | WRITE_OWNER) != 0 {
+                leak = true;
+            }
+        }
+        let _ = LocalFree(Some(HLOCAL(owner.0)));
+        let _ = LocalFree(Some(HLOCAL(owner_rights.0)));
+        denied && !leak
+    }
 }
 
 /// The process's DACL as SDDL text.
