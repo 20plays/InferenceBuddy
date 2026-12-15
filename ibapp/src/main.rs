@@ -64,6 +64,8 @@ thread_local! {
 
 const DAYS: [&str; 3] = ["daily", "weekdays", "weekends"];
 const MODES: [&str; 3] = ["idle", "always", "on_demand"];
+/// The routing preferences, in the order Settings shows them (RoutePrefer).
+const PREFERS: [&str; 6] = ["own", "loaded", "balanced", "speed", "cheap", "even"];
 
 fn num(s: &str) -> Option<f64> {
     s.trim().replace(',', ".").parse::<f64>().ok().filter(|x| *x >= 0.0)
@@ -123,6 +125,30 @@ fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecMod
     w.set_s_weekly(opt("weekly_budget_kwh").into());
     w.set_s_fkwh(opt("friend_daily_kwh").into());
     w.set_s_ftokens(opt("friend_daily_tokens").into());
+    w.set_s_max_concurrent(opt("max_concurrent").into());
+    w.set_s_max_queue(s["max_queue"].as_u64().unwrap_or(0).to_string().into());
+    w.set_s_friend_max(opt("friend_max_concurrent").into());
+    w.set_s_own_preempts(s["own_preempts"].as_bool() != Some(false));
+    let prefer = s["prefer"].as_str().unwrap_or("own");
+    w.set_s_prefer(PREFERS.iter().position(|p| *p == prefer).unwrap_or(0) as i32);
+    w.set_s_sticky(s["sticky_sessions"].as_bool() != Some(false));
+    w.set_s_substitution(s["allow_substitution"].as_str() == Some("family"));
+    w.set_s_client_max(
+        s["client_max_concurrent"]
+            .as_u64()
+            .unwrap_or(8)
+            .to_string()
+            .into(),
+    );
+    w.set_s_client_wait(
+        s["client_max_wait_s"]
+            .as_u64()
+            .unwrap_or(90)
+            .to_string()
+            .into(),
+    );
+    w.set_s_client_tokens(opt("client_daily_tokens").into());
+    w.set_s_client_kwh(opt("client_daily_kwh").into());
 }
 
 /// The whole settings object from the forms, on top of what ibd last sent.
@@ -157,6 +183,17 @@ fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &Mode
     s["weekly_budget_kwh"] = json!(field("Weekly budget", w.get_s_weekly())?);
     s["friend_daily_kwh"] = json!(field("Energy per friend", w.get_s_fkwh())?);
     s["friend_daily_tokens"] = json!(field("Tokens per friend", w.get_s_ftokens())?.map(|t| t.round() as u64));
+    s["max_concurrent"] = json!(field("Requests at once", w.get_s_max_concurrent())?.map(|n| n.round() as u64));
+    s["max_queue"] = json!(field("Queue length", w.get_s_max_queue())?.unwrap_or(8.0).round() as u64);
+    s["friend_max_concurrent"] = json!(field("Each friend at once", w.get_s_friend_max())?.map(|n| n.round() as u64));
+    s["own_preempts"] = json!(w.get_s_own_preempts());
+    s["prefer"] = json!(PREFERS[w.get_s_prefer().clamp(0, 5) as usize]);
+    s["sticky_sessions"] = json!(w.get_s_sticky());
+    s["allow_substitution"] = json!(if w.get_s_substitution() { "family" } else { "off" });
+    s["client_max_concurrent"] = json!(field("Forward at once", w.get_s_client_max())?.unwrap_or(8.0).round() as u64);
+    s["client_max_wait_s"] = json!(field("Wait for a cold model", w.get_s_client_wait())?.unwrap_or(90.0).round() as u64);
+    s["client_daily_tokens"] = json!(field("Your tokens per day", w.get_s_client_tokens())?.map(|t| t.round() as u64));
+    s["client_daily_kwh"] = json!(field("Your energy per day", w.get_s_client_kwh())?);
     Ok(s)
 }
 
@@ -455,9 +492,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 });
                 match r {
-                    Ok((toks, span, ttft)) => {
+                    Ok((toks, span, ttft, who)) => {
                         let speed = if span > 0.0 && toks > 1 { format!(" · {:.0} tok/s", (toks - 1) as f64 / span) } else { String::new() };
-                        push(&w, ChatMsg { role: 1, text: acc.into(), meta: format!("{model_name} · first token {ttft:.2} s{speed}").into() }, true);
+                        let served = if who.is_empty() { String::new() } else { format!(" · served by {who}") };
+                        push(&w, ChatMsg { role: 1, text: acc.into(), meta: format!("{model_name} · first token {ttft:.2} s{speed}{served}").into() }, true);
                     }
                     Err(e) => {
                         let (text, meta) = if acc.is_empty() { (capitalize(&e), String::new()) } else { (acc, format!("Stopped: {e}")) };

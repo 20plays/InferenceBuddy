@@ -187,15 +187,44 @@ Releases are built by CI (`.github/workflows/release.yml`) on Ubuntu 22.04 for x
 
 `owner.mode`: `idle` (desktop), `always`, or `on_demand`. Servers skip idle detection (no Wayland needed). The controller keeps the model loaded while the machine is free and the model is wanted. It is wanted when friends are allowed in (budgets, hours) and the mode isn't on_demand, or when a request came in within `unload_after_s`. Requests from our own machines count even while friends are kept out. A request for an unloaded model wakes the controller and waits for the load (up to `ready_timeout_s` + 30 s). Presence says `loaded` and `on_demand` (will load for you), so requesters route there too, preferring loaded machines and their own. Model ids are remembered between runs (`models-<runtime>.json`). Editing the shared model's profile, or anything else that applies only at start, restarts ibd in place right away when nothing would be cut off (model not loaded, no request or test running); otherwise the app shows the restart banner. The local API serves this machine's own model too, through the same handler as requests from our other machines (an in-memory pipe instead of an iroh stream), so it's tried first and the usual limits and counting apply. "Share now" (`POST /ib/share-now`, kept in `share-now` in the home folder) counts as away for the controller, so the idle mode can be turned on by hand. For a script, the app asks ibd to read it (`POST /ib/runtime/inspect`, allowed between your own machines, so it reads the files on the machine that runs them; nothing is run): folders of the programs and files it names outside the allowed ones (never home itself or folders with secrets), the port from `--port`/`--addr`/`PORT=`, and the engine, which gives the API key variable (llama.cpp `LLAMA_API_KEY`, RustingStrata `STRATA_API_KEY` plus its VRAM reserve call, vLLM `VLLM_API_KEY`; otherwise a single `*_API_KEY` named in the script or the engine's binary). The `api_key` check is verified, not assumed: after start, an empty chat request without the key must be refused (401/403). A profile's `model` overrides discovery: the machine offers exactly that id (plus aliases), and a request for an alias is rewritten to it, so a script whose server lists no models, or the wrong one, still works.
 
+## Routing
+
+A machine advertises **model cards**, not bare names: the id its runtime expects, the aliases friends may ask for, the family, context length, and (when the runtime reports them) capabilities and parameter count. Cards travel in presence, so a requester can tell before dialling whether a machine has the model at all.
+
+The requester picks a machine in this order:
+
+1. Drop machines that are offline, paused, have used up today's allowance there, or fail a privacy check. Each one is remembered with the reason, so "nothing is available" can say why.
+2. Match the request to a card: exact id, then alias, then the same family when `client.allow_substitution` is `family`, and finally any fitting card when the request itself was `auto`. The request's `model` is rewritten to that machine's canonical id.
+3. Rank the rest with `client.prefer`:
+   - `own`: your own machines first, then friends.
+   - `loaded`: a machine whose model is already loaded, even over a cold own machine.
+   - `balanced`: load, measured speed, reliability, energy price and the energy debt with each person.
+   - `speed`: fastest measured decode, then load.
+   - `cheap`: the owner's advertised price per kWh, then speed.
+   - `even`: who has served you more than you served them (kWh), so the pool evens out.
+   Ties rotate with a per-request jitter, so equal machines take turns. `client.rank` can favour one person (a weight) or block them entirely.
+4. Try up to six candidates. If the first answers with a retryable error before any bytes reach the caller (`busy`, `model_mismatch`, `not_available`, `runtime_error`, a runtime 429/5xx, or a dropped connection), the next candidate is tried. Absolute errors (`400`, `path_not_allowed`) are returned as they are, because another machine won't fix them.
+5. A conversation can stick to the machine that first answered it (`client.sticky_sessions`, keyed by `x-inferencebuddy-session` or OpenAI's `prompt_cache_key`), so its prompt cache stays warm. It moves on the next request if that machine is cooling or gone.
+
+Virtual model names make policies explicit: `pool/auto` uses the configured preference, `pool/fast` prefers measured speed, `pool/cheap` prefers cheap energy, and `pool/best` prefers the largest model it can. They are listed at `GET /v1/models` next to the real ids.
+
+The requester also has limits of its own (`client.max_concurrent`, `max_wait_s`, `daily_tokens`, `daily_kwh`): requests beyond the concurrency limit wait in this process, a cold machine only gets `max_wait_s` of patience, and the daily limits stop sending work once reached. Friends' use of your machine is not counted toward them.
+
+Owner-side admission is a small fair queue (`capacity.rs`): a global running limit (the owner's setting, or the runtime's parallel slots), an optional per-friend limit (a shared default plus per-person overrides), a bounded queue with a timeout, and a `busy` reply with a retry hint when there is no room. The owner's own machines can jump friends' queued requests (`owner.own_preempts`). The owner also validates the requested model before the runtime sees it and returns `model_mismatch`, so a stale card costs one retry rather than a failed request. A friend's per-person model allow-list, daily kWh/token cap and reciprocity cap (`owe_limit_kwh`) are enforced there too.
+
 ## Presence
 
 Each daemon pushes a short status to every friend whenever it changes (loaded, serving, owner back, offline) and every minute; the reply carries the friend's status back. Requests go only to friends whose last report (under 150 s old) says they're available, so an offline friend never delays anything. A daemon sends "offline" as it shuts down. A friend that can't be reached is retried 5 s later, then 10, 20, … up to 5 minutes, and the first push waits (up to 10 s) until this machine reaches an iroh relay. Before, a failed first dial meant a 60 s backoff that the next one-minute push could fall inside, so two machines starting together could take two minutes to see each other.
+
+Load changes travel separately and much faster. When a request starts or ends, the owner sends a small **route card** to `/ib/route` (coalesced to at most one every 250 ms): availability, loaded/on-demand, model cards, running and queued counts, limits, price and the last load time. The full report (history, schedule, groups, privacy, usage) keeps its one-minute cadence. A requester ignores a route card older than 30 s and falls back to the last full report, so a lost lightweight update never makes a machine look offline.
 
 ## Token usage
 
 Both sides count tokens for every request as the response streams past, keeping only the numbers. The owner records what each friend used on their machine; the requester records what it used on each friend's. Each person's totals (used and served) are part of their presence, so friends can see them. When the runtime doesn't report usage, counts are estimated and marked.
 
 The owner also times streamed replies, the way `bench_rs.py` does: time to first token (from the request reaching ibd to the first streamed text, so prefill and any wait in the runtime count) and decode speed (output tokens after the first, over the time from first to last streamed text). Only sums are kept, per friend, and shared in presence, so friends see each machine's speed. Non-streamed replies aren't timed (prefill and decoding can't be told apart). Measured with RustingStrata through a friend (2026-12-14, 6 replies of 400 tokens): ibd's figures matched the client's own timing within 0.3 tok/s and 0.01 s.
+
+Both sides also keep a **recent calls** log (`calls.json`, capped at 500, metadata only): when, the model that answered, the person and machine, the direction (sent, served locally), outcome, status, tokens, time to first token, decode speed, energy and duration. It powers the app's Usage → Recent calls table and is never sent anywhere by itself.
 
 Live watts per friend: the GPU's draw above the baseline plus `extra_watts`, split evenly between running requests, the same split the kWh accounting uses.
 
@@ -210,14 +239,14 @@ Live watts per friend: the GPU's draw above the baseline plus `extra_watts`, spl
 - **GUI toolkit: Slint** (2026-12-13). The owner preferred how it looks over Kirigami.
 - **Headless machines** (2026-12-14): no GUI on them. The app runs on desktops; servers are set up from the desktop app over the admin protocol (or with the CLI). No web UI (a second interface and a listening port to protect).
 - **Distribution and updates** (2026-12-14): public GitHub releases with a one-line installer into the home folder (no root, no distro packages yet), Linux x86_64 and aarch64. Update alerts are on by default; auto-update is opt-in. Windows is a separate, later port.
-- **App settings apply live** except the mode (it decides how idleness is watched), which applies at restart; the app says so. Pausing is its own flag (`owner.paused`), separate from the debugger lockout, which only a restart clears.
+- **App settings apply live** except the mode (it decides how idleness is watched) and the requester's routing preferences, which apply at restart; the app says so. Pausing is its own flag (`owner.paused`), separate from the debugger lockout, which only a restart clears.
+- **Routing** (2026-12-14): model cards with exact → alias → family matching and opt-in substitution; a preference policy (`own`, `loaded`, `balanced`, `speed`, `cheap`, `even`) with virtual `pool/*` names; retry the next machine on any retryable pre-content error; sticky conversations; owner-side fair admission with a bounded queue, per-friend limits and `busy` retry hints; and requester-side concurrency and daily limits. Energy debt feeds the `even` policy; per-person ranks from the config file adjust any policy.
 
 ## Open questions
 
-1. **Request routing**: when several friends are available, how is one chosen? Lowest latency, most free budget, or the friend you owe the least energy?
-2. **Model matching**: requests name a model, but friends run different files. Match exact models only, or allow "any 30B-class model"?
-3. **Requester-side limits**: should requesters also have budgets, so nobody drains the pool?
-4. **Coordinator scope**: does the first version ship with a coordinator at all, or only direct friend-to-friend connections?
+1. **Coordinator scope**: does the first version ship with a coordinator at all, or only direct friend-to-friend connections?
+2. **Pool-wide admission**: the requester currently retries a busy machine elsewhere; should it instead remember per-person queue estimates and wait rather than bounce?
+3. **Model price beyond energy**: owners advertise the electricity price, not a token price; should a richer price signal be part of the protocol?
 
 ## Suggested first milestone
 
