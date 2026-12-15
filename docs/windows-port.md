@@ -196,7 +196,10 @@ Implement in `sandbox.rs` / `privacy.rs` (Windows branches), with small helpers:
    Landlock forbids. The same elevated setup therefore installs persistent Windows
    Filtering Platform filters (IPv4 and IPv6, `ALE_AUTH_CONNECT`, matched on the
    AppContainer's package SID) that block every connection the model starts; accepting
-   ibd's connection is another layer and stays open. The helper refuses to start the model
+   ibd's connection is another layer: a permit filter (from this machine only, in its own
+   high-priority sublayer with the action right cleared) allows it, because Windows otherwise
+   drops connections to a container's listener even with the loopback exemption, and the
+   container needs the `privateNetworkClientServer` capability to listen at all. The helper refuses to start the model
    unless both filters exist. Not enforced: the model may *bind* other loopback ports (only
    local programs could reach them).
 6. **Process DACL.** After creation, set a DACL on the model process that grants the owner
@@ -338,6 +341,15 @@ the policy is settled.
 - `ibd/tests/windows_sandbox.rs` (CI job `windows-sandbox`) is the acceptance test for the
   sandbox: it runs on a real Windows runner and checks listen, no outbound connect, no
   profile access, and no memory-read or WRITE_DAC on the model from another process.
-- Filter reading by a non-administrator, the loopback-listener behaviour of a capability-less
-  AppContainer, and the owner-rights entry are all **unverified on real Windows**. They are
-  the first things the acceptance test in section 4 must confirm.
+- Verified on a real Windows runner (CI job `windows-sandbox`, 2026-12-15): the container
+  starts, can listen, cannot connect out (even to loopback), cannot read the user's profile,
+  and the model cannot be opened with `PROCESS_VM_READ` or `WRITE_DAC` by another program of
+  the same user (an elevated administrator holding SeDebugPrivilege still can). Still
+  unverified: a non-administrator reading the filters (the runner is an administrator), a
+  GPU, and the pagefile/hibernation checks.
+- What the runner taught us, now in the code: the AppContainer profile must be *created*
+  (deriving its SID does not create it, and a process cannot start in a container that does
+  not exist); the container needs `privateNetworkClientServer` and a WFP permit filter in a
+  high-priority sublayer before ibd can connect to its listener (the loopback exemption alone
+  lets the container connect out, not ibd connect in); folder DACLs must be edited through a
+  handle (SetNamedSecurityInfo re-propagates through whole trees and took minutes).

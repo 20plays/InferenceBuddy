@@ -95,11 +95,11 @@ fn model_is_confined() {
         .unwrap();
     println!("system program in the container: {:?} {}{}", sys.status, String::from_utf8_lossy(&sys.stdout), String::from_utf8_lossy(&sys.stderr));
     let _ = std::fs::remove_file(&status_file);
-    // Which capability lets the container accept ibd's connection? (Experiments, in order of
-    // preference; the first that works is what the product must use.)
+    // The container gets only the private-network capability (S-1-15-3-3): found by trying
+    // the alternatives on a real runner, none of the others was needed or sufficient alone.
     let mut helper = None;
     let mut report = String::new();
-    for caps in ["S-1-15-3-3", "S-1-15-3-2", "S-1-15-3-1,S-1-15-3-2", "none"] {
+    for caps in ["S-1-15-3-3"] {
         let _ = std::fs::remove_file(dir.join("probe.txt"));
         let _ = std::fs::remove_file(&status_file);
         let listen_port = {
