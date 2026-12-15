@@ -103,7 +103,12 @@ mod linux {
             .create()?;
         for p in SYSTEM_READ.iter().map(PathBuf::from).chain(spec.read.iter().cloned()) {
             if let Ok(fd) = PathFd::new(&p) {
-                rs = rs.add_rule(PathBeneath::new(fd, read))?;
+                // A file can't have directory-only rights such as ReadDir. Asking for them
+                // leaves the ruleset only partially enforced, which ibd treats as a failed
+                // `sandboxed` check, so a profile that lists a file would stop sharing.
+                // Keep only the rights a file can actually have, like the write paths below.
+                let rights = if p.is_dir() { read } else { read & AccessFs::from_file(abi) };
+                rs = rs.add_rule(PathBeneath::new(fd, rights))?;
             }
         }
         // GPU device nodes need read, write and ioctl. Nothing in /dev may be created, so

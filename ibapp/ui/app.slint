@@ -21,6 +21,7 @@ export struct HourRow { label: string, cells: [int] }
 export struct MachineRow { id: string, name: string, state: int, state-text: string, this-machine: bool, specs: string, online: bool, version: string, can-update: bool }
 export struct UsageRow { name: string, initials: string, hue: int, requests: string, tokens: string, speed: string, first: string, energy: string }
 export struct DayBar { label: string, frac: float, value: string, today: bool }
+export struct CallRow { time: string, kind: string, model: string, who: string, initials: string, hue: int, tokens: string, speed: string, result: string, ok: bool }
 export struct WinRow { days: int, from: string, to: string }
 export struct ProfileRow { key: string, name: string, kind: string, summary: string, active: bool }
 export struct ChatMsg { role: int, text: string, meta: string }
@@ -128,6 +129,64 @@ component UsageTable inherits VerticalLayout {
                     if speed: Num { text: r.speed; width: 80px; horizontal-alignment: right; }
                     if speed: Num { text: r.first; width: 70px; horizontal-alignment: right; }
                     Num { text: r.energy; width: 150px; horizontal-alignment: right; }
+                }
+            }
+        }
+    }
+}
+
+// Newest first: which model answered, who/which machine, tokens, speed and result.
+component CallsTable inherits VerticalLayout {
+    in property <[CallRow]> rows;
+    if rows.length > 0: Panel {
+        VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            HorizontalLayout {
+                height: 34px;
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                Faint { text: "When"; width: 84px; }
+                Faint { text: "Model"; horizontal-stretch: 1; }
+                Faint { text: "Served by"; width: 170px; }
+                Faint { text: "Tokens"; width: 66px; horizontal-alignment: right; }
+                Faint { text: "Speed"; width: 74px; horizontal-alignment: right; }
+                Faint { text: "Result"; width: 80px; horizontal-alignment: right; }
+            }
+            for r in rows: VerticalLayout {
+                Divider { }
+                HorizontalLayout {
+                    height: 42px;
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        width: 84px;
+                        Text { text: r.time; color: Theme.text-2; font-size: Theme.t-sm; }
+                        Text { text: r.kind; color: Theme.text-3; font-size: Theme.t-xs; }
+                    }
+                    Label { text: r.model; font-weight: 500; horizontal-stretch: 1; overflow: elide; }
+                    HorizontalLayout {
+                        width: 170px;
+                        spacing: 8px;
+                        VerticalLayout { alignment: center; Avatar { initials: r.initials; hue: r.hue; size: 22px; } }
+                        Text { text: r.who; color: Theme.text-2; font-size: Theme.t-sm; overflow: elide; vertical-alignment: center; }
+                    }
+                    Num { text: r.tokens; width: 66px; horizontal-alignment: right; }
+                    Num { text: r.speed; width: 74px; horizontal-alignment: right; }
+                    VerticalLayout {
+                        alignment: center;
+                        width: 80px;
+                        Text {
+                            text: r.result;
+                            color: r.ok ? Theme.text-2 : Theme.bad;
+                            font-size: Theme.t-sm;
+                            horizontal-alignment: right;
+                        }
+                    }
                 }
             }
         }
@@ -345,6 +404,7 @@ export component AppWindow inherits Window {
     in property <[DayBar]> days;
     in property <[UsageRow]> served;
     in property <[UsageRow]> used;
+    in property <[CallRow]> calls;
 
     // ---- model and sharing
     in-out property <bool> share-enabled;
@@ -399,6 +459,18 @@ export component AppWindow inherits Window {
     in-out property <string> s-weekly;
     in-out property <string> s-fkwh;
     in-out property <string> s-ftokens;
+    // Owner capacity and requester routing.
+    in-out property <string> s-max-concurrent;
+    in-out property <string> s-max-queue;
+    in-out property <string> s-friend-max;
+    in-out property <bool> s-own-preempts;
+    in-out property <int> s-prefer;
+    in-out property <bool> s-sticky;
+    in-out property <bool> s-substitution;
+    in-out property <string> s-client-max;
+    in-out property <string> s-client-wait;
+    in-out property <string> s-client-tokens;
+    in-out property <string> s-client-kwh;
     in property <[WinRow]> hours;
     in-out property <bool> autostart;
     in property <bool> autostart-available;
@@ -1463,6 +1535,13 @@ export component AppWindow inherits Window {
                         if used.length == 0: Faint { text: "You haven't used anyone's machine yet."; }
                         UsageTable { rows: used; speed: false; }
                     }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Recent calls"; }
+                        Faint { text: "The last 500 requests: which model answered, who and which machine served it, and how it went."; }
+                        if calls.length == 0: Faint { text: "No calls yet."; }
+                        CallsTable { rows: calls; }
+                    }
                 }
             }
 
@@ -1762,6 +1841,51 @@ export component AppWindow inherits Window {
                             }
                         }
                         Faint { text: "Budgets and limits only keep friends out. Your own machines can always use this one."; }
+                    }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Serving friends"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow { label: "Requests at once"; help: "How many friends' requests this machine runs together. Leave empty to follow the model's own parallel slots."; Field { text <=> s-max-concurrent; input-type: number; placeholder: "automatic"; } }
+                                Divider { }
+                                FormRow { label: "Queue length"; help: "Requests that can wait for a slot. When the queue is full, friends are asked to try again shortly."; Field { text <=> s-max-queue; input-type: number; suffix: "requests"; } }
+                                Divider { }
+                                FormRow { label: "Each friend at once"; help: "So one friend can't take every slot."; Field { text <=> s-friend-max; input-type: number; placeholder: "no limit"; } }
+                                Divider { }
+                                FormRow { label: "Your own machines go first"; help: "When a slot frees, your own requests are picked before friends'."; Toggle { checked <=> s-own-preempts; } }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 10px;
+                        SectionTitle { text: "Choosing a machine"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow {
+                                    label: "Preference";
+                                    help: "What to pick first when several machines can answer.";
+                                    Select {
+                                        width: 260px;
+                                        options: ["Your own machines", "Loaded models", "Balanced", "Fastest", "Cheapest energy", "Even with friends"];
+                                        current <=> s-prefer;
+                                    }
+                                }
+                                Divider { }
+                                FormRow { label: "Keep conversations together"; help: "The machine that answered a conversation keeps answering it, so its prompt cache stays warm."; Toggle { checked <=> s-sticky; } }
+                                Divider { }
+                                FormRow { label: "Allow a similar model"; help: "If the exact model isn't free, use another name from the same family on a machine that is."; Toggle { checked <=> s-substitution; } }
+                                Divider { }
+                                FormRow { label: "Forward at once"; help: "Requests this machine sends out together; the rest wait here."; Field { text <=> s-client-max; input-type: number; suffix: "requests"; } }
+                                Divider { }
+                                FormRow { label: "Wait for a cold model"; help: "How long to give a machine that has to load its model first."; Field { text <=> s-client-wait; input-type: number; suffix: "seconds"; } }
+                                Divider { }
+                                FormRow { label: "Your use, per day"; help: "Stop sending requests to the pool after this much. Friends' use of your machine isn't counted."; Field { text <=> s-client-tokens; input-type: number; placeholder: "no limit"; suffix: "tokens"; } Field { text <=> s-client-kwh; input-type: decimal; placeholder: "no limit"; suffix: "kWh"; } }
+                            }
+                        }
+                        Faint { text: "Routing changes apply when the service restarts; a restart is offered right away if nothing is running."; }
                     }
                     VerticalLayout {
                         spacing: 8px;

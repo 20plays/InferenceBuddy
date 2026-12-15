@@ -400,7 +400,21 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             return (0, r["last_seen"].as_i64().map_or("Offline".into(), |t| format!("Offline · seen {}", ago(t))));
         }
         if i["available"].as_bool() == Some(true) {
-            (3, "Sharing".into())
+            let mut txt = "Sharing".to_string();
+            let running = i["inflight"].as_u64().unwrap_or(0);
+            let max = i["max_concurrent"].as_u64().unwrap_or(0);
+            if running > 0 {
+                txt += &if max > 0 {
+                    format!(" · {running}/{max} running")
+                } else {
+                    format!(" · {running} running")
+                };
+            }
+            let waiting = i["queue"].as_u64().unwrap_or(0);
+            if waiting > 0 {
+                txt += &format!(" · {waiting} waiting");
+            }
+            (3, txt)
         } else if i["on_demand"].as_bool() == Some(true) {
             (1, "Loads the model when asked".into())
         } else {
@@ -620,6 +634,47 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     };
     w.set_served(model(s.usage["served"].as_array().into_iter().flatten().map(|r| urow(r, true)).collect()));
     w.set_used(model(s.usage["used"].as_array().into_iter().flatten().map(|r| urow(r, false)).collect()));
+    let call_row = |r: &Value| {
+        let dir = r["direction"].as_str().unwrap_or("");
+        let name = r["name"].as_str().unwrap_or("?");
+        let device = r["device"].as_str().unwrap_or("");
+        let who = match dir {
+            "local" => "This machine".to_string(),
+            _ if !device.is_empty() => format!("{} · {}", name, device),
+            _ => name.to_string(),
+        };
+        let prompt = r["prompt_tokens"].as_u64().unwrap_or(0);
+        let completion = r["completion_tokens"].as_u64().unwrap_or(0);
+        let est = if r["estimated"] == true { " ~" } else { "" };
+        let outcome = r["outcome"].as_str().unwrap_or("done");
+        let ok = matches!(outcome, "done" | "requester_gone" | "caller_gone");
+        let result = match outcome {
+            "done" => "OK".to_string(),
+            "busy" => "Busy".into(),
+            "model_mismatch" => "No model".into(),
+            "not_available" => "Offline".into(),
+            "friend_cap" | "allowance" => "Allowance".into(),
+            "owner_returned" => "Owner back".into(),
+            "session_limit" => "Time limit".into(),
+            "runtime_error" => "Model error".into(),
+            "requester_gone" => "Hung up".into(),
+            other => capitalize(&other.replace('_', " ")),
+        };
+        let model_name = r["model"].as_str().unwrap_or("");
+        CallRow {
+            time: r["at"].as_i64().map(ago).unwrap_or_default().into(),
+            kind: match dir { "served" => "Served", "local" => "Local", _ => "Sent" }.into(),
+            model: if model_name.is_empty() { "auto".into() } else { model_name.into() },
+            who: who.into(),
+            initials: initials(name).into(),
+            hue: hue(r["person"].as_str().unwrap_or(name)),
+            tokens: format!("{}{est}", short(prompt + completion)).into(),
+            speed: r["tok_s"].as_f64().map_or("–".into(), |t| format!("{t:.0} tok/s")).into(),
+            result: result.into(),
+            ok,
+        }
+    };
+    w.set_calls(model(s.usage["calls"].as_array().into_iter().flatten().map(call_row).collect()));
     let days: Vec<Value> = s.usage["days"].as_array().cloned().unwrap_or_default();
     let maxd = days.iter().map(|d| d["wh"].as_f64().unwrap_or(0.0)).fold(0.0, f64::max).max(1e-9);
     let n = days.len();

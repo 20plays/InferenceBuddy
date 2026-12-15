@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::{
+    calls::{Call, CallLog, Started},
+    capacity::{Busy, Capacity, Limits},
     proto::{self, ReqHead, RespHead},
     runtime::Runtime,
 };
@@ -72,6 +74,19 @@ pub struct OwnerShared {
     pub stay_off: AtomicBool,
     /// The name this person gave themselves (profile.name).
     pub person_name: Mutex<String>,
+    /// How many requests run at once and who gets the next slot.
+    pub capacity: Arc<Capacity>,
+    /// Recent calls, for the app's usage history.
+    pub calls: Arc<CallLog>,
+    /// Context length and parallel slots reported by the runtime, when it says.
+    probe: Mutex<Option<crate::runtime::Props>>,
+    /// How long the last model load took, to warn requesters before a cold start.
+    last_load_secs: Mutex<Option<u32>>,
+    /// The owner's limits, advertised in the route card.
+    session_max_s: AtomicU64,
+    keep_serving_s: AtomicU64,
+    /// Requests started or ended: push a fresh route card to friends soon.
+    pub route_changes: Arc<tokio::sync::Notify>,
 }
 
 impl OwnerShared {
@@ -85,6 +100,8 @@ impl OwnerShared {
         debugger: crate::privacy::DebuggerLog,
         snoops: Arc<crate::snoop::SnoopLog>,
         friends: crate::friends::FriendBook,
+        calls: Arc<CallLog>,
+        capacity: Arc<Capacity>,
     ) -> anyhow::Result<Arc<Self>> {
         let hours = crate::schedule::Schedule::new(&energy.hours)?;
         Ok(Arc::new(Self {
@@ -117,6 +134,13 @@ impl OwnerShared {
             wake: tokio::sync::Notify::new(),
             stay_off: AtomicBool::new(false),
             person_name: Mutex::new(String::new()),
+            capacity,
+            calls,
+            probe: Mutex::new(None),
+            last_load_secs: Mutex::new(None),
+            session_max_s: AtomicU64::new(600),
+            keep_serving_s: AtomicU64::new(0),
+            route_changes: Arc::new(tokio::sync::Notify::new()),
         }))
     }
 
@@ -161,8 +185,55 @@ impl OwnerShared {
         self.paused.store(cfg.owner.paused, Ordering::SeqCst);
         *self.person_name.lock().unwrap() = cfg.profile.name.clone();
         *self.unload_after.lock().unwrap() = Duration::from_secs(cfg.owner.unload_after_s);
+        self.session_max_s
+            .store(cfg.owner.session_max_s, Ordering::SeqCst);
+        self.keep_serving_s
+            .store(cfg.owner.keep_serving_s, Ordering::SeqCst);
+        self.capacity.set_limits(self.limits_for(cfg));
         self.wake.notify_one();
+        self.route_changes.notify_one();
         self.changes.send_modify(|n| *n += 1);
+    }
+
+    /// The admission limits from settings, with the runtime's parallel slots as the
+    /// default when the owner left `max_concurrent` unset.
+    pub fn limits_for(&self, cfg: &crate::config::Config) -> Limits {
+        let slots = self
+            .probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.slots)
+            .unwrap_or(1) as usize;
+        Limits {
+            max_concurrent: cfg
+                .owner
+                .max_concurrent
+                .map(|n| n as usize)
+                .unwrap_or_else(|| slots.max(1)),
+            max_queue: cfg.owner.max_queue as usize,
+            queue_timeout: Duration::from_secs(cfg.owner.queue_timeout_s.max(1)),
+            friend_max: cfg
+                .owner
+                .friend_max_concurrent
+                .map(|n| n as usize)
+                .filter(|n| *n > 0),
+            own_preempts: cfg.owner.own_preempts,
+        }
+    }
+
+    /// Note what the runtime reported (context, slots), and let a new slot count apply.
+    pub fn note_props(&self, props: crate::runtime::Props, owner_max: Option<u32>) {
+        let slots = props.slots;
+        *self.probe.lock().unwrap() = Some(props);
+        // Only the automatic limit follows the runtime; an explicit setting stays.
+        if owner_max.is_none() {
+            let mut limits = self.capacity.limits();
+            limits.max_concurrent = slots.unwrap_or(1).max(1) as usize;
+            self.capacity.set_limits(limits);
+        }
+        self.route_changes.notify_one();
+        info!(?slots, "runtime reported its context and slots");
     }
 
     pub fn mode(&self) -> crate::config::ShareMode {
@@ -221,8 +292,65 @@ impl OwnerShared {
         // Budgets and sharing hours don't apply to our own machines.
         i.available = self.available();
         i.on_demand = !i.available && self.loads_on_request(true);
+        i.route = Some(self.route_card(i.available, i.on_demand));
         i
     }
+
+    fn mode_str(&self) -> String {
+        match self.mode() {
+            crate::config::ShareMode::Idle => "idle",
+            crate::config::ShareMode::Always => "always",
+            crate::config::ShareMode::OnDemand => "on_demand",
+        }
+        .into()
+    }
+
+    /// What this machine serves, with context and capability hints when known.
+    pub fn model_cards(&self) -> Vec<proto::ModelCard> {
+        let models = self.models.lock().unwrap().clone();
+        let aliases = self.aliases.lock().unwrap().clone();
+        let context = self.probe.lock().unwrap().as_ref().and_then(|p| p.context);
+        crate::model::cards_from(&models, &aliases, context)
+    }
+
+    /// The fast-changing card friends route with.
+    pub fn route_card(&self, available: bool, on_demand: bool) -> proto::Route {
+        let e = self.energy();
+        let limits = self.capacity.limits();
+        proto::Route {
+            available,
+            loaded: self.loaded.load(Ordering::SeqCst),
+            on_demand,
+            models: self.model_cards(),
+            inflight: self.inflight().min(u16::MAX as usize) as u16,
+            queue: self.capacity.queued().min(u16::MAX as usize) as u16,
+            max_concurrent: limits.max_concurrent.min(u16::MAX as usize) as u16,
+            session_max_s: self
+                .session_max_s
+                .load(Ordering::SeqCst)
+                .min(u32::MAX as u64) as u32,
+            keep_serving_s: self
+                .keep_serving_s
+                .load(Ordering::SeqCst)
+                .min(u32::MAX as u64) as u32,
+            mode: self.mode_str(),
+            price_per_kwh: e.price_per_kwh,
+            load_secs: *self.last_load_secs.lock().unwrap(),
+            updated: crate::history::now(),
+        }
+    }
+
+    pub fn route(&self) -> proto::Route {
+        let available = self.open_to_friends();
+        self.route_card(available, !self.available() && self.loads_on_request(false))
+    }
+
+    /// How long the last model load took, if it has ever loaded.
+    pub fn note_load_time(&self, secs: u32) {
+        *self.last_load_secs.lock().unwrap() = Some(secs);
+        self.route_changes.notify_one();
+    }
+
     pub fn info(&self) -> proto::Info {
         let mut models = self.models.lock().unwrap().clone();
         models.extend(self.aliases.lock().unwrap().iter().cloned());
@@ -236,13 +364,25 @@ impl OwnerShared {
         let available = h.available_spans(fortnight);
         let expected = self.schedule.spans(fortnight, t);
         let expected_secs = covered(&expected, fortnight, t);
+        let route = self.route();
+        let limits = self.capacity.limits();
         proto::Info {
-            available: self.open_to_friends(),
-            loaded: self.loaded.load(Ordering::SeqCst),
-            on_demand: !self.available() && self.loads_on_request(false),
+            available: route.available,
+            loaded: route.loaded,
+            on_demand: route.on_demand,
             status: self.status.lock().unwrap().clone(),
             runtime: self.runtime_name.lock().unwrap().clone(),
             models,
+            model_cards: route.models.clone(),
+            inflight: route.inflight,
+            queue: route.queue,
+            max_concurrent: limits.max_concurrent.min(u16::MAX as usize) as u16,
+            session_max_s: route.session_max_s,
+            keep_serving_s: route.keep_serving_s,
+            mode: route.mode.clone(),
+            price_per_kwh: route.price_per_kwh,
+            load_secs: route.load_secs,
+            route: Some(route),
             schedule: self.schedule.describe(),
             expected_next: self.schedule.spans(t, t + 7 * 86400),
             recent_available: h.available_spans(t - 7 * 86400),
@@ -256,6 +396,7 @@ impl OwnerShared {
             usage: Some(self.ledger.summary(&self.friends.me().person)),
             roster: Some(self.friends.me()),
             your_usage: None,
+            your_allowance: None,
             privacy: self.privacy.lock().unwrap().clone().map(|mut p| {
                 p.debugger_seen = self.debugger.recent();
                 p
@@ -301,6 +442,52 @@ impl OwnerShared {
         }
     }
 
+    /// Does a request's model name fit what this machine last advertised? When nothing is
+    /// known yet (never loaded, no remembered ids) the request is let through: the runtime
+    /// is the only thing that can judge, and its refusal is retryable.
+    fn accepts_model(&self, want: &str, key: &str, name: &str) -> bool {
+        if crate::model::is_auto(want) {
+            return true;
+        }
+        // A per-friend allow-list wins over what this machine can serve.
+        let energy = self.energy();
+        if let Some(cap) = energy.friend_entry(key, name)
+            && !cap.models.is_empty()
+        {
+            let w = crate::model::norm(want);
+            let family = crate::model::norm(&crate::model::family(want));
+            let allowed = cap.models.iter().any(|m| {
+                crate::model::norm(m) == w || crate::model::norm(&crate::model::family(m)) == family
+            });
+            if !allowed {
+                return false;
+            }
+        }
+        let models = self.models.lock().unwrap().clone();
+        if models.is_empty() {
+            return true;
+        }
+        let aliases = self.aliases.lock().unwrap().clone();
+        let w = crate::model::norm(want);
+        models
+            .iter()
+            .chain(aliases.iter())
+            .any(|m| crate::model::norm(m) == w)
+    }
+
+    /// What a requester has left on this machine today.
+    pub fn allowance_for(&self, key: &str, name: &str) -> proto::Allowance {
+        let (cap_kwh, cap_tokens) = self.energy().caps_for(key, name);
+        let today = self.meter.today();
+        proto::Allowance {
+            tokens_left: cap_tokens
+                .map(|c| c.saturating_sub(today.friends_tokens.get(key).copied().unwrap_or(0))),
+            kwh_left: cap_kwh
+                .map(|c| (c * 1000.0 - today.friends_wh.get(key).copied().unwrap_or(0.0)).max(0.0)),
+            blocked: self.policy_block().is_some(),
+        }
+    }
+
     pub fn set_status(&self, s: impl Into<String>) {
         let s = s.into();
         let mut cur = self.status.lock().unwrap();
@@ -319,6 +506,8 @@ pub struct Controller {
     pub keep_serving: Duration,
     pub finish_running: Duration,
     pub gpu_busy_max: Option<u8>,
+    /// The owner's explicit concurrency setting, or None to follow the runtime's slots.
+    pub owner_max: Option<u32>,
     /// Where the runtime's model ids are remembered between runs.
     pub models_file: std::path::PathBuf,
 }
@@ -402,6 +591,7 @@ impl Controller {
                 } else {
                     self.shared.set_status("loading model");
                     self.shared.meter.set_baseline(crate::energy::baseline_watts().await);
+                    let load_started = Instant::now();
                     match self.runtime.start().await {
                         Ok(()) => {
                             self.update_privacy();
@@ -442,6 +632,12 @@ impl Controller {
                             *self.shared.models.lock().unwrap() = models;
                             *self.shared.cancel.lock().unwrap() = CancellationToken::new();
                             self.shared.loaded.store(true, Ordering::SeqCst);
+                            self.shared.note_load_time(
+                                load_started.elapsed().as_secs().min(u32::MAX as u64) as u32,
+                            );
+                            if let Some(props) = self.runtime.props().await {
+                                self.shared.note_props(props, self.owner_max);
+                            }
                             self.set_available(true);
                             self.shared.set_status("serving");
                             serving = true;
@@ -664,6 +860,7 @@ impl InflightGuard {
     fn new(shared: Arc<OwnerShared>, peer: String) -> Self {
         shared.inflight.fetch_add(1, Ordering::SeqCst);
         *shared.inflight_by.lock().unwrap().entry(peer.clone()).or_default() += 1;
+        shared.route_changes.notify_one();
         Self(shared, peer)
     }
 }
@@ -677,6 +874,8 @@ impl Drop for InflightGuard {
             }
         }
         self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+        drop(by);
+        self.0.route_changes.notify_one();
     }
 }
 
@@ -710,7 +909,11 @@ impl Out for tokio::io::DuplexStream {
 }
 
 async fn reply<W: Out>(send: &mut W, status: u16, err: &str) -> anyhow::Result<()> {
-    let head = RespHead { status, content_type: None, ib_error: Some(err.into()) };
+    reply_wait(send, status, err, None).await
+}
+
+async fn reply_wait<W: Out>(send: &mut W, status: u16, err: &str, retry_after_s: Option<u32>) -> anyhow::Result<()> {
+    let head = RespHead { status, content_type: None, ib_error: Some(err.into()), retry_after_s };
     proto::write_head(send, &head).await?;
     send.done()?;
     Ok(())
@@ -727,15 +930,29 @@ impl Handler {
             && let Ok(info) = serde_json::from_slice::<proto::Info>(&body) {
                 self.presence.record(peer, info);
             }
+        if head.path == proto::ROUTE_PATH
+            && let Ok(route) = serde_json::from_slice::<proto::Route>(&body) {
+                self.presence.record_route(peer, route);
+            }
+        if head.path == proto::ROUTE_PATH {
+            let route = if who.own { self.shared.info_for_own().route } else { Some(self.shared.route()) };
+            let json = serde_json::to_vec(&route)?;
+            let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None, retry_after_s: None };
+            proto::write_head(&mut send, &rh).await?;
+            send.write_all(&json).await?;
+            send.finish()?;
+            return Ok(());
+        }
         if head.path == proto::INFO_PATH || head.path == proto::PRESENCE_PATH {
             let mut info = if who.own { self.shared.info_for_own() } else { self.shared.info() };
             info.your_usage = self.shared.ledger.served_to(&who.key);
             if !who.own {
+                info.your_allowance = Some(self.shared.allowance_for(&who.key, &who.name));
                 info.groups = self.friends.shares_for(&who.key);
                 info.group_totals = self.shared.group_totals(Some(&who.key));
             }
             let json = serde_json::to_vec(&info)?;
-            let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None };
+            let rh = RespHead { status: 200, content_type: Some("application/json".into()), ib_error: None, retry_after_s: None };
             proto::write_head(&mut send, &rh).await?;
             send.write_all(&json).await?;
             send.finish()?;
@@ -753,9 +970,33 @@ impl Handler {
         let Some(link) = &self.runtime else {
             return reply(&mut send, 503, "not_available").await;
         };
-        let _guard = InflightGuard::new(self.shared.clone(), who.key.clone());
-        // Checked after counting ourselves in, so a drain can't miss this request.
+        // Refuse a model this machine doesn't advertise before the runtime sees it. A
+        // stale or empty model card used to turn into a runtime 404 that ended the whole
+        // request; now the requester can try another machine.
+        let want = crate::model::requested(&body);
+        if let Some(w) = &want
+            && !self.shared.accepts_model(w, &who.key, &who.name)
+        {
+            info!(friend = %who.name, %w, "model not served here");
+            return reply(&mut send, 409, "model_mismatch").await;
+        }
         // Friends are kept out while a budget or sharing hours say so; our own machines aren't.
+        if !who.own && self.shared.policy_block().is_some() {
+            return reply(&mut send, 503, "not_available").await;
+        }
+        // Wait for a running slot (or give up with a retry hint when the queue is full).
+        let friend_cap = if who.own { None } else { self.shared.energy().friend_entry(&who.key, &who.name).cloned() };
+        let person_max = friend_cap.as_ref().and_then(|f| f.max_concurrent).map(|n| n as usize).filter(|n| *n > 0);
+        let permit = match self.shared.capacity.acquire(&who.key, who.own, person_max).await {
+            Ok(p) => p,
+            Err(Busy { retry_after_s }) => {
+                info!(friend = %who.name, "busy, asked to retry in {retry_after_s}s");
+                return reply_wait(&mut send, 429, "busy", Some(retry_after_s)).await;
+            }
+        };
+        let _permit = permit;
+        let _guard = InflightGuard::new(self.shared.clone(), who.key.clone());
+        // Checked again after waiting: the owner may have paused while we queued.
         if !who.own && self.shared.policy_block().is_some() {
             return reply(&mut send, 503, "not_available").await;
         }
@@ -780,26 +1021,35 @@ impl Handler {
         let (cap_kwh, cap_tokens) = self.shared.energy().caps_for(&who.key, &who.name);
         let today = self.shared.meter.today();
         let id = &who.key;
+        // Reciprocity: pause a friend who has used much more than we used of theirs.
+        let owes_too_much = friend_cap.as_ref().and_then(|f| f.owe_limit_kwh).is_some_and(|limit| {
+            let served = self.shared.ledger.served().get(id).map_or(0.0, |t| t.energy_wh);
+            let used = self.shared.ledger.used().get(id).map_or(0.0, |t| t.energy_wh);
+            served - used >= limit * 1000.0
+        });
         if !who.own
             && (cap_kwh.is_some_and(|c| today.friends_wh.get(id).copied().unwrap_or(0.0) >= c * 1000.0)
-                || cap_tokens.is_some_and(|c| today.friends_tokens.get(id).copied().unwrap_or(0) >= c))
+                || cap_tokens.is_some_and(|c| today.friends_tokens.get(id).copied().unwrap_or(0) >= c)
+                || owes_too_much)
         {
-            return reply(&mut send, 429, "friend_cap").await;
+            return reply_wait(&mut send, 429, "friend_cap", Some(3600)).await;
         }
         let energy_start = self.shared.meter.share_index();
         let cancel = self.shared.cancel.lock().unwrap().clone();
-        let started = Instant::now();
+        let started = Started::now();
         // Only metadata is logged, never request or response text.
         let name = if who.own { format!("you ({})", who.device) } else { who.name.clone() };
         info!(friend = %name, path = %head.path, "request");
 
         // A request for one of our aliases is rewritten to the runtime's real model id.
+        let mut model = want.unwrap_or_default();
         if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body)
             && let Some(m) = v.get("model").and_then(|m| m.as_str())
             && let Some(real) = self.shared.resolve_alias(m)
         {
-            v["model"] = real.into();
+            v["model"] = real.clone().into();
             body = serde_json::to_vec(&v)?;
+            model = real;
         }
         let req_len = body.len();
         let method: reqwest::Method = head.method.parse()?;
@@ -829,8 +1079,22 @@ impl Handler {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+        let status = resp.status().as_u16();
+        // A 404 here is almost always "model not found" (allowed paths are checked above):
+        // treat it as a model mismatch so the requester can try a machine that has it. A
+        // runtime 429 or 5xx is temporary too. Everything else (400, 413, ...) is the
+        // caller's request and is passed through unchanged.
+        if status == 404 {
+            return reply(&mut send, 409, "model_mismatch").await;
+        }
+        if status == 429 {
+            return reply_wait(&mut send, 429, "busy", Some(10)).await;
+        }
+        if status >= 500 {
+            return reply(&mut send, 502, "runtime_error").await;
+        }
         let is_sse = content_type.as_deref().is_some_and(|c| c.starts_with("text/event-stream"));
-        let rh = RespHead { status: resp.status().as_u16(), content_type, ib_error: None };
+        let rh = RespHead { status, content_type, ib_error: None, retry_after_s: None };
         proto::write_head(&mut send, &rh).await?;
 
         let mut counter = crate::usage::Counter::new(rh.content_type.as_deref(), req_len);
@@ -859,10 +1123,28 @@ impl Handler {
         }
         let (first, last) = counter.times();
         let tokens = counter.finish();
-        let timing = crate::usage::Counter::timing(started, first, last, tokens.completion);
+        let timing = crate::usage::Counter::timing(started.instant(), first, last, tokens.completion);
         let wh = self.shared.meter.charge(&who.key, who.own, energy_start, tokens.prompt + tokens.completion);
         self.shared.ledger.add_served(&who.key, tokens, wh, timing);
-        self.shared.changes.send_modify(|v| *v += 1);
+        // The app's Recent calls table: metadata only.
+        self.shared.calls.record(Call {
+            at: crate::history::now(),
+            direction: if who.own { "local" } else { "served" }.into(),
+            model: model.clone(),
+            person: who.key.clone(),
+            name: who.name.clone(),
+            device: who.device.clone(),
+            outcome: outcome.unwrap_or("done").into(),
+            status: rh.status,
+            prompt_tokens: tokens.prompt,
+            completion_tokens: tokens.completion,
+            estimated: tokens.estimated,
+            ttft_s: timing.map(|t| t.ttft_secs),
+            tok_s: timing.and_then(|t| t.decode).map(|(n, s)| n as f64 / s),
+            wh,
+            secs: started.secs(),
+        });
+        self.shared.route_changes.notify_one();
         match outcome {
             None => send.done()?,
             Some("requester_gone") => {}
@@ -878,7 +1160,7 @@ impl Handler {
         info!(
             friend = %name,
             status = rh.status,
-            secs = started.elapsed().as_secs_f32(),
+            secs = started.secs() as f32,
             tokens_in = tokens.prompt,
             tokens_out = tokens.completion,
             estimated = tokens.estimated,

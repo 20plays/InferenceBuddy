@@ -54,6 +54,62 @@ pub struct ProfileConfig {
     pub name: String,
 }
 
+/// How the local API chooses among machines that can serve a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePrefer {
+    /// Your own machines first, then friends (the product promise).
+    #[default]
+    Own,
+    /// Prefer machines whose model is already loaded, even over a cold own machine.
+    Loaded,
+    /// Spread work by load, speed, reliability and energy debt.
+    Balanced,
+    /// Fastest measured replies.
+    Speed,
+    /// Cheapest advertised energy, then speed.
+    Cheap,
+    /// Balance energy served and used with each friend.
+    Even,
+}
+
+/// Whether a request may go to a different model name on the same family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Substitution {
+    /// Only the exact id or an alias.
+    #[default]
+    Off,
+    /// A different id in the same normalised family.
+    Family,
+    /// Any available model (best effort; the client asked for "auto").
+    Any,
+}
+
+/// A per-person preference for routing: higher wins, or deny them entirely.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerRank {
+    pub person: String,
+    #[serde(default = "one")]
+    pub weight: f64,
+    #[serde(default)]
+    pub deny: bool,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+impl Default for PeerRank {
+    fn default() -> Self {
+        Self {
+            person: String::new(),
+            weight: 1.0,
+            deny: false,
+        }
+    }
+}
+
 /// Electricity limits for sharing this machine.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -102,14 +158,31 @@ pub struct FriendCap {
     pub person: Option<String>,
     pub daily_kwh: Option<f64>,
     pub daily_tokens: Option<u64>,
+    /// Requests this person may have running at once (None = the owner's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    /// Model ids or families this person may use. Empty = every model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Pause this person when they have used this much more of your machine than you
+    /// have used of theirs (kWh). None = no reciprocity limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owe_limit_kwh: Option<f64>,
 }
 
 impl EnergyConfig {
+    /// The per-friend entry for this person, by id or (for older entries) by name.
+    pub fn friend_entry(&self, key: &str, name: &str) -> Option<&FriendCap> {
+        self.friends
+            .iter()
+            .find(|f| f.person.as_deref() == Some(key))
+            .or_else(|| self.friends.iter().find(|f| f.person.is_none() && f.name == name))
+    }
+
     /// (kWh, tokens) a friend may use per day. `key`: their person id; `name`: what
     /// older entries were written under.
     pub fn caps_for(&self, key: &str, name: &str) -> (Option<f64>, Option<u64>) {
-        let by_key = self.friends.iter().find(|f| f.person.as_deref() == Some(key));
-        match by_key.or_else(|| self.friends.iter().find(|f| f.person.is_none() && f.name == name)) {
+        match self.friend_entry(key, name) {
             Some(f) => (f.daily_kwh.or(self.friend_daily_kwh), f.daily_tokens.or(self.friend_daily_tokens)),
             None => (self.friend_daily_kwh, self.friend_daily_tokens),
         }
@@ -151,6 +224,17 @@ pub struct OwnerConfig {
     /// When the owner expects the machine to be free (shown to friends next to the
     /// real history).
     pub schedule: Vec<crate::schedule::Window>,
+    /// Requests served at once. None = automatic: one, or the runtime's parallel slots
+    /// when it reports them (llama.cpp's /props).
+    pub max_concurrent: Option<u32>,
+    /// How many requests may wait for a slot. 0 = don't queue, answer busy.
+    pub max_queue: u32,
+    /// How long a queued request waits for a slot.
+    pub queue_timeout_s: u64,
+    /// Default per-friend running limit (0 or None = only the global limit).
+    pub friend_max_concurrent: Option<u32>,
+    /// Your own machines jump ahead of friends' queued requests.
+    pub own_preempts: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -185,20 +269,43 @@ impl Default for OwnerConfig {
             idle_mode: IdleMode::Input,
             gpu_busy_max: Some(30),
             schedule: Vec::new(),
+            max_concurrent: None,
+            max_queue: 8,
+            queue_timeout_s: 60,
+            friend_max_concurrent: Some(1),
+            own_preempts: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientConfig {
     /// Local OpenAI-compatible endpoint that forwards to friends' machines.
     pub listen: String,
+    /// How to choose among machines that can answer.
+    pub prefer: RoutePrefer,
+    /// Local requests forwarded at once. More wait in this process.
+    pub max_concurrent: u32,
+    /// How long to wait for an on-demand machine to load its model.
+    pub max_wait_s: u64,
+    /// Keep each conversation on the machine that first answered it.
+    pub sticky_sessions: bool,
+    pub sticky_ttl_s: u64,
+    /// Whether to use another model name from the same family.
+    pub allow_substitution: Substitution,
+    /// Per-person routing weight or block, for people you trust differently.
+    #[serde(default)]
+    pub rank: Vec<PeerRank>,
+    /// Stop using the pool after this many tokens today (0/None = no limit).
+    pub daily_tokens: Option<u64>,
+    /// Stop using the pool after this much energy today (reported by owners).
+    pub daily_kwh: Option<f64>,
 }
 
 impl Default for ClientConfig {
     fn default() -> Self {
-        Self { listen: "127.0.0.1:11500".into() }
+        Self { listen: "127.0.0.1:11500".into(), prefer: RoutePrefer::Own, max_concurrent: 8, max_wait_s: 90, sticky_sessions: true, sticky_ttl_s: 1800, allow_substitution: Substitution::Off, rank: Vec::new(), daily_tokens: None, daily_kwh: None }
     }
 }
 
@@ -356,6 +463,13 @@ finish_running_s = 10    # then let running requests continue this long before c
                          # and unloading the model (set to session_max_s to always finish)
 # runtime = "rusting"  # which [runtime.*] profile to serve
 
+# Requests served at once (empty = automatic: 1, or llama.cpp's parallel slots).
+# max_concurrent = 1
+# max_queue = 8          # requests that may wait for a slot (0 = answer busy)
+# queue_timeout_s = 60
+# friend_max_concurrent = 1   # one friend can't take every slot (empty = no limit)
+# own_preempts = true    # your own machines jump ahead of friends' queued requests
+
 # When you expect this machine to be free. Friends see it next to the real history.
 # [[owner.schedule]]
 # days = "weekdays"    # "daily", "weekdays", "weekends", or "mon,wed,fri"
@@ -377,6 +491,25 @@ finish_running_s = 10    # then let running requests continue this long before c
 
 [client]
 listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
+# How to choose among machines that can answer:
+#   "own"      your machines first, then friends (default)
+#   "loaded"   machines whose model is already loaded, even over a cold own machine
+#   "balanced" spread by load, speed, reliability and energy debt
+#   "speed"    fastest measured replies
+#   "cheap"    cheapest advertised energy, then speed
+#   "even"     balance energy served and used with each friend
+# prefer = "own"
+# max_concurrent = 8     # local requests forwarded at once
+# max_wait_s = 90        # wait this long for an on-demand machine to load
+# sticky_sessions = true # keep each conversation on the machine that answered first
+# sticky_ttl_s = 1800
+# allow_substitution = "off"  # "off", "family" (same model family) or "any"
+# daily_tokens = 500000  # stop using the pool after this many tokens today
+# daily_kwh = 2.0        # ... or this much energy (owners report what you used)
+# [[client.rank]]        # favour or block a person
+# person = "sam"
+# weight = 2.0
+# deny = false
 # Prompts only go to friends whose machines pass every privacy check, and this
 # machine only shares when it passes them too. That's the same for everyone and
 # can't be turned off (`ibd friends` shows each friend's results):
@@ -460,6 +593,22 @@ pub struct Settings {
     pub friend_daily_kwh: Option<f64>,
     pub friend_daily_tokens: Option<u64>,
     pub friend_caps: Vec<FriendCap>,
+    /// Owner capacity.
+    pub max_concurrent: Option<u32>,
+    pub max_queue: u32,
+    pub queue_timeout_s: u64,
+    pub friend_max_concurrent: Option<u32>,
+    pub own_preempts: bool,
+    /// Requester preferences.
+    pub prefer: RoutePrefer,
+    pub client_max_concurrent: u32,
+    pub client_max_wait_s: u64,
+    pub sticky_sessions: bool,
+    pub sticky_ttl_s: u64,
+    pub allow_substitution: Substitution,
+    pub client_rank: Vec<PeerRank>,
+    pub client_daily_tokens: Option<u64>,
+    pub client_daily_kwh: Option<f64>,
 }
 
 impl Settings {
@@ -488,6 +637,20 @@ impl Settings {
             friend_daily_kwh: e.friend_daily_kwh,
             friend_daily_tokens: e.friend_daily_tokens,
             friend_caps: e.friends.clone(),
+            max_concurrent: o.max_concurrent,
+            max_queue: o.max_queue,
+            queue_timeout_s: o.queue_timeout_s,
+            friend_max_concurrent: o.friend_max_concurrent,
+            own_preempts: o.own_preempts,
+            prefer: c.client.prefer,
+            client_max_concurrent: c.client.max_concurrent,
+            client_max_wait_s: c.client.max_wait_s,
+            sticky_sessions: c.client.sticky_sessions,
+            sticky_ttl_s: c.client.sticky_ttl_s,
+            allow_substitution: c.client.allow_substitution,
+            client_rank: c.client.rank.clone(),
+            client_daily_tokens: c.client.daily_tokens,
+            client_daily_kwh: c.client.daily_kwh,
         }
     }
 
@@ -507,6 +670,29 @@ impl Settings {
         }
         if self.schedule != running.schedule {
             v.push("schedule");
+        }
+        if (
+            self.prefer,
+            self.client_max_concurrent,
+            self.client_max_wait_s,
+            self.sticky_sessions,
+            self.sticky_ttl_s,
+            self.allow_substitution,
+            self.client_daily_tokens,
+            self.client_daily_kwh,
+            &self.client_rank,
+        ) != (
+            running.prefer,
+            running.client_max_concurrent,
+            running.client_max_wait_s,
+            running.sticky_sessions,
+            running.sticky_ttl_s,
+            running.allow_substitution,
+            running.client_daily_tokens,
+            running.client_daily_kwh,
+            &running.client_rank,
+        ) {
+            v.push("routing");
         }
         if self.extra_watts != running.extra_watts {
             v.push("extra watts");
@@ -590,6 +776,15 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
     o["session_max_s"] = value(s.session_max_s as i64);
     opt(o, "gpu_busy_max", s.gpu_busy_max.map(|g| g as i64));
     set_array(o, "schedule", &s.schedule)?;
+    opt(o, "max_concurrent", s.max_concurrent.map(|n| n as i64));
+    o["max_queue"] = value(s.max_queue as i64);
+    o["queue_timeout_s"] = value(s.queue_timeout_s as i64);
+    opt(
+        o,
+        "friend_max_concurrent",
+        s.friend_max_concurrent.map(|n| n as i64),
+    );
+    o["own_preempts"] = value(s.own_preempts);
     let e = &mut doc["energy"];
     opt(e, "price_per_kwh", s.price_per_kwh);
     e["currency"] = value(s.currency.as_str());
@@ -600,6 +795,19 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
     opt(e, "friend_daily_tokens", s.friend_daily_tokens.map(|t| t as i64));
     set_array(e, "hours", &s.hours)?;
     set_array(e, "friend", &s.friend_caps)?;
+    if doc.get("client").is_none() {
+        doc.insert("client", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let c = &mut doc["client"];
+    c["prefer"] = item(&s.prefer)?;
+    c["max_concurrent"] = value(s.client_max_concurrent as i64);
+    c["max_wait_s"] = value(s.client_max_wait_s as i64);
+    c["sticky_sessions"] = value(s.sticky_sessions);
+    c["sticky_ttl_s"] = value(s.sticky_ttl_s as i64);
+    c["allow_substitution"] = item(&s.allow_substitution)?;
+    set_array(c, "rank", &s.client_rank)?;
+    opt(c, "daily_tokens", s.client_daily_tokens.map(|t| t as i64));
+    opt(c, "daily_kwh", s.client_daily_kwh);
     write_doc(home, &doc)
 }
 

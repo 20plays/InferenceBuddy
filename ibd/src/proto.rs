@@ -26,6 +26,9 @@ pub struct RespHead {
     pub content_type: Option<String>,
     /// Set when the owner's daemon (not the model) answered, e.g. "not_available".
     pub ib_error: Option<String>,
+    /// For refusals that are only temporary (busy, cooling): how long to avoid asking again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u32>,
 }
 
 pub async fn write_head<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, head: &T) -> Result<()> {
@@ -61,6 +64,84 @@ pub const INFO_PATH: &str = "/ib/info";
 /// Friends push their Info here; the reply carries our Info back.
 pub const PRESENCE_PATH: &str = "/ib/presence";
 
+/// Friends push their lightweight Route here on every load change; the reply is ours.
+/// This is separate from the heavier Info push so requesters get fresh queue/inflight
+/// state without rebuilding 7–14 days of history each time.
+pub const ROUTE_PATH: &str = "/ib/route";
+
+/// A model a machine offers, with the metadata routing needs. Unknown fields stay empty
+/// or false: a missing capability is never used to reject a request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelCard {
+    /// The id the runtime expects in requests.
+    pub id: String,
+    /// Other ids friends may ask for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Normalised family ("qwen3-35b", "llama-3.1"), for "same family" substitution.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub family: String,
+    /// Context window, when the runtime reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u32>,
+    /// Confidently known capabilities. Unknown = allow, never exclude.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vision: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_b: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
+}
+
+/// The fast-changing part of a peer's state: what it serves and how loaded it is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Route {
+    pub available: bool,
+    pub loaded: bool,
+    pub on_demand: bool,
+    pub models: Vec<ModelCard>,
+    /// Requests running now.
+    #[serde(default)]
+    pub inflight: u16,
+    /// Requests waiting for a slot.
+    #[serde(default)]
+    pub queue: u16,
+    /// 0 = unlimited.
+    #[serde(default)]
+    pub max_concurrent: u16,
+    #[serde(default)]
+    pub session_max_s: u32,
+    #[serde(default)]
+    pub keep_serving_s: u32,
+    /// "idle", "always" or "on_demand".
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_kwh: Option<f64>,
+    /// How long the last load took, if it has loaded before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_secs: Option<u32>,
+    /// Unix seconds; a stale route falls back to the full Info report.
+    #[serde(default)]
+    pub updated: i64,
+}
+
+/// A requester's remaining allowance on this machine, sent only to that requester.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct Allowance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_left: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kwh_left: Option<f64>,
+    /// True when the owner's own budgets or sharing hours pause friends right now.
+    #[serde(default)]
+    pub blocked: bool,
+}
+
 /// What an owner tells friends about itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Info {
@@ -76,6 +157,34 @@ pub struct Info {
     pub runtime: Option<String>,
     /// Model ids and aliases this machine serves while available.
     pub models: Vec<String>,
+    /// The same models with context/capability metadata, when known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_cards: Vec<ModelCard>,
+    /// Requests running now, requests waiting for a slot, and the limit (0 = unlimited).
+    #[serde(default)]
+    pub inflight: u16,
+    #[serde(default)]
+    pub queue: u16,
+    #[serde(default)]
+    pub max_concurrent: u16,
+    /// The owner's longest-request setting, so a requester can avoid machines that will
+    /// cut a long job.
+    #[serde(default)]
+    pub session_max_s: u32,
+    #[serde(default)]
+    pub keep_serving_s: u32,
+    /// "idle", "always" or "on_demand".
+    #[serde(default)]
+    pub mode: String,
+    /// The owner's price, when they chose to share it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_per_kwh: Option<f64>,
+    /// How long the last model load took, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_secs: Option<u32>,
+    /// This machine's fast route card, for bootstrapping (the periodic one is `/ib/route`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
     /// The owner's expected-free schedule, human readable, in their time zone.
     #[serde(default)]
     pub schedule: Vec<String>,
@@ -95,6 +204,9 @@ pub struct Info {
     /// including the energy measured here.
     #[serde(default)]
     pub your_usage: Option<crate::usage::Totals>,
+    /// Only in a reply: what that requester has left on this machine today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub your_allowance: Option<Allowance>,
     /// How private prompts are on this machine (reported by the owner's ibd).
     #[serde(default)]
     pub privacy: Option<crate::privacy::Posture>,

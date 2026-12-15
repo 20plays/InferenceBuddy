@@ -94,7 +94,7 @@ impl Api {
 
     /// A streamed chat completion: calls `on_text` with each piece of text as it arrives.
     /// Returns (completion tokens, seconds from first to last token, time to first token).
-    pub fn chat(&self, model: &str, messages: Vec<Value>, mut on_text: impl FnMut(&str)) -> Result<(u64, f64, f64), String> {
+    pub fn chat(&self, model: &str, messages: Vec<Value>, mut on_text: impl FnMut(&str)) -> Result<(u64, f64, f64, String), String> {
         use std::io::BufRead;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -113,6 +113,24 @@ impl Api {
             let v = r.body_mut().read_json::<Value>().unwrap_or(Value::Null);
             return Err(v["error"]["message"].as_str().unwrap_or("the request failed").to_string());
         }
+        // Which machine answered, as ibd recorded it for this reply.
+        let who = {
+            let name = r
+                .headers()
+                .get("x-inferencebuddy-friend")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let device = r
+                .headers()
+                .get("x-inferencebuddy-device")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            match (name.is_empty(), device.is_empty()) {
+                (true, _) => String::new(),
+                (false, true) => name.to_string(),
+                (false, false) => format!("{name} · {device}"),
+            }
+        };
         let reader = std::io::BufReader::new(r.into_body().into_reader());
         let (mut first, mut last, mut count, mut usage) = (None, None, 0u64, None);
         for line in reader.lines() {
@@ -140,7 +158,7 @@ impl Api {
             (Some(f), Some(l)) => (l - f).as_secs_f64(),
             _ => 0.0,
         };
-        Ok((usage.unwrap_or(count), span, ttft))
+        Ok((usage.unwrap_or(count), span, ttft, who))
     }
 }
 

@@ -2,6 +2,8 @@ mod fs_private;
 mod admin;
 #[cfg(windows)]
 mod platform_win;
+mod calls;
+mod capacity;
 mod client;
 mod config;
 mod energy;
@@ -14,10 +16,12 @@ mod identity;
 mod idle;
 mod inspect;
 mod invite;
+mod model;
 mod owner;
 mod presence;
 mod proto;
 mod privacy;
+mod router;
 mod runtime;
 mod sandbox;
 #[cfg(windows)]
@@ -396,7 +400,17 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     }
     let sched = schedule::Schedule::new(&cfg.owner.schedule)?;
     let ledger = Arc::new(usage::Ledger::open(home));
-    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home), snoops.clone(), friends.clone())?;
+    let calls = Arc::new(calls::CallLog::open(home));
+    calls.spawn_saver();
+    let capacity = capacity::Capacity::new(capacity::Limits {
+        max_concurrent: cfg.owner.max_concurrent.map(|n| n as usize).unwrap_or(1),
+        max_queue: cfg.owner.max_queue as usize,
+        queue_timeout: Duration::from_secs(cfg.owner.queue_timeout_s.max(1)),
+        friend_max: cfg.owner.friend_max_concurrent.map(|n| n as usize).filter(|n| *n > 0),
+        own_preempts: cfg.owner.own_preempts,
+    });
+    let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home), snoops.clone(), friends.clone(), calls.clone(), capacity)?;
+    shared.apply_settings(&cfg);
     {
         // Sample GPU power while the model is loaded.
         let shared = shared.clone();
@@ -465,6 +479,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         let ctl = owner::Controller { shared: shared.clone(), runtime: rt, models_file, keep_serving: Duration::from_secs(cfg.owner.keep_serving_s),
             finish_running: Duration::from_secs(cfg.owner.finish_running_s),
             gpu_busy_max: if force_idle { None } else { cfg.owner.gpu_busy_max },
+            owner_max: cfg.owner.max_concurrent,
         };
         controller_task = Some(tokio::spawn(ctl.run(idle_rx, shutdown.clone())));
     } else {
@@ -504,6 +519,10 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         idle_test: idle_test_tx.map(Arc::new),
         share_now: share_now.clone(),
         local,
+        router: Default::default(),
+        slots: Arc::new(tokio::sync::Semaphore::new(
+            cfg.client.max_concurrent.max(1) as usize,
+        )),
     };
     client::spawn_presence(state.clone());
     let goodbye = state.clone();
@@ -526,6 +545,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let _ = tokio::time::timeout(Duration::from_secs(3), async { while pushes.join_next().await.is_some() {} }).await;
     let _ = router.shutdown().await;
     history.heartbeat();
+    calls.save_if_dirty();
     if again {
         // Asked to restart (e.g. from another of your machines). Linux execs in place so the
         // service manager sees one process; Windows starts a replacement and exits.

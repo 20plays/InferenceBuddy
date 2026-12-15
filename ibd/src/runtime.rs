@@ -37,6 +37,47 @@ impl Link {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Props {
+    /// Context window the runtime is running with.
+    pub context: Option<u32>,
+    /// Parallel slots: how many requests the runtime can decode at once.
+    pub slots: Option<u32>,
+}
+
+/// Ask an OpenAI-compatible runtime for its context and slot count.
+pub async fn props(link: &Link) -> Option<Props> {
+    let resp = link
+        .request(reqwest::Method::GET, "/props")
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    let u32_of = |n: &serde_json::Value| n.as_u64().map(|n| n.min(u32::MAX as u64) as u32);
+    let context = v
+        .get("default_generation_settings")
+        .and_then(|s| s.get("n_ctx"))
+        .and_then(u32_of)
+        .or_else(|| v.get("n_ctx").and_then(u32_of));
+    let slots = v
+        .get("total_slots")
+        .and_then(u32_of)
+        .or_else(|| v.get("n_slots").and_then(u32_of))
+        .or_else(|| {
+            v.get("default_generation_settings")
+                .and_then(|s| s.get("n_parallel"))
+                .and_then(u32_of)
+        });
+    if context.is_none() && slots.is_none() {
+        return None;
+    }
+    Some(Props { context, slots })
+}
+
 /// How the current run is locked down, for the privacy report.
 #[derive(Debug, Clone, Default)]
 pub struct RunPrivacy {
@@ -125,6 +166,12 @@ impl Runtime {
 
     pub fn configured_model(&self) -> Option<String> {
         self.profile.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(String::from)
+    }
+
+    /// What the runtime says about context length and parallel slots. llama.cpp exposes
+    /// `/props` (n_ctx, total_slots); runtimes that don't answer simply return None.
+    pub async fn props(&self) -> Option<Props> {
+        props(&self.link).await
     }
 
     /// Model ids the runtime reports at GET /v1/models.
