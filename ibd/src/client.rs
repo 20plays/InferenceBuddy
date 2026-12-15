@@ -52,6 +52,10 @@ pub struct ClientState {
     pub token: String,
     /// The settings ibd started with (some only apply at a restart).
     pub started: Arc<crate::config::Settings>,
+    /// "Share now": share as if the owner were away, until turned off.
+    pub share_now: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The shared model's profile as ibd started with it, to notice edits to it.
+    pub started_profile: Arc<Option<serde_json::Value>>,
     /// The last "test this model" run.
     pub model_test: Arc<std::sync::Mutex<serde_json::Value>>,
     /// Only with --force-idle: lets tests flip the idle signal.
@@ -88,6 +92,7 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/group/remove", axum::routing::post(group_remove))
         .route("/ib/group/leave", axum::routing::post(group_leave))
         .route("/ib/test/idle/{state}", axum::routing::post(set_idle))
+        .route("/ib/share-now", axum::routing::post(share_now_set))
         .route("/v1/models", get(models))
         .fallback(forward)
         .layer(axum::middleware::from_fn_with_state(state.clone(), local_only))
@@ -300,7 +305,10 @@ async fn runtime_save(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
         }
     });
     match r {
-        Ok(cfg) => Json(settings_json(&s, &cfg)).into_response(),
+        Ok(cfg) => {
+            let applying = apply_soon(&s, &cfg);
+            Json(settings_reply(&s, &cfg, applying)).into_response()
+        }
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }
@@ -308,7 +316,10 @@ async fn runtime_save(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
 /// POST /ib/runtime/delete {key}
 async fn runtime_delete(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) -> Response {
     match crate::config::delete_runtime(&s.home, &b.key) {
-        Ok(cfg) => Json(settings_json(&s, &cfg)).into_response(),
+        Ok(cfg) => {
+            let applying = apply_soon(&s, &cfg);
+            Json(settings_reply(&s, &cfg, applying)).into_response()
+        }
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }
@@ -777,11 +788,49 @@ async fn group_leave(State(s): State<ClientState>, Json(b): Json<GroupBody>) -> 
     group_reply(&s, r, "you left {}")
 }
 
+/// Changed settings that only apply when ibd restarts, including edits to the shared
+/// model's profile.
+fn restart_needed(s: &ClientState, cfg: &crate::config::Config) -> Vec<&'static str> {
+    let mut v = crate::config::Settings::of(cfg).restart_needed(&s.started);
+    let now = cfg.owner.runtime.as_ref().and_then(|k| cfg.runtime.get(k)).and_then(|p| serde_json::to_value(p).ok());
+    if cfg.owner.enabled && now != *s.started_profile && !v.contains(&"model") {
+        v.insert(0, "model");
+    }
+    v
+}
+
+/// After a change: if it needs a restart and nothing would be cut off (the model isn't
+/// loaded, no request or test is running), restart now so it just applies. Returns
+/// whether it will.
+fn apply_soon(s: &ClientState, cfg: &crate::config::Config) -> bool {
+    use std::sync::atomic::Ordering;
+    if restart_needed(s, cfg).is_empty()
+        || s.owner.loaded.load(Ordering::SeqCst)
+        || s.owner.inflight() > 0
+        || s.model_test.lock().unwrap()["running"] == true
+    {
+        return false;
+    }
+    info!("applying changed settings: restarting");
+    let r = s.restart.clone();
+    tokio::spawn(async move {
+        // Answer first.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        r.notify_one();
+    });
+    true
+}
+
 fn settings_json(s: &ClientState, cfg: &crate::config::Config) -> serde_json::Value {
+    settings_reply(s, cfg, false)
+}
+
+fn settings_reply(s: &ClientState, cfg: &crate::config::Config, applying: bool) -> serde_json::Value {
     serde_json::json!({
         "settings": crate::config::Settings::of(cfg),
-        // Changed settings that apply when ibd restarts.
-        "restart_needed": crate::config::Settings::of(cfg).restart_needed(&s.started),
+        // Changed settings that apply when ibd restarts (none while it's restarting to apply them).
+        "restart_needed": if applying { Vec::new() } else { restart_needed(s, cfg) },
+        "applying": applying,
         "running_mode": s.owner.mode(),
         "sharing": cfg.owner.enabled && cfg.owner.runtime.is_some(),
         "first_machine": crate::identity::person_key(&s.home).is_some(),
@@ -802,7 +851,8 @@ async fn settings_set(State(s): State<ClientState>, Json(b): Json<crate::config:
         Ok(cfg) => {
             s.owner.apply_settings(&cfg);
             info!(paused = cfg.owner.paused, "settings changed from the app");
-            Json(settings_json(&s, &cfg)).into_response()
+            let applying = apply_soon(&s, &cfg);
+            Json(settings_reply(&s, &cfg, applying)).into_response()
         }
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
@@ -825,6 +875,7 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
         "update": s.updater.status(),
         "owner": {
             "desktop_idle": s.owner.idle.load(std::sync::atomic::Ordering::SeqCst),
+            "share_now": *s.share_now.borrow(),
             "inflight": s.owner.inflight(),
             "gpu_watts": crate::energy::gpu_watts(),
             // Watts that friends' requests draw right now, above the idle desktop.
@@ -891,6 +942,23 @@ async fn device_remove(State(s): State<ClientState>, Json(b): Json<NameBody>) ->
         Ok(msg) => Json(serde_json::json!({"message": msg})).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct OnBody {
+    on: bool,
+}
+
+/// POST /ib/share-now {on}: share now, as if you'd stepped away, until turned off.
+async fn share_now_set(State(s): State<ClientState>, Json(b): Json<OnBody>) -> Response {
+    let file = s.home.join("share-now");
+    let r = if b.on { std::fs::write(&file, b"") } else { std::fs::remove_file(&file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) };
+    if let Err(e) = r {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"));
+    }
+    s.share_now.send_replace(b.on);
+    info!(on = b.on, "share now");
+    Json(serde_json::json!({"on": b.on})).into_response()
 }
 
 async fn set_idle(

@@ -188,3 +188,19 @@ pub fn gpu_busy_percent() -> Option<u8> {
     }
     max
 }
+
+/// Away as far as sharing goes: really away, or "share now" is on.
+pub fn either(mut away: watch::Receiver<bool>, mut now: watch::Receiver<bool>) -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(*away.borrow() || *now.borrow());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                r = away.changed() => if r.is_err() { break },
+                r = now.changed() => if r.is_err() { break },
+            }
+            let v = *away.borrow() || *now.borrow();
+            tx.send_if_modified(|x| std::mem::replace(x, v) != v);
+        }
+    });
+    rx
+}

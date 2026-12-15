@@ -21,7 +21,9 @@ The app is how you use InferenceBuddy on a desktop: everything ibd can do is in 
   Then choose when to share: while you're away (after how many minutes), always, or when asked. **More options** there has the rest: waiting for games and videos, how long to keep serving after you come back, the longest request, the GPU-busy check, and when you expect to be free.
 - **Settings**: your name, electricity price and budgets, sharing hours, and the background service (log, restart, stop, start at login).
 
-Settings are saved into `config.toml`, keeping its comments. Budgets, hours, pause and your name apply at once. The model and mode apply when ibd restarts, which the app offers to do.
+- **Share now** (on Home and in the status card, when sharing waits for you to step away): share right away, as if you'd left, until you turn it off. It stays on across restarts.
+
+Settings are saved into `config.toml`, keeping its comments. Budgets, hours, pause and your name apply at once. Changes to the model, its settings, or the mode need ibd to restart: it does that by itself when the model isn't running, and otherwise the app offers it (a restart would cut off friends' requests).
 
 At the bottom of the sidebar is the **address for other AI apps**: point any OpenAI-compatible program at it to use your pool. See [other programs](openai-api.md).
 

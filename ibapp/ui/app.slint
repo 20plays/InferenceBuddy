@@ -413,6 +413,10 @@ export component AppWindow inherits Window {
 
     callback navigate(int);
     callback toggle-pause();
+    callback set-share-now(bool);
+    in property <bool> share-now;
+    // Sharing waits for you to step away, so it can be turned on by hand.
+    in property <bool> can-share-now;
     callback copy(string);
     callback invite();
     callback join(string);
@@ -509,7 +513,15 @@ export component AppWindow inherits Window {
                                 Toggle { checked: sharing-state != 2; toggled => { toggle-pause(); } }
                             }
                         }
-                        Faint { text: conn != 1 ? "Connecting to the service" : sharing-state == 0 ? "Using friends' machines only" : power-now + " for friends now"; overflow: elide; }
+                        Faint { text: conn != 1 ? "Connecting to the service" : sharing-state == 0 ? "Using friends' machines only" : share-now ? "Shared now, until you stop it" : power-now + " for friends now"; overflow: elide; }
+                        if conn == 1 && can-share-now: Button {
+                            small: true;
+                            kind: share-now ? 0 : 1;
+                            has-icon: true;
+                            icon: share-now ? @image-url("assets/icons/pause.svg") : @image-url("assets/icons/zap.svg");
+                            text: share-now ? "Stop sharing now" : "Share now";
+                            clicked => { set-share-now(!share-now); }
+                        }
                     }
                 }
                 Rectangle { height: 10px; }
@@ -640,10 +652,19 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 16px;
                         Heading { title: status-title; sub: status-detail; }
-                        VerticalLayout {
+                        HorizontalLayout {
                             alignment: start;
                             horizontal-stretch: 0;
+                            spacing: 8px;
+                            height: Theme.control-h;
                             if sharing-state == 0: Button { text: "Set up sharing"; kind: 1; has-icon: true; icon: @image-url("assets/icons/zap.svg"); clicked => { navigate(5); } }
+                            if can-share-now: Button {
+                                text: share-now ? "Stop sharing now" : "Share now";
+                                kind: share-now ? 0 : 1;
+                                has-icon: true;
+                                icon: share-now ? @image-url("assets/icons/pause.svg") : @image-url("assets/icons/zap.svg");
+                                clicked => { set-share-now(!share-now); }
+                            }
                             if sharing-state != 0: Button {
                                 text: sharing-state == 2 ? "Resume sharing" : "Pause sharing";
                                 kind: sharing-state == 2 ? 1 : 0;

@@ -20,6 +20,7 @@ use view::model;
 enum Cmd {
     Navigate(i32),
     TogglePause,
+    ShareNow(bool),
     Invite,
     Join(String),
     JoinOwn(String),
@@ -270,6 +271,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     on!(on_toggle_pause, | | Cmd::TogglePause);
+    on!(on_set_share_now, |on| Cmd::ShareNow(on));
     on!(on_invite, | | Cmd::Invite);
     on!(on_join, |c| Cmd::Join(c.into()));
     on!(on_join_own, |c| Cmd::JoinOwn(c.into()));
@@ -888,6 +890,12 @@ impl Worker {
                     let r = self.api.post("/ib/settings", s);
                     self.result(r, |_| if now { "Paused. Friends can't use this machine until you resume.".into() } else { "Sharing again.".into() });
                 }
+            }
+            Cmd::ShareNow(on) => {
+                let r = self.api.post("/ib/share-now", json!({"on": on}));
+                self.result(r, |_| {
+                    if on { "Sharing now. The model loads, then friends can use it until you turn this off.".into() } else { "Back to sharing while you're away.".into() }
+                });
             }
             Cmd::Invite => match self.api.post("/ib/invite", json!({})) {
                 Ok(v) => {

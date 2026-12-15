@@ -391,6 +391,10 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         .accept(admin::ALPN, admin::Handler { friends: friends.clone(), listen, token: token.clone() });
     let mut controller_task = None;
     let mut idle_test_tx = None;
+    // "Share now": share as if away until turned off; kept across restarts.
+    let share_now_file = home.join("share-now");
+    let (share_now, _) = tokio::sync::watch::channel(share_now_file.exists());
+    let share_now = Arc::new(share_now);
     let mut handler_runtime = None;
     let presence = presence::PresenceBook::new(snoops, shared.ledger.clone());
     let backoff: client::Backoff = Default::default();
@@ -416,6 +420,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
             idle::IdleSource::Wayland(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
         })?;
         idle_test_tx = tx;
+        let idle_rx = idle::either(idle_rx, share_now.subscribe());
         let models_file = home.join(format!("models-{}.json", rt.key));
         if let Some(m) = rt.configured_model() {
             *shared.models.lock().unwrap() = vec![m];
@@ -459,8 +464,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         restart: restart.clone(),
         updater,
         started: Arc::new(config::Settings::of(&cfg)),
+        started_profile: Arc::new(
+            cfg.owner.runtime.as_ref().and_then(|k| cfg.runtime.get(k)).and_then(|p| serde_json::to_value(p).ok()),
+        ),
         model_test: Default::default(),
         idle_test: idle_test_tx.map(Arc::new),
+        share_now: share_now.clone(),
     };
     client::spawn_presence(state.clone());
     let goodbye = state.clone();

@@ -288,6 +288,10 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     let problem = status.contains("debugger") || status.contains("error") || privacy.contains("missing");
     let state = if !can_share { 0 } else if paused { 2 } else if available { 1 } else if problem { 4 } else { 3 };
     w.set_sharing_state(state);
+    // "Share now" only means something when sharing waits for you to step away.
+    let share_now = o["share_now"].as_bool() == Some(true);
+    w.set_share_now(share_now);
+    w.set_can_share_now(can_share && !paused && s.settings["running_mode"].as_str() == Some("idle"));
     let live: Vec<&Value> = o["live"].as_array().into_iter().flatten().filter(|l| l["requests"].as_u64().unwrap_or(0) > 0).collect();
     let runtime = info["runtime"].as_str().unwrap_or("The model");
     let (title, detail) = match state {
@@ -305,8 +309,10 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
         ),
         2 => ("Sharing is paused".into(), "Friends can't use this machine until you resume. Your own machines still can.".into()),
         4 => ("Your machine needs attention".into(), if privacy.contains("missing") { format!("Privacy checks failing: {privacy}. Friends won't send prompts until it's fixed.") } else { capitalize(status) }),
+        3 if share_now => ("Starting to share".into(), "Share now is on: the model is loading, then friends can use it until you turn this off.".into()),
         _ => ("Ready to share".into(), explain(status)),
     };
+    let detail = if state == 1 && share_now { format!("{detail} Shared now, until you turn it off.") } else { detail };
     w.set_status_title(title.into());
     w.set_status_detail(detail.into());
 
