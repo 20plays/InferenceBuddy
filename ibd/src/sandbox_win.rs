@@ -242,6 +242,48 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
             &mut pi,
         )
     };
+    if created.is_err() && std::env::var_os("IBD_SANDBOX_TRACE").is_some() {
+        // Which part does the container object to? Try the variants; they are stopped at once.
+        let sys = wide(r"C:\Windows\System32");
+        for (name, dir, inherit, std_handles) in [
+            ("no working directory", None, true, true),
+            ("System32 as working directory", Some(&sys), true, true),
+            ("no inherited handles", Some(&cwd_w), false, false),
+            ("nothing special", None, false, false),
+        ] {
+            let mut si2 = si;
+            if !std_handles {
+                si2.StartupInfo.dwFlags = Default::default();
+            }
+            let mut cmd2 = cmdline.clone();
+            let mut pi2 = PROCESS_INFORMATION::default();
+            let r = unsafe {
+                CreateProcessW(
+                    None,
+                    Some(windows::core::PWSTR(cmd2.as_mut_ptr())),
+                    None,
+                    None,
+                    inherit,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    None,
+                    dir.map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                    &si2.StartupInfo,
+                    &mut pi2,
+                )
+            };
+            match r {
+                Ok(()) => {
+                    trace(&format!("variant '{name}': works"));
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::TerminateProcess(pi2.hProcess, 1);
+                        let _ = CloseHandle(pi2.hThread);
+                        let _ = CloseHandle(pi2.hProcess);
+                    }
+                }
+                Err(e) => trace(&format!("variant '{name}': {e}")),
+            }
+        }
+    }
     unsafe {
         DeleteProcThreadAttributeList(list);
     }
