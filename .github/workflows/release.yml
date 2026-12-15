@@ -72,7 +72,10 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".TrimStart("v")
-          iscc /DMyAppVersion=$v /DSourceDir=dist /DOutputDir=installer contrib\windows\inferencebuddy.iss
+          # iscc resolves relative paths against the script's folder, so give absolute ones.
+          $src = Join-Path $PWD "dist"
+          $out = Join-Path $PWD "installer"
+          iscc /DMyAppVersion=$v "/DSourceDir=$src" "/DOutputDir=$out" contrib\windows\inferencebuddy.iss
       - uses: actions/upload-artifact@v4
         with:
           name: dist-windows
