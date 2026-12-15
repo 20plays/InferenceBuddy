@@ -20,7 +20,7 @@ jobs:
   # that the unit tests pass, and that the macOS-only code (launchd, idle time, specs) parses
   # what the system tools print.
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

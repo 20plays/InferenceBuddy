@@ -2,7 +2,7 @@
 
 Status: **builds and runs for the owner; does not share with friends yet.** Nothing here has
 run on a real Mac: the only checks so far are a type-check from Linux (`aarch64-apple-darwin`,
-with stub headers standing in for the SDK) and the `macos` job in `ci.yml` (macos-14, Apple
+with stub headers standing in for the SDK) and the `macos` job in `ci.yml` (macos-latest, Apple
 silicon). Intel Macs are not a target.
 
 ## What works (in code, pending a real Mac)
