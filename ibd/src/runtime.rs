@@ -348,6 +348,19 @@ impl Runtime {
             }
             write.push(path);
         }
+        // RustingStrata: share its learned state (which experts stay in VRAM, calibrated
+        // speed settings) with copies started outside ibd, without the owner listing files.
+        if crate::inspect::inspect(start, self.profile.cwd.as_deref()).engine.as_deref() == Some("RustingStrata")
+            && let Some(dir) = crate::inspect::strata_cache_dir()
+            && dir.is_dir()
+        {
+            read.push(dir.clone());
+            for f in crate::inspect::strata_profiles(&dir) {
+                if !write.contains(&f) {
+                    write.push(f);
+                }
+            }
+        }
         Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".landlock") })
     }
 }

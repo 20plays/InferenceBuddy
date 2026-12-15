@@ -39,6 +39,35 @@ fn known(name: &str) -> Option<(&'static str, &'static str, Vec<HttpHook>)> {
     }
 }
 
+/// RustingStrata keeps what it learns on this machine in one cache folder: which experts
+/// are used most (the routing profiles that decide what stays in VRAM, one file per model
+/// architecture) and the speed settings `calibrate` found. A model that runs in the
+/// sandbox reads and updates those same files, so it and a copy started by hand share them.
+pub fn strata_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))?;
+    Some(base.join("rusting_strata"))
+}
+
+/// The routing profiles in `dir`, which the sandboxed model may rewrite (existing files
+/// only: the sandbox can't let it create files next to them).
+pub fn strata_profiles(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.contains("profile-") && n.ends_with(".f32")
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
 /// Folders the sandbox allows anyway, or that must never be offered.
 fn skip_dir(d: &Path, home: &Path) -> bool {
     const SYSTEM: &[&str] = &["/usr", "/etc", "/opt", "/sys", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev"];
@@ -338,6 +367,19 @@ fn tilde(p: &Path, home: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strata_profiles_found() {
+        let d = std::env::temp_dir().join(format!("ib-strata-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("calibrate")).unwrap();
+        for f in ["profile-a-1.f32", "inkling2-profile-b.f32", "strata-m-vulkan.json", "profile-x.txt"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        let names: Vec<String> =
+            strata_profiles(&d).iter().map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
+        assert_eq!(names, ["inkling2-profile-b.f32", "profile-a-1.f32"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn reads_a_launch_script() {
