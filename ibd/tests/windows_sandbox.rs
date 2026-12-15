@@ -71,6 +71,7 @@ fn model_is_confined() {
     let mut helper = Command::new(ibd)
         .args(["__sandbox-exec", &spec.to_string(), "--", probe.to_str().unwrap()])
         .args([listen_port.to_string(), victim_port.to_string(), dir.to_string_lossy().into_owned()])
+        .env("IBD_SANDBOX_TRACE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())

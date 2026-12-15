@@ -128,9 +128,18 @@ pub fn exec_main() -> Result<()> {
 }
 
 /// Apply the sandbox, start the model, wait for it, and return its exit code.
+/// Progress notes on stderr, for the acceptance test and for debugging (IBD_SANDBOX_TRACE=1).
+fn trace(step: &str) {
+    if std::env::var_os("IBD_SANDBOX_TRACE").is_some() {
+        eprintln!("sandbox: {step}");
+    }
+}
+
 fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
+    trace("container");
     let sid = ensure_container()?;
     // The exemption is machine-wide and needs admin once; check before doing any work.
+    trace("loopback");
     let exempt = loopback_exempt(sid)?;
     if !exempt {
         bail!(
@@ -139,6 +148,7 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
              connections, then try again"
         );
     }
+    trace("filters");
     match wfp::installed() {
         Ok(true) => {}
         Ok(false) => bail!(
@@ -147,7 +157,9 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
         ),
         Err(r) => bail!("couldn't read the network filters ({r:#x}), so the model's network isolation can't be confirmed"),
     }
+    trace("grants");
     grant_paths(spec, sid)?;
+    trace("job");
 
     // WER writes dumps of a crashing process; the job already dies on an unhandled
     // exception, and the error mode is inherited by the child we are about to start.
@@ -208,6 +220,7 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
         .collect();
     let cwd_w = wide(&cwd.to_string_lossy());
     let mut pi = PROCESS_INFORMATION::default();
+    trace("create");
     let created = unsafe {
         CreateProcessW(
             None,
@@ -232,6 +245,7 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
     }
 
     // From here on, any failure must kill the child.
+    trace("configure");
     let result = configure(pi.hProcess, job, sid);
     match result {
         Ok(()) => {}
