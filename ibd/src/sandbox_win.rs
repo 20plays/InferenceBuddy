@@ -79,6 +79,9 @@ use crate::sandbox::Spec;
 /// The AppContainer identity the model runs as. One per user; no capabilities.
 const CONTAINER: &str = "InferenceBuddy.Model";
 
+/// The one capability the model gets: listening on the network (see `run`).
+const LISTEN_CAPABILITY: &str = "S-1-15-3-3";
+
 /// Exit code the helper returns when the sandbox cannot be applied at all.
 const SANDBOX_UNAVAILABLE: i32 = 125;
 
@@ -173,10 +176,21 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
         let _ = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     }
     let job = create_job()?;
+    // A container with no capabilities can't accept connections at all, loopback exemption or
+    // not. "privateNetworkClientServer" (S-1-15-3-3) is the smallest one that lets it listen;
+    // the firewall filter installed by the setup still blocks every connection it makes.
+    let cap_sid = {
+        let text = wide(LISTEN_CAPABILITY);
+        let mut sid = PSID::default();
+        unsafe { windows::Win32::Security::Authorization::ConvertStringSidToSidW(PCWSTR(text.as_ptr()), &mut sid) }
+            .map_err(|e| anyhow::anyhow!("capability SID: {e}"))?;
+        sid
+    };
+    let mut cap = SID_AND_ATTRIBUTES { Sid: cap_sid, Attributes: 4 /* SE_GROUP_ENABLED */ };
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid,
-        Capabilities: null_mut(),
-        CapabilityCount: 0,
+        Capabilities: &mut cap,
+        CapabilityCount: 1,
         Reserved: 0,
     };
     let mut size = 0usize;
