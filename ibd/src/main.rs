@@ -18,6 +18,7 @@ mod privacy;
 mod runtime;
 mod sandbox;
 mod snoop;
+mod strata;
 mod specs;
 mod update;
 

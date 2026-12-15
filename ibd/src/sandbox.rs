@@ -39,7 +39,7 @@ const SYSTEM_READ: &[&str] =
     &["/usr", "/etc", "/opt", "/sys", "/bin", "/sbin", "/lib", "/lib64", "/run/opengl-driver"];
 
 /// GPU driver shader caches, relative to the cache folder (~/.cache).
-const GPU_CACHES: &[&str] = &["mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders", "nvidia"];
+pub const GPU_CACHES: &[&str] = &["mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders", "nvidia"];
 
 /// The GPU shader cache folders that exist. They hold compiled GPU programs only.
 fn gpu_caches() -> Vec<PathBuf> {

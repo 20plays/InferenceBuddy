@@ -54,6 +54,8 @@ pub struct Runtime {
     child: Option<Child>,
     /// Private folder in RAM for this run; deleted at unload.
     private: Option<PathBuf>,
+    /// Strata's learned state, copied back when the model has stopped.
+    strata: Option<crate::strata::Sync>,
     pub privacy: RunPrivacy,
 }
 
@@ -64,7 +66,7 @@ impl Runtime {
             http: reqwest::Client::new(),
             key: Arc::new(RwLock::new(None)),
         };
-        Self { key, profile, link, child: None, private: None, privacy: RunPrivacy::default() }
+        Self { key, profile, link, child: None, private: None, strata: None, privacy: RunPrivacy::default() }
     }
 
     pub fn link(&self) -> Link {
@@ -194,6 +196,18 @@ impl Runtime {
             .kill_on_drop(true);
         if let Some(private) = &self.private {
             cmd.env("TMPDIR", private);
+            if crate::inspect::inspect(&start, self.profile.cwd.as_deref()).engine.as_deref().is_some_and(crate::inspect::is_strata)
+                && let Some(real) = crate::inspect::strata_cache_dir().and_then(|d| d.parent().map(Path::to_path_buf))
+            {
+                // The model learns in a private copy of Strata's cache folder; see strata.rs.
+                match crate::strata::Sync::start(&real, private) {
+                    Ok((sync, cache)) => {
+                        self.strata = Some(sync);
+                        cmd.env("XDG_CACHE_HOME", cache);
+                    }
+                    Err(e) => warn!("not sharing Strata's learned state: {e}"),
+                }
+            }
         }
         if let Some(var) = &self.profile.api_key_env {
             let key = crate::sandbox::random_hex(32);
@@ -320,6 +334,9 @@ impl Runtime {
     /// Forget the run's API key and delete its private folder.
     fn cleanup(&mut self) {
         *self.link.key.write().unwrap() = None;
+        if let Some(sync) = self.strata.take() {
+            sync.finish();
+        }
         if let Some(dir) = self.private.take()
             && let Err(e) = std::fs::remove_dir_all(&dir)
         {
@@ -347,19 +364,6 @@ impl Runtime {
                 bail!("write path {} doesn't exist (only existing files can be made writable)", path.display());
             }
             write.push(path);
-        }
-        // RustingStrata: share its learned state (which experts stay in VRAM, calibrated
-        // speed settings) with copies started outside ibd, without the owner listing files.
-        if crate::inspect::inspect(start, self.profile.cwd.as_deref()).engine.as_deref() == Some("RustingStrata")
-            && let Some(dir) = crate::inspect::strata_cache_dir()
-            && dir.is_dir()
-        {
-            read.push(dir.clone());
-            for f in crate::inspect::strata_profiles(&dir) {
-                if !write.contains(&f) {
-                    write.push(f);
-                }
-            }
         }
         Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".landlock") })
     }

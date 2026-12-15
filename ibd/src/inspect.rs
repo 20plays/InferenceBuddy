@@ -32,6 +32,9 @@ fn known(name: &str) -> Option<(&'static str, &'static str, Vec<HttpHook>)> {
         // Leaves 2 GiB of VRAM for the desktop.
         let hook = HttpHook { method: "POST".into(), path: "/v1/vram".into(), body: Some(r#"{"reserve_mib":2048}"#.into()) };
         Some(("RustingStrata", "STRATA_API_KEY", vec![hook]))
+    } else if n.contains("strata") {
+        // Another build of Strata: same key variable, no known VRAM call.
+        Some(("Strata", "STRATA_API_KEY", vec![]))
     } else if n == "vllm" {
         Some(("vLLM", "VLLM_API_KEY", vec![]))
     } else {
@@ -51,21 +54,9 @@ pub fn strata_cache_dir() -> Option<PathBuf> {
     Some(base.join("rusting_strata"))
 }
 
-/// The routing profiles in `dir`, which the sandboxed model may rewrite (existing files
-/// only: the sandbox can't let it create files next to them).
-pub fn strata_profiles(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let mut out: Vec<PathBuf> = rd
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            n.contains("profile-") && n.ends_with(".f32")
-        })
-        .map(|e| e.path())
-        .collect();
-    out.sort();
-    out
+/// Is this engine one of the Strata family (RustingStrata and relatives)?
+pub fn is_strata(engine: &str) -> bool {
+    engine.to_lowercase().contains("strata")
 }
 
 /// Folders the sandbox allows anyway, or that must never be offered.
@@ -367,19 +358,6 @@ fn tilde(p: &Path, home: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strata_profiles_found() {
-        let d = std::env::temp_dir().join(format!("ib-strata-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("calibrate")).unwrap();
-        for f in ["profile-a-1.f32", "inkling2-profile-b.f32", "strata-m-vulkan.json", "profile-x.txt"] {
-            std::fs::write(d.join(f), b"x").unwrap();
-        }
-        let names: Vec<String> =
-            strata_profiles(&d).iter().map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
-        assert_eq!(names, ["inkling2-profile-b.f32", "profile-a-1.f32"]);
-        std::fs::remove_dir_all(&d).unwrap();
-    }
 
     #[test]
     fn reads_a_launch_script() {
