@@ -237,6 +237,24 @@ fn main() -> Result<(), slint::PlatformError> {
         println!("inferencebuddy {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // The installer sets up (or removes) starting at login without opening the window:
+    //   inferencebuddy.exe --autostart on|off
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--autostart") {
+        let (home, default_home) = api::home();
+        let svc = service::Service { home, default_home };
+        let on = args.get(i + 1).is_none_or(|v| v != "off");
+        return match svc.set_autostart(on) {
+            Ok(()) => {
+                println!("{}", if on { "starts at login" } else { "no longer starts at login" });
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+    }
     let (home, default_home) = api::home();
     let api = Api::new(home.clone());
     let ui = AppWindow::new()?;

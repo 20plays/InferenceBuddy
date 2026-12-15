@@ -1,7 +1,9 @@
 # Windows port: implementation plan
 
-Status: **implemented through Phase 3 in this branch**; Phase 4 (app/service UX) and
-Phase 5 (installer, release) remain. The plan below is kept as written; where the code
+Status: **implemented through Phase 5 in this branch** (Phase 5: Inno Setup installer in
+`contrib/windows/`, Windows job in `release.yml`, Windows targets in `make-manifest.sh`,
+`inferencebuddy.exe --autostart on|off` for the installer). Still untested: the installer
+itself and a release run on real CI/Windows. The plan below is kept as written; where the code
 differs, the notes in each phase say so. Hosting is not claimed to work until a real
 Windows box passes the acceptance test in section 4: Wine cannot exercise AppContainer,
 the job object, WER, the firewall, or the GPU.
