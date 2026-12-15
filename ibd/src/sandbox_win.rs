@@ -667,20 +667,110 @@ pub fn setup() -> Result<String> {
     })
 }
 
-/// Grant the AppContainer exactly the files the run needs. Folders above them need nothing:
-/// tokens skip traverse checks (SeChangeNotifyPrivilege), and rewriting the DACL of a folder
-/// such as the user's profile would re-propagate through everything inside it.
+/// Grant the AppContainer exactly the files the run needs, and let it walk down to them.
 fn grant_paths(spec: &Spec, sid: PSID) -> Result<()> {
     let read = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
     let modify = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0 | FILE_GENERIC_WRITE.0;
     let mut seen = HashSet::new();
     for path in &spec.read {
+        grant_ancestors(path, sid, &mut seen);
         grant_tree(path, sid, read, read, &mut seen)?;
     }
     for path in &spec.write {
+        grant_ancestors(path, sid, &mut seen);
         grant_tree(path, sid, modify, modify, &mut seen)?;
     }
     Ok(())
+}
+
+/// Let the AppContainer pass through each folder above `path` (list-free traverse only; the
+/// children don't inherit it). A container can't open a file it can't walk down to, even with
+/// rights on the file itself. This edits the folder's DACL through an open handle: unlike
+/// SetNamedSecurityInfo, that does not re-propagate through everything inside the folder
+/// (which for the user's profile or Temp takes minutes). Folders the user can't change
+/// (C:\Users, the drive root) are skipped: they already allow it.
+fn grant_ancestors(path: &Path, sid: PSID, seen: &mut HashSet<PathBuf>) {
+    const TRAVERSE: u32 = 0x20 | 0x80 | 0x0010_0000; // FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    let mut dir = path.parent().map(Path::to_path_buf);
+    while let Some(d) = dir {
+        dir = d.parent().map(Path::to_path_buf);
+        if !seen.insert(d.clone()) {
+            break;
+        }
+        if d.is_dir() {
+            let _ = grant_dir_handle(&d, sid, TRAVERSE);
+        }
+    }
+}
+
+fn grant_dir_handle(path: &Path, sid: PSID, mask: u32) -> Result<()> {
+    use windows::Win32::{
+        Security::{
+            Authorization::GetSecurityInfo, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
+            SECURITY_DESCRIPTOR,
+        },
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+    };
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    let wide_path = wide(&path.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide_path.as_ptr()),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
+    let result = (|| -> Result<()> {
+        let mut old_sd = PSECURITY_DESCRIPTOR::default();
+        let mut old_acl: *mut ACL = null_mut();
+        let r = unsafe {
+            GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(&mut old_acl), None, Some(&mut old_sd))
+        };
+        if r.0 != 0 {
+            bail!("reading the permissions of {} failed (error {})", path.display(), r.0);
+        }
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: mask,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: windows::core::PWSTR(sid.0.cast()),
+                ..Default::default()
+            },
+        };
+        let mut new_acl: *mut ACL = null_mut();
+        let r = unsafe { SetEntriesInAclW(Some(&[entry]), Some(old_acl), &mut new_acl) };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(old_sd.0)));
+        }
+        if r.0 != 0 {
+            bail!("building a DACL for {} failed (error {})", path.display(), r.0);
+        }
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let psd = PSECURITY_DESCRIPTOR((&mut sd as *mut SECURITY_DESCRIPTOR).cast());
+        let set = unsafe {
+            InitializeSecurityDescriptor(psd, 1)
+                .and_then(|_| SetSecurityDescriptorDacl(psd, true, Some(new_acl), false))
+                .and_then(|_| SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, psd))
+        };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(new_acl.cast())));
+        }
+        set.map_err(|e| anyhow::anyhow!("setting the permissions of {}: {e}", path.display()))
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    result
 }
 
 /// Grant `mask` on `path`, and on everything inside it when it is a folder. Existing files
