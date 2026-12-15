@@ -110,7 +110,13 @@ pub fn exec_main() -> Result<()> {
         bail!("usage: ibd __sandbox-exec SPEC -- COMMAND...");
     }
     let command: Vec<String> = args[4..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+    // The model can only enter folders it was granted: ibd's own working directory usually
+    // isn't one, and starting a process in a folder it can't open fails outright.
+    let cwd = std::env::current_dir()
+        .ok()
+        .filter(|d| spec.read.iter().chain(spec.write.iter()).any(|p| d.starts_with(p)))
+        .or_else(|| spec.write.first().cloned())
+        .unwrap_or_else(|| PathBuf::from(r"C:\"));
 
     let status = match run(&spec, &command, &cwd) {
         Ok(code) => {
