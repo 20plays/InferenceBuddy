@@ -85,6 +85,10 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/runtime/delete", axum::routing::post(runtime_delete))
         .route("/ib/runtime/test", get(runtime_test_state).post(runtime_test))
         .route("/ib/runtime/inspect", axum::routing::post(runtime_inspect))
+        .route("/ib/shop", get(shop_view))
+        .route("/ib/shop/deploy", axum::routing::post(shop_deploy))
+        .route("/ib/shop/cancel", axum::routing::post(shop_cancel))
+        .route("/ib/shop/remove", axum::routing::post(shop_remove))
         .route("/ib/groups", get(groups_view))
         .route("/ib/remote", axum::routing::post(remote))
         .route("/ib/restart", axum::routing::post(restart))
@@ -277,6 +281,90 @@ fn which(prog: &str) -> Option<String> {
     std::env::var_os("PATH").and_then(|p| {
         std::env::split_paths(&p).map(|d| d.join(prog)).find(|f| f.is_file()).map(|f| f.to_string_lossy().to_string())
     })
+}
+
+/// GET /ib/shop: the recipes, which fit this machine, which are installed, and any download.
+async fn shop_view(State(s): State<ClientState>) -> Response {
+    let specs = crate::specs::get();
+    let active = crate::config::load_config(&s.home).ok().and_then(|c| c.owner.runtime);
+    let recipes: Vec<_> = crate::recipe::all()
+        .into_iter()
+        .map(|r| {
+            let fit = r.fits(&specs);
+            serde_json::json!({
+                "id": r.id, "name": r.name, "summary": r.summary, "author": r.author,
+                "vram_gib": r.needs.vram_gib, "ram_gib": r.needs.ram_gib, "disk_gib": r.needs.disk_gib,
+                "tested": r.tested.iter().map(|t| format!("{}, {}, {} GB{}", t.gpu, t.cpu, t.ram_gib, if t.note.is_empty() { String::new() } else { format!(" ({})", t.note) })).collect::<Vec<_>>(),
+                "notes": r.notes,
+                "fits": fit.is_ok(),
+                "why_not": fit.err().unwrap_or_default(),
+                "installed": crate::shop::installed(&s.home, &r.id),
+                "active": active.as_deref() == Some(r.id.as_str()),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({"recipes": recipes, "progress": crate::shop::progress()})).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct ShopBody {
+    id: String,
+}
+
+fn free_port() -> u16 {
+    (18080u16..18200).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap_or(18080)
+}
+
+/// POST /ib/shop/deploy {id}: download what's missing, then share that model.
+async fn shop_deploy(State(s): State<ClientState>, Json(b): Json<ShopBody>) -> Response {
+    let Some(recipe) = crate::recipe::all().into_iter().find(|r| r.id == b.id) else {
+        return err(StatusCode::NOT_FOUND, "no such recipe");
+    };
+    let specs = crate::specs::get();
+    if let Err(why) = recipe.fits(&specs) {
+        return err(StatusCode::BAD_REQUEST, &format!("this computer can't run it: {why}"));
+    }
+    let st = s.clone();
+    let cores = crate::recipe::physical_cores(&specs);
+    let cpu = specs.cpu.clone();
+    let home = s.home.clone();
+    let r = crate::shop::start(recipe, home.clone(), move |recipe, dir| {
+        let profile = recipe.profile(dir, free_port(), cores, &cpu);
+        let cfg = crate::config::save_runtime(&home, &recipe.id, &profile)?;
+        let mut sett = crate::config::Settings::of(&cfg);
+        sett.runtime = Some(recipe.id.clone());
+        sett.enabled = true;
+        let cfg = crate::config::save_settings(&home, &sett)?;
+        apply_soon(&st, &cfg);
+        Ok(())
+    });
+    match r {
+        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, &format!("{e:#}")),
+    }
+}
+
+async fn shop_cancel() -> Response {
+    crate::shop::cancel();
+    Json(serde_json::json!({"ok": true})).into_response()
+}
+
+/// POST /ib/shop/remove {id}: stop sharing it and delete its files.
+async fn shop_remove(State(s): State<ClientState>, Json(b): Json<ShopBody>) -> Response {
+    if !crate::recipe::all().iter().any(|r| r.id == b.id) {
+        return err(StatusCode::NOT_FOUND, "no such recipe");
+    }
+    if s.owner.loaded.load(std::sync::atomic::Ordering::SeqCst) {
+        return err(StatusCode::CONFLICT, "it's running right now; turn sharing off first");
+    }
+    let r = crate::config::delete_runtime(&s.home, &b.id).and_then(|cfg| crate::shop::remove(&s.home, &b.id).map(|()| cfg));
+    match r {
+        Ok(cfg) => {
+            apply_soon(&s, &cfg);
+            Json(serde_json::json!({"ok": true})).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
 }
 
 /// GET /ib/runtimes: model profiles, which one is used, and what's on this machine.
