@@ -32,7 +32,7 @@ loginctl enable-linger         # once, so it runs without anyone logged in
 
 This installs only ibd, with no GUI libraries, and starts it as a systemd user service.
 
-Then make the server one of your machines. In the app on your desktop, go to **Your machines → Add a machine**, and run `ibd join <code>` on the server. After that you set it up from the desktop with **Set up**, including its updates.
+You always start from the app on a desktop, never from the server: the server only needs the install command above. Then make the server one of your machines. In the app on your desktop, go to **Your machines → Add a machine**, and run `ibd join <code>` on the server. After that you set it up from the desktop with **Set up**, including its updates.
 
 Without a systemd user session, ibd can't keep the model out of swap and won't share (its status says so).
 

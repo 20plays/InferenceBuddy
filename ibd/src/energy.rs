@@ -4,7 +4,10 @@
 //! loading (the idle desktop) is counted. Energy drawn while requests run is split evenly
 //! between the running requests and charged to those friends; energy drawn while the model
 //! sits loaded with no requests is counted as standby. `extra_watts` adds an estimate for
-//! the rest of the system (CPU, RAM) while requests run, since only the GPU is measured.
+//! the rest of the system while requests run. The CPU's power is measured, never guessed:
+//! from the RAPL energy counters (the same source btop uses), when the system lets ibd read
+//! them. Where it doesn't, only the GPU is counted and `extra_watts` is the owner's own
+//! figure for the rest. The CPU's idle draw is taken as a baseline too, like the GPU's.
 //!
 //! energy.json keeps daily totals (60 days) for budgets and per-friend daily caps.
 
@@ -18,6 +21,72 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 const KEEP_DAYS: usize = 60;
+
+/// CPU package energy counters (microjoules) that ibd may read: (path, wrap range).
+/// RAPL lives under powercap on Intel and AMD; the files are often readable by root only
+/// (btop gets by with a capability), and then there is simply no CPU figure.
+fn rapl_counters() -> Vec<(std::path::PathBuf, u64)> {
+    let Ok(rd) = std::fs::read_dir("/sys/class/powercap") else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        // Top-level packages only ("intel-rapl:0"), not their cores or DRAM ("intel-rapl:0:0").
+        if !name.starts_with("intel-rapl:") || name.matches(':').count() != 1 {
+            continue;
+        }
+        let dir = e.path();
+        if std::fs::read_to_string(dir.join("energy_uj")).is_err() {
+            continue;
+        }
+        let range = std::fs::read_to_string(dir.join("max_energy_range_uj")).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX);
+        out.push((dir.join("energy_uj"), range));
+    }
+    out
+}
+
+fn read_uj(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Whether the CPU's power can be measured here.
+pub fn cpu_measurable() -> bool {
+    std::env::var_os("IBD_FAKE_CPU_WATTS").is_some() || !rapl_counters().is_empty()
+}
+
+/// Samples of the CPU's total energy: watts between two calls.
+#[derive(Debug, Default)]
+struct CpuMeter {
+    last: Option<(std::time::Instant, Vec<u64>)>,
+}
+
+impl CpuMeter {
+    /// CPU package power since the previous call (None the first time or if unreadable).
+    fn watts(&mut self) -> Option<f64> {
+        if let Some(w) = std::env::var("IBD_FAKE_CPU_WATTS").ok().and_then(|v| v.parse().ok()) {
+            return Some(w);
+        }
+        let counters = rapl_counters();
+        let now: Vec<u64> = counters.iter().filter_map(|(p, _)| read_uj(p)).collect();
+        if now.len() != counters.len() || now.is_empty() {
+            self.last = None;
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let prev = self.last.replace((t, now.clone()));
+        let (t0, before) = prev?;
+        let dt = t.duration_since(t0).as_secs_f64();
+        if before.len() != now.len() || dt <= 0.0 {
+            return None;
+        }
+        let uj: u64 = now
+            .iter()
+            .zip(&before)
+            .zip(&counters)
+            .map(|((n, b), (_, range))| if n >= b { n - b } else { n + (range - b) })
+            .sum();
+        Some(uj as f64 / 1e6 / dt)
+    }
+}
 
 /// Total GPU power in watts across amdgpu cards, from hwmon. `IBD_FAKE_GPU_WATTS` overrides
 /// it (for testing without a real model).
@@ -48,17 +117,26 @@ pub fn gpu_watts() -> Option<f64> {
     total
 }
 
-/// Average of a few samples, for the pre-load baseline.
-pub async fn baseline_watts() -> f64 {
+/// Average of a few samples before the model loads: (GPU watts, CPU watts).
+pub async fn baseline_watts() -> (f64, f64) {
     if std::env::var_os("IBD_FAKE_GPU_WATTS").is_some() {
-        return std::env::var("IBD_FAKE_BASELINE_WATTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        return (std::env::var("IBD_FAKE_BASELINE_WATTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0), 0.0);
     }
-    let mut sum = 0.0;
+    let mut cpu = CpuMeter::default();
+    let (mut gpu_sum, mut cpu_sum, mut cpu_n) = (0.0, 0.0, 0u32);
     for _ in 0..4 {
-        sum += gpu_watts().unwrap_or(0.0);
+        gpu_sum += gpu_watts().unwrap_or(0.0);
+        if let Some(w) = cpu.watts() {
+            cpu_sum += w;
+            cpu_n += 1;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    sum / 4.0
+    if let Some(w) = cpu.watts() {
+        cpu_sum += w;
+        cpu_n += 1;
+    }
+    (gpu_sum / 4.0, if cpu_n > 0 { cpu_sum / cpu_n as f64 } else { 0.0 })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,6 +167,11 @@ struct State {
     /// difference between its value at the end and at the start.
     share_index: f64,
     baseline_w: f64,
+    /// The CPU's draw when idle, measured before loading.
+    cpu_baseline_w: f64,
+    /// The CPU's measured draw above that baseline at the last sample.
+    cpu_w: f64,
+    cpu: CpuMeter,
 }
 
 #[derive(Debug)]
@@ -109,15 +192,23 @@ impl Meter {
         Self { path, state: Mutex::new(State { days, ..Default::default() }), extra_watts }
     }
 
-    pub fn set_baseline(&self, w: f64) {
-        self.state.lock().unwrap().baseline_w = w;
+    pub fn set_baseline(&self, gpu_w: f64, cpu_w: f64) {
+        let mut s = self.state.lock().unwrap();
+        s.baseline_w = gpu_w;
+        s.cpu_baseline_w = cpu_w;
     }
 
     /// One sample while the model is loaded: `dt` seconds at the current power draw.
     pub fn tick(&self, dt: f64, inflight: usize) {
-        let Some(w) = gpu_watts() else { return };
         let mut s = self.state.lock().unwrap();
-        let mut watts = (w - s.baseline_w).max(0.0);
+        let base = s.cpu_baseline_w;
+        s.cpu_w = s.cpu.watts().map_or(0.0, |w| (w - base).max(0.0));
+        let cpu_w = s.cpu_w;
+        let gpu = gpu_watts().map_or(0.0, |w| (w - s.baseline_w).max(0.0));
+        if gpu_watts().is_none() && cpu_w == 0.0 {
+            return;
+        }
+        let mut watts = gpu + cpu_w;
         if inflight > 0 {
             watts += self.extra_watts;
         }
@@ -137,8 +228,9 @@ impl Meter {
         if inflight == 0 {
             return 0.0;
         }
-        let Some(w) = gpu_watts() else { return 0.0 };
-        (w - self.state.lock().unwrap().baseline_w).max(0.0) + self.extra_watts
+        let s = self.state.lock().unwrap();
+        let gpu = gpu_watts().map_or(0.0, |w| (w - s.baseline_w).max(0.0));
+        gpu + s.cpu_w + self.extra_watts
     }
 
     pub fn share_index(&self) -> f64 {
@@ -220,7 +312,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ibd-energy-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let m = Meter::open(&dir, 0.0);
-        m.set_baseline(60.0);
+        m.set_baseline(60.0, 0.0);
         let start = m.share_index();
         m.tick(3600.0, 2); // 240 W above baseline for an hour, two requests
         let wh = m.charge("a", false, start, 10);

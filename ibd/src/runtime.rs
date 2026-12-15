@@ -46,17 +46,19 @@ pub struct Props {
 
 /// Ask an OpenAI-compatible runtime for its context and slot count.
 pub async fn props(link: &Link) -> Option<Props> {
+    let u32_of = |n: &serde_json::Value| n.as_u64().map(|n| n.min(u32::MAX as u64) as u32);
     let resp = link
         .request(reqwest::Method::GET, "/props")
         .timeout(Duration::from_secs(3))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
+        .ok()
+        .filter(|r| r.status().is_success());
+    let Some(resp) = resp else {
+        // Not llama.cpp: vLLM, LM Studio and others list the window in /v1/models.
+        return models_context(link).await.map(|context| Props { context: Some(context), slots: None });
+    };
     let v: serde_json::Value = resp.json().await.ok()?;
-    let u32_of = |n: &serde_json::Value| n.as_u64().map(|n| n.min(u32::MAX as u64) as u32);
     let context = v
         .get("default_generation_settings")
         .and_then(|s| s.get("n_ctx"))
@@ -71,10 +73,36 @@ pub async fn props(link: &Link) -> Option<Props> {
                 .and_then(|s| s.get("n_parallel"))
                 .and_then(u32_of)
         });
+    let context = match context {
+        Some(c) => Some(c),
+        None => models_context(link).await,
+    };
     if context.is_none() && slots.is_none() {
         return None;
     }
     Some(Props { context, slots })
+}
+
+/// The context window a runtime lists with its models (vLLM `max_model_len`, LM Studio
+/// `max_context_length`, llama.cpp `meta.n_ctx_train`, or a plain `context_length`).
+async fn models_context(link: &Link) -> Option<u32> {
+    let resp = link
+        .request(reqwest::Method::GET, "/v1/models")
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    let m = v.get("data")?.as_array()?.first()?;
+    ["max_model_len", "max_context_length", "context_length", "context_window"]
+        .iter()
+        .find_map(|k| m.get(*k))
+        .or_else(|| m.get("meta").and_then(|x| x.get("n_ctx_train")))
+        .and_then(|n| n.as_u64())
+        .map(|n| n.min(u32::MAX as u64) as u32)
 }
 
 /// How the current run is locked down, for the privacy report.

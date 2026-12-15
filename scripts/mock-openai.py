@@ -6,7 +6,7 @@ WORDS words in total (default 10), after FIRST_DELAY seconds (default 0, like pr
 Reports usage at the end when the request asks for it (stream_options.include_usage). Also accepts POST /v1/vram like RustingStrata.
 With MOCK_API_KEY set, every request needs `Authorization: Bearer <key>`.
 With MOCK_ALLOW_PTRACE=1, any process may attach a debugger (to test ibd's debugger check).
-Non-streaming replies say which top-level request fields arrived ("fields: ...").
+With MOCK_REPLY set, streams that text. Non-streaming replies say which top-level request fields arrived ("fields: ...").
 """
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +16,9 @@ DELAY = float(os.environ.get("DELAY", "0.2"))
 WORDS = int(os.environ.get("WORDS", "10"))
 FIRST_DELAY = float(os.environ.get("FIRST_DELAY", "0"))
 KEY = os.environ.get("MOCK_API_KEY")
+# MOCK_REPLY: stream this text instead of "word0 word1 ..." (\n becomes a line break), to try markdown.
+REPLY = os.environ.get("MOCK_REPLY", "").replace("\\n", "\n")
+PIECES = [p for p in REPLY.replace("\n", " \n ").split(" ") if p] if REPLY else []
 if os.environ.get("MOCK_ALLOW_PTRACE") == "1":
     import ctypes
     ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1 & 0xFFFFFFFFFFFFFFFF), 0, 0, 0)  # PR_SET_PTRACER_ANY
@@ -64,14 +67,16 @@ class H(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
         time.sleep(FIRST_DELAY)
-        for i in range(WORDS):
-            chunk = {"choices": [{"delta": {"content": f"word{i} "}}]}
+        words = len(PIECES) or WORDS
+        for i in range(words):
+            text = (PIECES[i] + ("" if PIECES[i] == "\n" else " ")) if PIECES else f"word{i} "
+            chunk = {"choices": [{"delta": {"content": text}}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
             self.wfile.flush()
-            if i < WORDS - 1:
+            if i < words - 1:
                 time.sleep(DELAY)
         if (req.get("stream_options") or {}).get("include_usage"):
-            usage = {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": WORDS}}
+            usage = {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": words}}
             self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
 

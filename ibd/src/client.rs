@@ -887,6 +887,7 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
             "queued": s.owner.capacity.queued(),
             "max_concurrent": s.owner.capacity.limits().max_concurrent,
             "gpu_watts": crate::energy::gpu_watts(),
+            "cpu_power_measured": crate::energy::cpu_measurable(),
             // Watts that friends' requests draw right now, above the idle desktop.
             "sharing_watts": s.owner.meter.request_watts(s.owner.inflight()),
             "live": live,
@@ -982,7 +983,16 @@ async fn set_idle(
 }
 
 fn err(status: StatusCode, msg: &str) -> Response {
-    (status, Json(serde_json::json!({"error": {"message": msg, "type": "inferencebuddy"}})))
+    err_code(status, msg, "inferencebuddy")
+}
+
+/// An error a harness can show as it is: `message` reads as a sentence, `code` says
+/// what kind it is ("computer_offline", "computer_busy", ...).
+fn err_code(status: StatusCode, msg: &str, code: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"error": {"message": msg, "type": "inferencebuddy", "code": code}})),
+    )
         .into_response()
 }
 
@@ -999,6 +1009,38 @@ fn all_info(s: &ClientState) -> Vec<(Peer, EndpointId, Option<crate::presence::S
 struct Skipped {
     label: String,
     why: String,
+}
+
+impl Skipped {
+    /// "Dana's PC is offline": a sentence a harness can show as it is.
+    fn sentence(&self) -> String {
+        match self.why.as_str() {
+            "offline" | "unreachable" => format!("{} is offline", self.label),
+            "busy" | "still loading" | "temporary error" => format!("{} is busy right now", self.label),
+            "not available" | "paused" | "not available right now" => format!("{} isn't sharing right now", self.label),
+            "blocked in your settings" => format!("{} is blocked in your settings", self.label),
+            other => format!("{}: {other}", self.label),
+        }
+    }
+
+    fn code(&self) -> &'static str {
+        match self.why.as_str() {
+            "offline" | "unreachable" => "computer_offline",
+            "busy" | "still loading" | "temporary error" => "computer_busy",
+            _ => "computer_unavailable",
+        }
+    }
+}
+
+/// The code for a list of passed-over machines: busy if any is just busy (try again soon).
+fn skipped_code(skipped: &[Skipped]) -> &'static str {
+    if skipped.iter().any(|s| s.code() == "computer_busy") {
+        "computer_busy"
+    } else if !skipped.is_empty() && skipped.iter().all(|s| s.code() == "computer_offline") {
+        "computer_offline"
+    } else {
+        "computer_unavailable"
+    }
 }
 
 /// Everything that could answer, best first. The ranking is done by `router::rank`.
@@ -1363,7 +1405,12 @@ async fn models(State(s): State<ClientState>) -> Response {
         }
         let mut m = serde_json::json!({"id": id, "object": "model", "owned_by": owned_by});
         if let Some(c) = context {
+            // The names different clients look for: OpenRouter, vLLM, LM Studio, and
+            // the "context_window" some SDKs read.
             m["context_length"] = c.into();
+            m["max_model_len"] = c.into();
+            m["max_context_length"] = c.into();
+            m["context_window"] = c.into();
         }
         data.push(m);
     };
@@ -1415,6 +1462,32 @@ async fn friends_view(State(s): State<ClientState>) -> Response {
     Json(rows).into_response()
 }
 
+/// How many machines were serving (available) in each hour of the last 7 days, averaged
+/// over the hour: this machine, your others and your friends' (as they last reported).
+fn serving_timeline(s: &ClientState) -> Vec<serde_json::Value> {
+    use crate::history::Span;
+    let t = crate::history::now();
+    let end = (t / 3600 + 1) * 3600;
+    let from = end - 7 * 86400;
+    let mut machines: Vec<Vec<Span>> = vec![s.owner.info().recent_available];
+    for (_, _, seen) in all_info(s) {
+        if let Some(seen) = seen {
+            machines.push(seen.info.recent_available.clone());
+        }
+    }
+    (0..168)
+        .map(|h| {
+            let (a, b) = (from + h * 3600, from + (h + 1) * 3600);
+            let secs: i64 = machines
+                .iter()
+                .flatten()
+                .map(|x| (x.to.min(b) - x.from.max(a)).max(0))
+                .sum();
+            serde_json::json!({"at": a, "n": secs as f64 / 3600.0})
+        })
+        .collect()
+}
+
 /// GET /ib/usage: tokens friends used on this machine, and tokens we used on theirs.
 async fn usage_view(State(s): State<ClientState>) -> Response {
     let name = |id: &str| {
@@ -1451,6 +1524,7 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
             "daily_budget_kwh": e.daily_budget_kwh,
             "weekly_budget_kwh": e.weekly_budget_kwh,
         },
+        "serving": serving_timeline(&s),
         "days": s.owner.meter.days(7).into_iter()
             .map(|(d, wh, own)| serde_json::json!({"date": d, "wh": wh, "own_wh": own}))
             .collect::<Vec<_>>(),
@@ -1490,6 +1564,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         None
     };
     let mut last_problem: Option<String> = None;
+    let mut last_kind = "computer_unavailable";
 
     // What this machine has already used today, for the requester's own limits.
     if method == Method::POST {
@@ -1558,7 +1633,12 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                     info!(reason = %reason, "local machine passed");
                     let me = s.friends.me();
                     record_attempt(&s, "local", "you", &me.person, &who.device, local_model.as_deref().unwrap_or(""), &reason, rh.status);
-                    last_problem = Some("this machine couldn't take it".into());
+                    last_problem = Some(match reason.as_str() {
+                        "busy" => "this computer is busy right now".into(),
+                        "not_available" => "this computer isn't sharing right now".into(),
+                        _ => "this computer couldn't take the request".into(),
+                    });
+                    last_kind = if reason == "busy" { "computer_busy" } else { "computer_unavailable" };
                 }
                 Ok(rh) => {
                     return stream_reply(
@@ -1576,7 +1656,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 }
                 Err(e) => {
                     warn!("local request: {e:#}");
-                    last_problem = Some("this machine's model failed".into());
+                    last_problem = Some("this computer's model failed to answer".into());
                 }
             }
         }
@@ -1632,7 +1712,8 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         // A cold on-demand machine is worth waiting for, but not past the budget.
         if !cand.route.loaded && began.elapsed() > wait_budget {
             info!(friend = %cand.label(), "still cold, past the wait budget");
-            last_problem = Some(format!("{}: still loading", cand.label()));
+            last_problem = Some(format!("{} is still loading its model", cand.label()));
+            last_kind = "computer_busy";
             continue;
         }
         let mut req_body = body.to_vec();
@@ -1656,7 +1737,8 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 Err(_) => {
                     info!(friend = %cand.label(), "still loading, past the wait budget");
                     record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "timed_out", 0);
-                    last_problem = Some(format!("{}: still loading", cand.label()));
+                    last_problem = Some(format!("{} is still loading its model", cand.label()));
+                    last_kind = "computer_busy";
                     s.router.finish(cand.id);
                     s.router
                         .cool(cand.id, "still loading", Duration::from_secs(10));
@@ -1689,7 +1771,13 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 None if rh.status == 429 || rh.status >= 500 => {
                     info!(friend = %cand.label(), status = rh.status, "temporary error, trying next");
                     record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, if rh.status == 429 { "busy" } else { "runtime_error" }, rh.status);
-                    last_problem = Some(format!("{}: HTTP {}", cand.label(), rh.status));
+                    if rh.status == 429 {
+                        last_problem = Some(format!("{} is busy right now", cand.label()));
+                        last_kind = "computer_busy";
+                    } else {
+                        last_problem = Some(format!("{}'s model had an error (HTTP {})", cand.label(), rh.status));
+                        last_kind = "computer_error";
+                    }
                     s.router.finish(cand.id);
                     s.router
                         .cool(cand.id, "temporary error", Duration::from_secs(10));
@@ -1716,7 +1804,8 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 Some("not_available") => {
                     info!(friend = %cand.label(), "not taking requests, trying next");
                     record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "not_available", rh.status);
-                    last_problem = Some(format!("{}: not available", cand.label()));
+                    last_problem = Some(format!("{} isn't sharing right now", cand.label()));
+                    last_kind = "computer_unavailable";
                     s.router.finish(cand.id);
                     s.router
                         .cool(cand.id, "not available", Duration::from_secs(5));
@@ -1725,7 +1814,8 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                     let wait = rh.retry_after_s.unwrap_or(5);
                     info!(friend = %cand.label(), wait, "busy, trying next");
                     record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "busy", rh.status);
-                    last_problem = Some(format!("{}: busy", cand.label()));
+                    last_problem = Some(format!("{} is busy right now (all its sessions are in use)", cand.label()));
+                    last_kind = "computer_busy";
                     s.router.finish(cand.id);
                     s.router
                         .cool(cand.id, "busy", Duration::from_secs(wait as u64));
@@ -1741,7 +1831,8 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 Some("model_mismatch") => {
                     info!(friend = %cand.label(), "does not have that model, trying next");
                     record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "model_mismatch", rh.status);
-                    last_problem = Some(format!("{}: doesn't have {}", cand.label(), cand.model));
+                    last_problem = Some(format!("{} doesn't have {} loaded", cand.label(), cand.model));
+                    last_kind = "model_unavailable";
                     s.router.finish(cand.id);
                     s.router
                         .cool(cand.id, "model mismatch", Duration::from_secs(600));
@@ -1758,6 +1849,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                     info!(friend = %cand.label(), reason, "request ended early, trying next");
                     record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, reason, rh.status);
                     last_problem = Some(format!("{}: {msg}", cand.label()));
+                    last_kind = "computer_error";
                     s.router.finish(cand.id);
                     s.router
                         .cool(cand.id, reason_static(reason), Duration::from_secs(30));
@@ -1773,7 +1865,8 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 s.router.finish(cand.id);
                 s.router
                     .cool(cand.id, "unreachable", Duration::from_secs(10));
-                last_problem = Some(format!("{}: unreachable", cand.label()));
+                last_problem = Some(format!("{} is offline (it couldn't be reached)", cand.label()));
+                last_kind = "computer_offline";
             }
         }
     }
@@ -1783,12 +1876,13 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     }
     let had_problem = last_problem.is_some();
     let mut msg = last_problem
-        .or_else(|| skipped.first().map(|s| format!("{}: {}", s.label, s.why)))
+        .or_else(|| skipped.first().map(Skipped::sentence))
         .unwrap_or_else(|| "no friend's machine is available right now".into());
     if !skipped.is_empty() && !had_problem {
         msg = format!("no machine can take this request ({msg})");
     }
-    err(StatusCode::SERVICE_UNAVAILABLE, &msg)
+    let code = if had_problem { last_kind } else { skipped_code(&skipped) };
+    err_code(StatusCode::SERVICE_UNAVAILABLE, &msg, code)
 }
 
 /// The friendly explanation when nothing could serve the request.
@@ -1802,19 +1896,19 @@ fn no_machine(needs: &crate::model::Needs, skipped: &[Skipped], capped: &[String
     let detail = skipped
         .iter()
         .take(4)
-        .map(|s| format!("{}: {}", s.label, s.why))
+        .map(Skipped::sentence)
         .collect::<Vec<_>>()
         .join("; ");
     let head = match &needs.model {
-        Some(m) => format!("no machine is serving model \"{m}\" right now"),
-        None => "no machine is available right now".into(),
+        Some(m) => format!("no computer is serving model \"{m}\" right now"),
+        None => "no computer is available right now".into(),
     };
     let msg = if detail.is_empty() {
         head
     } else {
         format!("{head} ({detail})")
     };
-    err(StatusCode::SERVICE_UNAVAILABLE, &msg)
+    err_code(StatusCode::SERVICE_UNAVAILABLE, &msg, skipped_code(skipped))
 }
 
 fn refusal_message(reason: &str) -> &'static str {

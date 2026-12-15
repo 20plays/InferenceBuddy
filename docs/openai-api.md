@@ -25,6 +25,10 @@ Ask for one of these instead of a real model id:
 
 A forwarded reply carries `x-inferencebuddy-friend`, `x-inferencebuddy-device` and `x-inferencebuddy-model`, saying which machine and model answered. The app's Chat uses them in its footer.
 
+Errors are JSON with `error.message` (a sentence you can show as it is, like "Dana's PC is offline" or "this computer is busy right now") and `error.code`: `computer_offline`, `computer_busy`, `computer_unavailable`, `computer_error` or `model_unavailable`. A harness can show the message, or retry on `computer_busy`.
+
+`GET /v1/models` includes each model's context window when known, as `context_length`, `max_model_len`, `max_context_length` and `context_window`, so clients that look for any of those names find it. Images (`image_url` parts, including base64 data URLs) are forwarded unchanged.
+
 If nothing could answer, ibd replies `503` with a short explanation of what it passed over and why (offline, paused, no such model, privacy check, busy). When a machine's daily allowance for you is used up, it replies `429`. A `429` from a busy machine includes a hint, and ibd moves on to the next one; if every candidate is exhausted, the last explanation is returned.
 
 Each daemon tells its friends when its availability changes (and every minute), and sends a small, faster load update when requests start and end, so requests only go to friends who said they're available and not full.

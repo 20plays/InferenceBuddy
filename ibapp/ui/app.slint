@@ -20,11 +20,12 @@ export struct GMember { person: string, name: string, initials: string, hue: int
 export struct HourRow { label: string, cells: [int] }
 export struct MachineRow { id: string, name: string, state: int, state-text: string, this-machine: bool, specs: string, online: bool, version: string, can-update: bool }
 export struct UsageRow { name: string, initials: string, hue: int, requests: string, tokens: string, speed: string, first: string, energy: string }
+export struct ServeBar { frac: float }
 export struct DayBar { label: string, frac: float, value: string, today: bool }
 export struct CallRow { time: string, kind: string, model: string, who: string, initials: string, hue: int, tokens: string, speed: string, result: string, ok: bool }
 export struct WinRow { days: int, from: string, to: string }
 export struct ProfileRow { key: string, name: string, kind: string, summary: string, active: bool }
-export struct ChatMsg { role: int, text: string, meta: string }
+export struct ChatMsg { role: int, text: string, meta: string, rich: styled-text }
 
 // One entry in the sidebar.
 component NavItem inherits Rectangle {
@@ -230,7 +231,9 @@ component BackLink inherits HorizontalLayout {
 // One machine: status, models, speed and specs.
 component MachineLine inherits HorizontalLayout {
     in property <MachineStat> m;
-    height: 58px;
+    min-height: 58px;
+    padding-top: 9px;
+    padding-bottom: 9px;
     padding-left: 16px;
     padding-right: 16px;
     spacing: 12px;
@@ -246,7 +249,7 @@ component MachineLine inherits HorizontalLayout {
             if m.this-machine: VerticalLayout { alignment: center; Badge { text: "This machine"; tone: 0; } }
             Rectangle { }
         }
-        Faint { text: m.specs; overflow: elide; }
+        Faint { text: m.specs; wrap: word-wrap; }
     }
     VerticalLayout {
         alignment: center;
@@ -398,6 +401,8 @@ export component AppWindow inherits Window {
     // ---- usage
     in property <string> usage-summary;
     in property <[DayBar]> days;
+    in property <[ServeBar]> serving;
+    in property <string> serving-note;
     in property <[UsageRow]> served;
     in property <[UsageRow]> used;
     in property <[CallRow]> calls;
@@ -491,6 +496,8 @@ export component AppWindow inherits Window {
     // Sharing waits for you to step away, so it can be turned on by hand.
     in property <bool> can-share-now;
     callback copy(string);
+    callback enable-cpu-power();
+    in-out property <bool> cpu-power-offer;
     callback invite();
     callback join(string);
     callback remove-friend(string);
@@ -843,6 +850,10 @@ export component AppWindow inherits Window {
                     if chat-models.length > 0: Select { width: 240px; options: chat-models; current <=> chat-model; }
                     Button { text: "New chat"; has-icon: true; icon: @image-url("assets/icons/square-pen.svg"); clicked => { chat-new(); } }
                 }
+                HorizontalLayout {
+                    padding-left: 32px; padding-right: 32px; padding-bottom: 12px;
+                    Faint { text: "For testing your pool only. It's not a coding agent or harness: it has no tools or files, and it keeps nothing."; wrap: word-wrap; }
+                }
                 Divider { }
                 Rectangle {
                     height: 0px;
@@ -859,7 +870,7 @@ export component AppWindow inherits Window {
                             padding-top: 80px;
                             spacing: 6px;
                             Text { text: chat-models.length == 0 ? "No model is available right now" : "Ask your pool anything"; color: Theme.text; font-size: Theme.t-lg; font-weight: 600; horizontal-alignment: center; }
-                            Muted { text: chat-models.length == 0 ? "When a friend's machine (or one of yours) is sharing, its models appear here." : "Your message goes to a friend's machine, privately. Nothing is saved: closing the app clears the chat."; horizontal-alignment: center; }
+                            Muted { text: chat-models.length == 0 ? "When a friend's machine (or one of yours) is sharing, its models appear here." : "A quick way to try your pool. Your message goes to a friend's machine, privately, and nothing is saved. This is a test window, not an agent: for real work, point your own tools at the address at the bottom of the sidebar."; horizontal-alignment: center; }
                         }
                         for m in chat-msgs: HorizontalLayout {
                             alignment: m.role == 0 ? end : start;
@@ -872,7 +883,8 @@ export component AppWindow inherits Window {
                                     padding-left: m.role == 1 ? 0px : 14px;
                                     padding-right: m.role == 1 ? 0px : 14px;
                                     spacing: 6px;
-                                    Text { text: m.text; color: Theme.text; font-size: Theme.t-md; wrap: word-wrap; }
+                                    if m.role == 1: StyledText { text: m.rich; default-color: Theme.text; default-font-size: Theme.t-md; }
+                                    if m.role != 1: Text { text: m.text; color: Theme.text; font-size: Theme.t-md; wrap: word-wrap; }
                                     if m.meta != "": Faint { text: m.meta; }
                                 }
                             }
@@ -1173,9 +1185,9 @@ export component AppWindow inherits Window {
                     if pd-loaded && pd-warning != "": Notice { text: pd-warning; tone: 4; }
                     if pd-loaded: Panel {
                         HorizontalLayout {
-                            Stat { label: pd-you ? "You served friends" : "Served to friends"; value: pd-served; note: pd-served-note; }
+                            Stat { label: pd-you ? "You served friends" : "They served friends"; value: pd-served; note: pd-served-note; }
                             Rectangle { width: 1px; background: Theme.border; }
-                            Stat { label: pd-you ? "You used on friends'" : "Used on friends'"; value: pd-used; note: pd-used-note; }
+                            Stat { label: pd-you ? "You used on friends'" : "They used on friends'"; value: pd-used; note: pd-used-note; }
                             Rectangle { width: 1px; background: Theme.border; }
                             Stat { label: "Available, last 7 days"; value: pd-avail; note: pd-avail-note; }
                             Rectangle { width: 1px; background: Theme.border; }
@@ -1306,7 +1318,9 @@ export component AppWindow inherits Window {
                             for m[i] in machines: VerticalLayout {
                                 if i > 0: Divider { }
                                 HorizontalLayout {
-                                    height: 60px;
+                                    min-height: 60px;
+                                    padding-top: 10px;
+                                    padding-bottom: 10px;
                                     padding-left: 16px;
                                     padding-right: 12px;
                                     spacing: 12px;
@@ -1321,7 +1335,7 @@ export component AppWindow inherits Window {
                                             if m.this-machine: VerticalLayout { alignment: center; Badge { text: "This machine"; tone: 0; } }
                                             Rectangle { }
                                         }
-                                        Faint { text: (m.version != "" ? "InferenceBuddy " + m.version + (m.specs != "" ? " · " : "") : "") + m.specs; overflow: elide; }
+                                        Faint { text: (m.version != "" ? "InferenceBuddy " + m.version + (m.specs != "" ? " · " : "") : "") + m.specs; wrap: word-wrap; }
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
@@ -1374,6 +1388,7 @@ export component AppWindow inherits Window {
                     alignment: start;
                     BackLink { text: "Your machines"; clicked => { navigate(3); } }
                     Heading { title: "Add a machine"; sub: "Make another of your computers part of your pool: it shares with you freely and with friends by its own rules."; }
+                    Notice { tone: 3; text: "Start here, in this app, on the computer that has your friends. A server without a screen is never set up on its own: you run one install command on it, then it joins from here and you manage it from here."; }
                     // Steps.
                     HorizontalLayout {
                         spacing: 8px;
@@ -1438,12 +1453,10 @@ export component AppWindow inherits Window {
                     if first-machine && wz-step == 1: VerticalLayout {
                         spacing: 12px;
                         SectionTitle { text: wz-kind == 0 ? "Install InferenceBuddy on it" : "Install ibd on the server"; }
-                        if wz-kind == 0: Muted { text: "On the new computer, install InferenceBuddy from a copy of its source, then open it from the app menu. When it asks for your name, choose \"This is another of my machines\" instead."; wrap: word-wrap; }
-                        if wz-kind == 0: CodeBox { code: "cargo install --path ibapp && cargo install --path ibd"; copy(c) => { copy(c); } }
-                        if wz-kind == 1: Muted { text: "On the server, from a copy of InferenceBuddy's source, install ibd and run it as a service that stays on after you log out:"; wrap: word-wrap; }
-                        if wz-kind == 1: CodeBox { code: "cargo install --path ibd"; copy(c) => { copy(c); } }
-                        if wz-kind == 1: CodeBox { code: "mkdir -p ~/.config/systemd/user && cp contrib/systemd/ibd.service ~/.config/systemd/user/"; copy(c) => { copy(c); } }
-                        if wz-kind == 1: CodeBox { code: "systemctl --user daemon-reload && systemctl --user enable --now ibd"; copy(c) => { copy(c); } }
+                        if wz-kind == 0: Muted { text: "On the new computer (not this one), run this in a terminal, then open InferenceBuddy from the app menu. When it asks for your name, choose \"This is another of my machines\" instead."; wrap: word-wrap; }
+                        if wz-kind == 0: CodeBox { code: "curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh"; copy(c) => { copy(c); } }
+                        if wz-kind == 1: Muted { text: "On the server (not this computer), run these two commands. The first installs only ibd, with no screen needed, and starts it as a service. The second keeps it running after you log out."; wrap: word-wrap; }
+                        if wz-kind == 1: CodeBox { code: "curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh -s -- --server"; copy(c) => { copy(c); } }
                         if wz-kind == 1: CodeBox { code: "loginctl enable-linger"; copy(c) => { copy(c); } }
                         HorizontalLayout {
                             spacing: 8px;
@@ -1456,7 +1469,7 @@ export component AppWindow inherits Window {
                         spacing: 12px;
                         SectionTitle { text: "Connect it"; }
                         if wz-kind == 0: Muted { text: "In InferenceBuddy on the new computer, choose \"This is another of my machines\" and paste this code:"; wrap: word-wrap; }
-                        if wz-kind == 1: Muted { text: "On the server, run:"; }
+                        if wz-kind == 1: Muted { text: "Back on the server, run this to make it one of your machines. After it joins, you set it up from this app."; wrap: word-wrap; }
                         if link-code != "": CodeBox { code: wz-kind == 1 ? "ibd join " + link-code : link-code; copy(c) => { copy(c); } }
                         HorizontalLayout {
                             spacing: 10px;
@@ -1512,6 +1525,29 @@ export component AppWindow inherits Window {
                                     }
                                     Text { text: d.label; color: d.today ? Theme.text : Theme.text-3; font-size: Theme.t-sm; horizontal-alignment: center; }
                                 }
+                            }
+                        }
+                    }
+                    Panel {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+                            SectionTitle { text: "Machines serving, last 7 days"; }
+                            Faint { text: serving-note; wrap: word-wrap; }
+                            HorizontalLayout {
+                                height: 84px;
+                                spacing: 1px;
+                                for b in serving: VerticalLayout {
+                                    alignment: end;
+                                    Rectangle {
+                                        height: b.frac > 0 ? max(2px, 80px * b.frac) : 1px;
+                                        border-radius: 1px;
+                                        background: b.frac > 0 ? Theme.accent : Theme.border;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                for d in days: Text { text: d.label; horizontal-stretch: 1; horizontal-alignment: center; color: d.today ? Theme.text : Theme.text-3; font-size: Theme.t-xs; }
                             }
                         }
                     }
@@ -1818,7 +1854,7 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
                                 FormRow {
-                                    label: "Price per kWh"; help: "To show what sharing costs you.";
+                                    label: "Price per kWh"; help: "In whole currency units per kilowatt-hour, for example 0.30 for 30 cents. Shows what sharing costs you.";
                                     Field { width: 64px; text <=> s-currency; }
                                     Field { text <=> s-price; input-type: decimal; placeholder: "not set"; }
                                 }
@@ -1829,7 +1865,13 @@ export component AppWindow inherits Window {
                                 Divider { }
                                 FormRow { label: "Each friend, per day"; help: "Set a different limit for one friend under People."; Field { text <=> s-fkwh; input-type: decimal; placeholder: "no limit"; suffix: "kWh"; } Field { text <=> s-ftokens; input-type: number; placeholder: "no limit"; suffix: "tokens"; } }
                                 Divider { }
-                                FormRow { label: "Rest of the computer"; help: "Only the GPU is measured. Add a rough figure for CPU and memory while requests run."; Field { text <=> s-extra; input-type: number; suffix: "W"; } }
+                                if cpu-power-offer && target-name == "": FormRow {
+                                    label: "CPU power";
+                                    help: "Linux hides the processor's power meter from programs. One password prompt lets InferenceBuddy read it (only your user can), so sharing is counted from the real figure. Until then only the GPU is counted.";
+                                    Button { text: "Allow reading it"; kind: 1; clicked => { enable-cpu-power(); } }
+                                }
+                                if cpu-power-offer && target-name == "": Divider { }
+                                FormRow { label: "Rest of the computer"; help: "The GPU is measured, and so is the CPU when the system lets InferenceBuddy read it (see ibd status). Nothing is estimated: add your own figure here for whatever isn't measured."; Field { text <=> s-extra; input-type: number; suffix: "W"; } }
                             }
                         }
                         Faint { text: "Budgets and limits only keep friends out. Your own machines can always use this one."; }
@@ -1840,7 +1882,7 @@ export component AppWindow inherits Window {
                         Panel {
                             VerticalLayout {
                                 padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
-                                FormRow { label: "Requests at once"; help: "How many friends' requests this machine runs together. Leave empty to follow the model's own parallel slots."; Field { text <=> s-max-concurrent; input-type: number; placeholder: "automatic"; } }
+                                FormRow { label: "Parallel sessions"; help: "The most requests this machine runs at the same time, however many the model could take. Lower it to keep your computer responsive. Leave empty to follow the model's own parallel slots."; Field { text <=> s-max-concurrent; input-type: number; placeholder: "automatic"; } }
                                 Divider { }
                                 FormRow { label: "Queue length"; help: "Requests that can wait for a slot. When the queue is full, friends are asked to try again shortly."; Field { text <=> s-max-queue; input-type: number; suffix: "requests"; } }
                                 Divider { }

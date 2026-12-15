@@ -590,7 +590,8 @@ impl Controller {
                     self.shared.set_status(format!("GPU busy ({busy}%), waiting"));
                 } else {
                     self.shared.set_status("loading model");
-                    self.shared.meter.set_baseline(crate::energy::baseline_watts().await);
+                    let (gpu_w, cpu_w) = crate::energy::baseline_watts().await;
+                    self.shared.meter.set_baseline(gpu_w, cpu_w);
                     let load_started = Instant::now();
                     match self.runtime.start().await {
                         Ok(()) => {

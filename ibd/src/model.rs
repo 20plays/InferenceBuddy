@@ -134,6 +134,7 @@ fn content_len(content: &serde_json::Value, chars: &mut usize, images: &mut u32)
                 }
             }
         }
+        serde_json::Value::Object(o) if o.contains_key("image_url") || o.get("type").is_some_and(|t| t == "image_url") => *images += 1,
         serde_json::Value::Object(o) => {
             for v in o.values() {
                 content_len(v, chars, images);
