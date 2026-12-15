@@ -504,7 +504,7 @@ impl Controller {
     }
 
     fn debugger_attached(&self) -> bool {
-        let Some(pgid) = self.runtime.pgid() else { return false };
+        let Some(pgid) = self.runtime.model_pid() else { return false };
         let traced = crate::privacy::traced_in_group(pgid);
         for (pid, tracer) in &traced {
             warn!(pid, tracer, "a debugger is attached to the model; stopping");
@@ -535,7 +535,7 @@ impl Controller {
         #[cfg(windows)]
         {
             // Set and verified by the Windows sandbox when the model is started.
-            p.model_dacl = self.runtime.pgid().is_some_and(|pid| crate::platform_win::process_dacl_hardened(pid as u32));
+            p.model_dacl = self.runtime.model_pid().is_some_and(|pid| crate::platform_win::process_dacl_hardened(pid as u32));
         }
     }
 

@@ -39,6 +39,14 @@ pub struct Spec {
     pub status_file: PathBuf,
 }
 
+/// Where the Windows helper records the model's own pid (the helper stays running as its
+/// parent, so the child ibd spawned is not the model).
+pub fn pid_file(status_file: &std::path::Path) -> PathBuf {
+    let mut p = status_file.as_os_str().to_owned();
+    p.push(".pid");
+    PathBuf::from(p)
+}
+
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("reading the OS random source");
@@ -292,6 +300,10 @@ mod windows {
             let _ = ::windows::Win32::System::Diagnostics::Debug::SetErrorMode(
                 ::windows::Win32::System::Diagnostics::Debug::SEM_NOGPFAULTERRORBOX,
             );
+        }
+        // Other programs of this user can't read ibd's memory either.
+        if let Err(e) = crate::sandbox_win::harden_self() {
+            tracing::warn!("couldn't protect ibd's own memory: {e:#}");
         }
     }
 }

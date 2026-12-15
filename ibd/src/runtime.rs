@@ -58,6 +58,8 @@ pub struct Runtime {
     /// Strata's learned state, copied back when the model has stopped.
     strata: Option<crate::strata::Sync>,
     cache_home: Option<PathBuf>,
+    /// Windows: where the sandbox helper records the model's pid.
+    pid_file: Option<PathBuf>,
     pub privacy: RunPrivacy,
 }
 
@@ -68,7 +70,7 @@ impl Runtime {
             http: reqwest::Client::new(),
             key: Arc::new(RwLock::new(None)),
         };
-        Self { key, profile, link, child: None, private: None, strata: None, cache_home: None, privacy: RunPrivacy::default() }
+        Self { key, profile, link, child: None, private: None, strata: None, cache_home: None, pid_file: None, privacy: RunPrivacy::default() }
     }
 
     pub fn link(&self) -> Link {
@@ -78,6 +80,20 @@ impl Runtime {
     /// The process group of the running runtime (its pid).
     pub fn pgid(&self) -> Option<i32> {
         self.child.as_ref().and_then(|c| c.id()).map(|p| p as i32)
+    }
+
+    /// The pid the privacy checks must look at: the model itself. On Linux the child ibd
+    /// spawned execs into the model (its pid is the process group); on Windows it is a helper
+    /// that starts the model as its own process, which the helper records.
+    pub fn model_pid(&self) -> Option<i32> {
+        #[cfg(windows)]
+        {
+            self.child.as_ref()?;
+            let text = std::fs::read_to_string(self.pid_file.as_ref()?).ok()?;
+            text.trim().parse().ok()
+        }
+        #[cfg(not(windows))]
+        self.pgid()
     }
 
     async fn probe(&self) -> bool {
@@ -198,6 +214,7 @@ impl Runtime {
                 }
             };
             status_file = Some(spec.status_file.clone());
+            self.pid_file = Some(crate::sandbox::pid_file(&spec.status_file));
             privacy.writes = spec.write.iter().skip(1).map(|p| shown_path(p)).collect();
             if self.strata.is_some()
                 && let Some(d) = crate::inspect::strata_cache_dir()

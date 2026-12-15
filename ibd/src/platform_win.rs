@@ -511,6 +511,11 @@ fn memory_read_holders(target: u32) -> Vec<u32> {
 /// If either exists, a crash of the model could put its memory on disk, so `managed` fails
 /// closed and the machine doesn't share.
 pub fn dumps_off() -> bool {
+    // A blue screen can write all of RAM to disk ("complete memory dump", CrashDumpEnabled 1),
+    // the model's prompts included. Kernel, automatic and small dumps don't hold user memory.
+    if reg_dword(r"SYSTEM\CurrentControlSet\Control\CrashControl", "CrashDumpEnabled") == Some(1) {
+        return false;
+    }
     let subkey = r"Software\Microsoft\Windows\Windows Error Reporting\LocalDumps";
     !subkey_exists(HKEY_CURRENT_USER, subkey) && !subkey_exists(HKEY_LOCAL_MACHINE, subkey)
 }

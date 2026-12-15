@@ -9,7 +9,8 @@
 //! - a process DACL that denies the owner `PROCESS_VM_*`, handle duplication and thread
 //!   creation, so other programs of the same user can't read prompts out of the model;
 //! - a loopback exemption for the AppContainer, added once (needs administrator), so the
-//!   model's listener is reachable from ibd.
+//!   model's listener is reachable from ibd, and a persistent firewall filter (same setup)
+//!   that blocks every connection the model tries to make.
 //!
 //! If any part can't be applied, the model does not start. The status file says why, and
 //! the posture check fails closed.
@@ -138,6 +139,14 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
              connections, then try again"
         );
     }
+    match wfp::installed() {
+        Ok(true) => {}
+        Ok(false) => bail!(
+            "the model's outbound connections aren't blocked yet. Run `ibd sandbox-setup` once as \
+             administrator (or let the app do it), then try again"
+        ),
+        Err(r) => bail!("couldn't read the network filters ({r:#x}), so the model's network isolation can't be confirmed"),
+    }
     grant_paths(spec, sid)?;
 
     // WER writes dumps of a crashing process; the job already dies on an unhandled
@@ -233,6 +242,14 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
             let _ = unsafe { CloseHandle(job) };
             return Err(e);
         }
+    }
+    // The model's own pid, for the checks that must look at the model, not at this helper.
+    if let Err(e) = std::fs::write(crate::sandbox::pid_file(&spec.status_file), pi.dwProcessId.to_string()) {
+        let _ = unsafe { TerminateJobObject(job, 1) };
+        let _ = unsafe { CloseHandle(pi.hThread) };
+        let _ = unsafe { CloseHandle(pi.hProcess) };
+        let _ = unsafe { CloseHandle(job) };
+        return Err(anyhow::anyhow!("recording the model's pid: {e}"));
     }
     unsafe { ResumeThread(pi.hThread) };
     // Written before waiting: the posture reads it as soon as the endpoint answers.
@@ -434,7 +451,6 @@ fn loopback_exempt(sid: PSID) -> Result<bool> {
     Ok(found)
 }
 
-/// One-time, elevated setup: create the profile and allow loopback for it.
 /// The network-isolation API set. Loaded at run time: Windows 10/11 ship it, but the binary
 /// should still start (and fail closed) where it is missing.
 mod firewall {
@@ -478,6 +494,119 @@ mod firewall {
     }
 }
 
+/// Windows Filtering Platform: block every outbound connect from the model's AppContainer.
+///
+/// The loopback exemption is what lets ibd reach the model's listener, but on its own it also
+/// lets the model connect to anything listening on this machine. Linux's Landlock allows the
+/// model no connections at all; this filter does the same here. Accepting ibd's connection to
+/// the model is a different layer (ALE_AUTH_RECV_ACCEPT) and stays open. Installed once, by
+/// the elevated setup, as persistent filters; the helper only reads them, and refuses to start
+/// the model if they are missing.
+mod wfp {
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            NetworkManagement::WindowsFilteringPlatform::{
+                FWP_ACTION_BLOCK, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWPM_ACTION0,
+                FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+                FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
+                FwpmFilterGetByKey0, FwpmFreeMemory0, FwpmTransactionAbort0,
+                FwpmTransactionBegin0, FwpmTransactionCommit0,
+            },
+            Security::PSID,
+        },
+        core::{GUID, PCWSTR, PWSTR},
+    };
+
+    use super::wide;
+
+    const FWP_SID: FWP_DATA_TYPE = FWP_DATA_TYPE(13);
+    const RPC_C_AUTHN_DEFAULT: u32 = 0xFFFF_FFFF;
+    const FILTER_V4: GUID = GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a01);
+    const FILTER_V6: GUID = GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a02);
+    const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
+
+    struct Engine(HANDLE);
+    impl Engine {
+        fn open() -> Result<Engine, u32> {
+            let mut h = HANDLE::default();
+            let r = unsafe { FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_DEFAULT, None, None, &mut h) };
+            if r == 0 { Ok(Engine(h)) } else { Err(r) }
+        }
+    }
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            unsafe { FwpmEngineClose0(self.0) };
+        }
+    }
+
+    /// Are both filters (IPv4 and IPv6) present?
+    pub fn installed() -> Result<bool, u32> {
+        let engine = Engine::open()?;
+        for key in [FILTER_V4, FILTER_V6] {
+            let mut f: *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let r = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut f) };
+            if r == FWP_E_FILTER_NOT_FOUND {
+                return Ok(false);
+            }
+            if r != 0 {
+                return Err(r);
+            }
+            unsafe { FwpmFreeMemory0((&mut f as *mut *mut FWPM_FILTER0).cast()) };
+        }
+        Ok(true)
+    }
+
+    /// Add whichever of the two filters is missing, in one transaction. Needs administrator.
+    pub fn install(sid: PSID) -> Result<(), u32> {
+        let engine = Engine::open()?;
+        let r = unsafe { FwpmTransactionBegin0(engine.0, 0) };
+        if r != 0 {
+            return Err(r);
+        }
+        for (key, layer, name) in [
+            (FILTER_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V4, "InferenceBuddy model: no outbound connections (IPv4)"),
+            (FILTER_V6, FWPM_LAYER_ALE_AUTH_CONNECT_V6, "InferenceBuddy model: no outbound connections (IPv6)"),
+        ] {
+            let mut existing: *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let got = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut existing) };
+            if got == 0 {
+                unsafe { FwpmFreeMemory0((&mut existing as *mut *mut FWPM_FILTER0).cast()) };
+                continue;
+            }
+            let mut name_w = wide(name);
+            let mut cond = FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_ALE_PACKAGE_ID,
+                matchType: FWP_MATCH_EQUAL,
+                ..Default::default()
+            };
+            cond.conditionValue.r#type = FWP_SID;
+            cond.conditionValue.Anonymous.sid = sid.0.cast();
+            let mut filter = FWPM_FILTER0 {
+                filterKey: key,
+                flags: FWPM_FILTER_FLAG_PERSISTENT,
+                layerKey: layer,
+                numFilterConditions: 1,
+                filterCondition: &mut cond,
+                action: FWPM_ACTION0 { r#type: FWP_ACTION_BLOCK, ..Default::default() },
+                ..Default::default()
+            };
+            filter.displayData.name = PWSTR(name_w.as_mut_ptr());
+            // The weight stays empty: the engine picks one. A block in any sublayer wins
+            // over the loopback exemption's permit.
+            let r = unsafe { FwpmFilterAdd0(engine.0, &filter, None, None) };
+            if r != 0 {
+                unsafe { FwpmTransactionAbort0(engine.0) };
+                return Err(r);
+            }
+        }
+        let r = unsafe { FwpmTransactionCommit0(engine.0) };
+        if r != 0 { Err(r) } else { Ok(()) }
+    }
+}
+
+/// One-time, elevated setup: create the profile and allow loopback for it.
 pub fn setup() -> Result<String> {
     let sid = ensure_container()?;
     let name = sid_string(sid)?;
@@ -502,10 +631,14 @@ pub fn setup() -> Result<String> {
             ));
         }
     }
+    let filtered = wfp::install(sid);
     unsafe {
         let _ = LocalFree(Some(HLOCAL(list.cast())));
         let _ = FreeSid(sid);
     }
+    filtered.map_err(|r| {
+        anyhow::anyhow!("blocking the model's outbound connections failed ({r:#x}); run this as administrator")
+    })?;
     Ok(if already {
         format!("hosting setup is already in place (AppContainer {CONTAINER}, loopback allowed)")
     } else {
@@ -642,8 +775,11 @@ fn grant_one(path: &Path, sid: PSID, mask: u32, inherit: bool) -> Result<()> {
 /// OS working).
 fn harden_process(process: HANDLE) -> Result<()> {
     let owner = crate::fs_private::user_sid_string()?;
-    // D:P: protected DACL. Deny first, then the narrow allow, then SYSTEM.
-    let sddl = format!("D:P(D;;0x{DENIED:x};;;{owner})(A;;0x{ALLOWED:x};;;{owner})(A;;GA;;;SY)");
+    // D:P: protected DACL. Deny first, then the narrow allow, then SYSTEM. The owner of an
+    // object can always rewrite its DACL unless an OWNER RIGHTS entry says otherwise, which
+    // would let any program of this user simply grant itself memory access: `(A;;RC;;;OW)`
+    // limits the owner to reading the DACL.
+    let sddl = format!("D:P(D;;0x{DENIED:x};;;{owner})(A;;0x{ALLOWED:x};;;{owner})(A;;RC;;;OW)(A;;GA;;;SY)");
     let sddl_w = wide(&sddl);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -655,6 +791,12 @@ fn harden_process(process: HANDLE) -> Result<()> {
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
     r.map_err(|e| anyhow::anyhow!("setting the process DACL: {e}"))
+}
+
+/// Give ibd itself the same protection as the model: it handles every prompt and answer, and
+/// Linux keeps it non-dumpable. Best effort (a refusal is logged by the caller).
+pub fn harden_self() -> Result<()> {
+    harden_process(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
 }
 
 /// Read the model process's DACL back and check it really denies memory access.
@@ -699,7 +841,10 @@ fn dacl_is_hardened(process: HANDLE) -> bool {
         let _ = LocalFree(Some(HLOCAL(text.0.cast())));
         let owner = crate::fs_private::user_sid_string().unwrap_or_default();
         let deny = format!("D;;0x{DENIED:x};;;{owner}");
-        sddl.to_ascii_uppercase().contains(&deny.to_ascii_uppercase())
+        let sddl = sddl.to_ascii_uppercase();
+        // Both the denial and the owner-rights limit must be there, or the owner could just
+        // rewrite the DACL.
+        sddl.contains(&deny.to_ascii_uppercase()) && sddl.contains("(A;;RC;;;OW)")
     }
 }
 

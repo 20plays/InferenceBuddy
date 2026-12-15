@@ -191,11 +191,22 @@ Implement in `sandbox.rs` / `privacy.rs` (Windows branches), with small helpers:
 5. **Network.** AppContainer has no outbound network. Add a loopback exemption for the
    package (`NetworkIsolationSetAppContainerConfig` or `CheckNetIsolation LoopbackExempt`),
    which needs elevation once. The installer/app offers a clearly labelled one-time step;
-   without it the model's listener is unreachable and hosting stays off.
+   without it the model's listener is unreachable and hosting stays off. The exemption
+   alone also lets the model connect to anything listening on this machine, which Linux's
+   Landlock forbids. The same elevated setup therefore installs persistent Windows
+   Filtering Platform filters (IPv4 and IPv6, `ALE_AUTH_CONNECT`, matched on the
+   AppContainer's package SID) that block every connection the model starts; accepting
+   ibd's connection is another layer and stays open. The helper refuses to start the model
+   unless both filters exist. Not enforced: the model may *bind* other loopback ports (only
+   local programs could reach them).
 6. **Process DACL.** After creation, set a DACL on the model process that grants the owner
    only `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE` and denies
    `VM_READ`, `VM_WRITE`, `DUP_HANDLE`, `CREATE_THREAD`. Verify by reading it back and fail
-   `ptrace_restricted` if it doesn't match.
+   `ptrace_restricted` if it doesn't match. The DACL also carries an `OWNER RIGHTS`
+   entry limiting the owner to `READ_CONTROL`: without it the owner of a process object can
+   always rewrite its DACL and grant itself memory access. The checks look at the **model's**
+   pid, which the helper records (`.sandbox.pid`); the child `ibd` spawns is the helper.
+   ibd's own process gets the same DACL at startup (Linux's non-dumpable equivalent).
 7. **Core dumps/WER.** `SetErrorMode(SEM_NOGPFAULTERRORBOX)`; job limit
    `DIE_ON_UNHANDLED_EXCEPTION`; `WerAddExcludedApplication` for ibd; verify with a
    deliberately crashing child and `LocalDumps` set.
@@ -315,3 +326,15 @@ the policy is settled.
   loopback exemption and pagefile/hibernation changes the owner chooses).
 - No ARM64, winget, or MSI unless asked.
 - No UI redesign; only platform copy and capability states.
+
+## 9. Known gaps against Linux (state these in the app and `docs/privacy.md`)
+
+- The private run folder is on disk, not RAM. Anything the runtime writes there reaches the
+  disk until unload.
+- `no_swap` is machine-wide (no pagefile, no hibernation file), and a complete-memory crash
+  dump (`CrashDumpEnabled = 1`) or WER `LocalDumps` makes `managed` fail.
+- An administrator (SeDebugPrivilege) can bypass the process DACL, as root can on Linux.
+- The model can bind other loopback ports (see Phase 3, item 5).
+- Filter reading by a non-administrator, the loopback-listener behaviour of a capability-less
+  AppContainer, and the owner-rights entry are all **unverified on real Windows**. They are
+  the first things the acceptance test in section 4 must confirm.
