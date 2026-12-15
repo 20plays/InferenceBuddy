@@ -20,6 +20,7 @@ mod model;
 mod owner;
 mod presence;
 mod proto;
+mod recipe;
 mod privacy;
 mod router;
 mod runtime;
@@ -68,6 +69,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// List the ready-made model setups (recipes) and whether this machine can run each.
+    Recipes,
     /// Show friends: available now, history, schedule, reliability, token totals.
     Friends,
     /// Show token usage: friends on your machine, you on theirs.
@@ -195,6 +198,17 @@ async fn async_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
                 print_status(&v);
+            }
+        }
+        Cmd::Recipes => {
+            let specs = specs::get();
+            println!("This machine: {} GB RAM, GPU {} GB\n", specs.ram_gib.round(), specs.gpus.iter().filter_map(|g| g.vram_gib).fold(0.0, f64::max).round());
+            for r in recipe::all() {
+                let fit = match r.fits(&specs) {
+                    Ok(()) => "fits".to_string(),
+                    Err(why) => format!("doesn't fit: {why}"),
+                };
+                println!("{}  [{fit}]\n  {}\n  by {}, needs {} GB GPU, {} GB RAM, {} GB disk\n", r.name, r.summary, r.author, r.needs.vram_gib, r.needs.ram_gib, r.needs.disk_gib);
             }
         }
         Cmd::Friends => print_friends(&daemon(&home, "/ib/friends", None).await?),
