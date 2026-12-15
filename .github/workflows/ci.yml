@@ -38,8 +38,11 @@ jobs:
         if: failure()
         run: |
           sudo log show --last 10m --info --debug --style compact --predicate 'eventMessage CONTAINS "deny("' | grep -E "sandbox_probe|ibd" | head -40 || true
-          ls -la ~/Library/Logs/DiagnosticReports/ || true
-          for f in ~/Library/Logs/DiagnosticReports/sandbox_probe*.ips ~/Library/Logs/DiagnosticReports/ibd*.ips; do [ -f "$f" ] && { echo "== $f"; grep -oE '"asi".{0,1500}|dyld\[[0-9]+\][^"]{0,400}|Library missing[^"]{0,300}|"usedImages".{0,300}' "$f" | head -20; }; done || true
+          # Trace mode records every operation the probe performs; the output lists what the profile must allow.
+          P=$PWD/target/debug/examples/sandbox_probe
+          sandbox-exec -p '(version 1)(trace "/tmp/probe-trace.sb")' "$P" 18999 18998 /tmp & pid=$!
+          sleep 6; kill $pid || true
+          cat /tmp/probe-trace.sb | head -150 || true
 
   windows:
     runs-on: windows-latest
