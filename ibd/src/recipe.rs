@@ -231,7 +231,18 @@ fn fill(a: &str, dir: &Path, port: u16, cores: u32) -> String {
 
 /// All recipes built into this program.
 pub fn all() -> Vec<Recipe> {
-    EMBEDDED.iter().filter_map(|(_, t)| Recipe::parse(t).ok()).collect()
+    let mut out: Vec<Recipe> = EMBEDDED.iter().filter_map(|(_, t)| Recipe::parse(t).ok()).collect();
+    // For trying a recipe before it's contributed (and for tests): IBD_EXTRA_RECIPES=<folder>.
+    // Same checks as any other recipe.
+    if let Some(dir) = std::env::var_os("IBD_EXTRA_RECIPES").and_then(|d| std::fs::read_dir(d).ok()) {
+        for e in dir.flatten() {
+            if let Some(r) = std::fs::read_to_string(e.path()).ok().and_then(|t| Recipe::parse(&t).ok()) {
+                out.retain(|o| o.id != r.id);
+                out.push(r);
+            }
+        }
+    }
+    out
 }
 
 /// Physical cores (not hyper-threads).

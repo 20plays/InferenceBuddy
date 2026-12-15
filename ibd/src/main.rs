@@ -25,6 +25,7 @@ mod privacy;
 mod router;
 mod runtime;
 mod sandbox;
+mod shop;
 #[cfg(windows)]
 mod sandbox_win;
 mod snoop;
