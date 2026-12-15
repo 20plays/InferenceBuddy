@@ -110,15 +110,43 @@ Icon=inferencebuddy
 StartupWMClass=inferencebuddy
 Categories=Network;Utility;
 EOF
-    # The app manages the service: point a unit it wrote at this ibd, and restart a running
-    # one so it picks up this version.
+    # ibd starts with the desktop session, so "share when idle" works without anyone turning
+    # it on. It is the same unit the app writes (and can switch off in Settings).
     unit="$UNIT_DIR/ibd.service"
-    if [ -f "$unit" ] && head -n1 "$unit" | grep -q "^# Written by the InferenceBuddy app" && has_systemd; then
-        sed -i "s|^ExecStart=.*|ExecStart=$DIR/ibd run|" "$unit"
+    APP_MARK="# Written by the InferenceBuddy app."
+    if [ -f "$unit" ] && ! head -n1 "$unit" | grep -q "^$APP_MARK" && ! head -n1 "$unit" | grep -q "^$UNIT_MARK"; then
+        say "Leaving your own $unit as it is; point its ExecStart at $DIR/ibd run."
+    elif has_systemd; then
+        mkdir -p "$UNIT_DIR"
+        cat > "$unit" <<UNITEOF
+$APP_MARK
+[Unit]
+Description=InferenceBuddy (share idle AI compute with friends)
+PartOf=graphical-session.target
+After=graphical-session.target network-online.target
+
+[Service]
+ExecStart=$DIR/ibd run
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=60
+LimitCORE=0
+MemorySwapMax=0
+NoNewPrivileges=true
+
+[Install]
+WantedBy=graphical-session.target
+UNITEOF
         systemctl --user daemon-reload || true
-    fi
-    if has_systemd && systemctl --user is-active --quiet ibd.service; then
-        systemctl --user restart ibd.service || true
+        # Turn it on the first time only, so a choice made later in the app is kept.
+        if [ ! -e "$DIR/.autostart-set" ]; then
+            systemctl --user enable ibd.service >/dev/null 2>&1 || true
+            : > "$DIR/.autostart-set"
+        fi
+        if systemctl --user is-enabled --quiet ibd.service 2>/dev/null || systemctl --user is-active --quiet ibd.service; then
+            systemctl --user restart ibd.service || true
+        fi
     fi
     say ""
     say "InferenceBuddy $version is installed. Open it from your app menu (or run: $DIR/inferencebuddy)."
