@@ -19,33 +19,40 @@ use tracing::warn;
 
 const KEEP_DAYS: usize = 60;
 
-/// Total GPU power in watts across amdgpu cards, from hwmon. `IBD_FAKE_GPU_WATTS` overrides
-/// it (for testing without a real model).
+/// Total GPU power in watts across the machine's GPUs. `IBD_FAKE_GPU_WATTS` overrides it
+/// (for testing without a real model).
 pub fn gpu_watts() -> Option<f64> {
     if let Some(w) = std::env::var("IBD_FAKE_GPU_WATTS").ok().and_then(|v| v.parse().ok()) {
         return Some(w);
     }
-    let mut total = None;
-    // The same GPU shows up as card1, renderD128, ...: count each physical device once.
-    let mut seen = std::collections::HashSet::new();
-    for card in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
-        let Ok(dev) = std::fs::canonicalize(card.path().join("device")) else { continue };
-        if !seen.insert(dev.clone()) {
-            continue;
-        }
-        let Ok(hwmons) = std::fs::read_dir(dev.join("hwmon")) else { continue };
-        for h in hwmons.flatten() {
-            for f in ["power1_average", "power1_input"] {
-                if let Ok(v) = std::fs::read_to_string(h.path().join(f))
-                    && let Ok(uw) = v.trim().parse::<f64>()
-                {
-                    *total.get_or_insert(0.0) += uw / 1e6;
-                    break;
+    #[cfg(target_os = "linux")]
+    {
+        let mut total = None;
+        // The same GPU shows up as card1, renderD128, ...: count each physical device once.
+        let mut seen = std::collections::HashSet::new();
+        for card in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
+            let Ok(dev) = std::fs::canonicalize(card.path().join("device")) else { continue };
+            if !seen.insert(dev.clone()) {
+                continue;
+            }
+            let Ok(hwmons) = std::fs::read_dir(dev.join("hwmon")) else { continue };
+            for h in hwmons.flatten() {
+                for f in ["power1_average", "power1_input"] {
+                    if let Ok(v) = std::fs::read_to_string(h.path().join(f))
+                        && let Ok(uw) = v.trim().parse::<f64>()
+                    {
+                        *total.get_or_insert(0.0) += uw / 1e6;
+                        break;
+                    }
                 }
             }
         }
+        total
     }
-    total
+    #[cfg(windows)]
+    {
+        crate::platform_win::gpu_watts()
+    }
 }
 
 /// Average of a few samples, for the pre-load baseline.

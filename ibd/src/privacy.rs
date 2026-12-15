@@ -17,7 +17,7 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("managed", "ibd starts the model itself: its output is discarded and core dumps are off"),
     ("sandboxed", "the model can't create files or use the network (Landlock); it may only update the files listed"),
     ("no_swap", "prompts can't be swapped to disk"),
-    ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1)"),
+    ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1, or a per-process DACL on Windows)"),
     ("api_key", "other programs on the machine can't use the model's API"),
     ("no_debugger", "no debugger has attached to the model in the last 30 days"),
 ];
@@ -36,6 +36,9 @@ pub struct Posture {
     pub disk_swap: bool,
     /// kernel.yama.ptrace_scope (0 = any program of the owner can read others' memory).
     pub ptrace_scope: u8,
+    /// Windows: the model process has a DACL that denies memory-read handles.
+    #[serde(default)]
+    pub model_dacl: bool,
     /// The model's API needs a key that only ibd knows.
     pub api_key: bool,
     /// Files outside RAM the model may update (besides GPU shader caches). A folder is
@@ -55,7 +58,7 @@ impl Posture {
             "managed" => self.managed,
             "sandboxed" => self.sandbox.as_deref() == Some("full") && !self.writes.iter().any(|w| w.ends_with('/')),
             "no_swap" => !self.disk_swap || (self.model_swap_off && self.ibd_swap_off),
-            "ptrace_restricted" => self.ptrace_scope >= 1,
+            "ptrace_restricted" => self.ptrace_scope >= 1 || self.model_dacl,
             "api_key" => self.api_key,
             "no_debugger" => self.debugger_seen.is_empty(),
             _ => false,
@@ -79,6 +82,7 @@ impl Posture {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn ptrace_scope() -> u8 {
     std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .ok()
@@ -86,15 +90,31 @@ pub fn ptrace_scope() -> u8 {
         .unwrap_or(0)
 }
 
+/// Windows has no Yama. The equivalent is the per-process DACL set by the sandbox, so this
+/// reports 0 and `Posture::model_dacl` carries the result.
+#[cfg(windows)]
+pub fn ptrace_scope() -> u8 {
+    0
+}
+
 /// Is any swap device on a disk rather than zram?
+#[cfg(target_os = "linux")]
 pub fn disk_swap() -> bool {
     std::fs::read_to_string("/proc/swaps")
         .map(|s| s.lines().skip(1).any(|l| !l.starts_with("/dev/zram")))
         .unwrap_or(false)
 }
 
+/// Windows: conservative until the pagefile/hibernation check is wired in. A stock machine
+/// has both, so `no_swap` fails closed.
+#[cfg(windows)]
+pub fn disk_swap() -> bool {
+    !(crate::platform_win::pagefile_off() && crate::platform_win::hibernation_off())
+}
+
 /// Processes in the process group `pgid` that have a tracer (debugger, strace) attached:
 /// (pid, tracer pid).
+#[cfg(target_os = "linux")]
 pub fn traced_in_group(pgid: i32) -> Vec<(i32, i32)> {
     let mut found = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else { return found };
@@ -119,6 +139,12 @@ pub fn traced_in_group(pgid: i32) -> Vec<(i32, i32)> {
         }
     }
     found
+}
+
+/// Windows: (model pid, debugger/handle holder pid) for the model process.
+#[cfg(windows)]
+pub fn traced_in_group(pgid: i32) -> Vec<(i32, i32)> {
+    crate::platform_win::traced_processes(pgid as u32)
 }
 
 /// Times a debugger was seen attached to the model, kept for 30 days in privacy.json.

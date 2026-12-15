@@ -61,7 +61,30 @@ struct Receipt {
 }
 
 pub fn target() -> String {
-    format!("{}-linux", std::env::consts::ARCH)
+    #[cfg(windows)]
+    let os = "windows";
+    #[cfg(not(windows))]
+    let os = "linux";
+    format!("{}-{os}", std::env::consts::ARCH)
+}
+
+/// Is this receipt entry ibd itself (the program that must be swapped last)?
+fn is_ibd(name: &str) -> bool {
+    name == "ibd" || name == "ibd.exe"
+}
+
+/// Windows updates move the running program aside as `<name>.previous`, because a running
+/// `.exe` can be renamed but not overwritten. Delete ibd's own old copy once the new one is
+/// running; the app keeps its `.previous` as the "restart to finish updating" signal.
+pub fn clean_previous() {
+    #[cfg(windows)]
+    if let Ok(exe) = crate::sandbox::own_exe()
+        && let (Some(dir), Some(name)) = (exe.parent(), exe.file_name())
+    {
+        let mut old = name.to_os_string();
+        old.push(".previous");
+        let _ = std::fs::remove_file(dir.join(old));
+    }
 }
 
 /// "0.2.0" < "0.10.0"; "0.2.0-rc1" < "0.2.0".
@@ -252,7 +275,7 @@ impl Updater {
         let m = self.latest.lock().unwrap().clone().context("no release")?;
         let files = m.files.get(&target()).with_context(|| format!("release {} has no build for {}", m.version, target()))?;
         let names: Vec<&String> = receipt.files.iter().filter(|f| files.contains_key(*f)).collect();
-        ensure!(names.iter().any(|n| *n == "ibd"), "release {} has no ibd for {}", m.version, target());
+        ensure!(names.iter().any(|n| is_ibd(n)), "release {} has no ibd for {}", m.version, target());
 
         // Download and check everything before touching what runs now.
         self.set_state("downloading");
@@ -278,13 +301,27 @@ impl Updater {
         }
 
         // Swap: the app first, ibd last; keep the old ones as *.previous.
-        staged.sort_by_key(|(n, _)| n == "ibd");
+        staged.sort_by_key(|(n, _)| is_ibd(n));
         for (name, tmp) in &staged {
             let live = dir.join(name);
             let prev = dir.join(format!("{name}.previous"));
             let _ = std::fs::remove_file(&prev);
-            let _ = std::fs::hard_link(&live, &prev);
-            std::fs::rename(tmp, &live).with_context(|| format!("replacing {}", live.display()))?;
+            #[cfg(unix)]
+            {
+                // The running program keeps its inode; the old file stays runnable.
+                let _ = std::fs::hard_link(&live, &prev);
+                std::fs::rename(tmp, &live).with_context(|| format!("replacing {}", live.display()))?;
+            }
+            #[cfg(windows)]
+            {
+                // A running .exe can't be overwritten, but it can be renamed out of the way.
+                std::fs::rename(&live, &prev).with_context(|| format!("moving {}", live.display()))?;
+                if let Err(e) = std::fs::rename(tmp, &live) {
+                    // Put the old one back, so the next start still works.
+                    let _ = std::fs::rename(&prev, &live);
+                    return Err(e).with_context(|| format!("replacing {}", live.display()));
+                }
+            }
         }
         receipt.version = m.version.clone();
         let _ = std::fs::write(dir.join(RECEIPT), serde_json::to_vec_pretty(&receipt)?);
@@ -371,8 +408,7 @@ async fn download(url: &str, sha256: &str, to: &Path) -> Result<()> {
         let _ = std::fs::remove_file(to);
         bail!("the download doesn't match the release (sha256 differs)");
     }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+    crate::fs_private::set_executable(to)?;
     Ok(())
 }
 

@@ -12,7 +12,8 @@ pub struct Api {
     agent: ureq::Agent,
 }
 
-/// Where ibd keeps its files: --home, $IBD_HOME, or ~/.local/share/inferencebuddy
+/// Where ibd keeps its files: --home, $IBD_HOME, or the user's local data folder
+/// (~/.local/share/inferencebuddy on Linux, %LOCALAPPDATA%\inferencebuddy on Windows).
 /// (the same rule as ibd). The bool says whether it's the default.
 pub fn home() -> (PathBuf, bool) {
     let mut args = std::env::args().skip(1);
@@ -27,6 +28,10 @@ pub fn home() -> (PathBuf, bool) {
     }
     match std::env::var_os("IBD_HOME") {
         Some(h) => (h.into(), false),
+        // Per-user local data, never Roaming AppData: the identity key must not roam.
+        #[cfg(windows)]
+        None => (dirs::data_local_dir().unwrap_or_else(|| "C:\\".into()).join("inferencebuddy"), true),
+        #[cfg(not(windows))]
         None => (dirs::data_dir().unwrap_or_else(|| "/tmp".into()).join("inferencebuddy"), true),
     }
 }

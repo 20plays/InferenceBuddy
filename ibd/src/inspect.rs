@@ -47,10 +47,13 @@ fn known(name: &str) -> Option<(&'static str, &'static str, Vec<HttpHook>)> {
 /// architecture) and the speed settings `calibrate` found. A model that runs in the
 /// sandbox reads and updates those same files, so it and a copy started by hand share them.
 pub fn strata_cache_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))?;
+    #[cfg(windows)]
+    let base = dirs::cache_dir()?;
     Some(base.join("rusting_strata"))
 }
 
@@ -61,9 +64,22 @@ pub fn is_strata(engine: &str) -> bool {
 
 /// Folders the sandbox allows anyway, or that must never be offered.
 fn skip_dir(d: &Path, home: &Path) -> bool {
+    #[cfg(target_os = "linux")]
     const SYSTEM: &[&str] = &["/usr", "/etc", "/opt", "/sys", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev"];
+    #[cfg(windows)]
+    const SYSTEM: &[&str] = &[
+        r"C:\Windows",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        r"C:\ProgramData",
+    ];
     if SYSTEM.iter().any(|s| d.starts_with(s)) {
         return true;
+    }
+    if let Some(windir) = std::env::var_os("SystemRoot") {
+        if d.starts_with(std::path::Path::new(&windir)) {
+            return true;
+        }
     }
     // Never the whole home folder (or above it), nor folders that hold secrets, ours included.
     if home.starts_with(d) {
@@ -331,9 +347,15 @@ fn read_script(p: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
 }
 
 fn resolve_program(p: &str) -> Option<PathBuf> {
@@ -355,7 +377,7 @@ fn tilde(p: &Path, home: &Path) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

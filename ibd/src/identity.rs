@@ -1,6 +1,6 @@
 //! This machine's identity: an Ed25519 key. The public half is the iroh endpoint id.
 
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{fs, io::Write, path::Path};
 
 use anyhow::{Context, Result, bail};
 use iroh::SecretKey;
@@ -16,11 +16,7 @@ pub fn load_or_create(home: &Path) -> Result<SecretKey> {
         return Ok(SecretKey::from_bytes(&arr));
     }
     let key = SecretKey::generate();
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
+    let mut f = crate::fs_private::create_file(&path)
         .with_context(|| format!("create {}", path.display()))?;
     writeln!(f, "{}", hex::encode(key.to_bytes()))?;
     Ok(key)
@@ -39,7 +35,7 @@ pub fn person_key(home: &Path) -> Option<SecretKey> {
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let _ = fs::remove_file(&tmp);
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::fs_private::create_file(&tmp)?;
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
     fs::rename(&tmp, path)?;

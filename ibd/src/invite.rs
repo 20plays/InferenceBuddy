@@ -109,11 +109,11 @@ fn load(home: &Path) -> Vec<Pending> {
 }
 
 fn save(home: &Path, v: &[Pending]) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
     let p = path(home);
     let tmp = p.with_extension("json.tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = crate::fs_private::create_file(&tmp)?;
     f.write_all(&serde_json::to_vec_pretty(v)?)?;
     f.sync_all()?;
     std::fs::rename(&tmp, &p)?;

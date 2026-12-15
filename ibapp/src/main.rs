@@ -205,8 +205,30 @@ fn set_editor(w: &AppWindow, f: &editor::Form) {
 }
 
 /// This app's program on disk was replaced (by an update) since it started.
+#[cfg(target_os = "linux")]
 fn app_replaced() -> bool {
     std::fs::read_link("/proc/self/exe").is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+}
+
+/// Windows replaces a running program by renaming it to `.previous` and putting the new one
+/// at the same path (a running `.exe` can be renamed, not overwritten).
+#[cfg(windows)]
+fn app_replaced() -> bool {
+    std::env::current_exe().is_ok_and(|p| p.with_extension("exe.previous").exists())
+}
+
+/// The program to start for a restart: on Linux the path `/proc/self/exe` points at, without
+/// the " (deleted)" suffix the update leaves behind.
+fn own_exe() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let p = std::fs::read_link("/proc/self/exe")?;
+        Ok(PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")))
+    }
+    #[cfg(windows)]
+    {
+        std::env::current_exe()
+    }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -1153,7 +1175,7 @@ impl Worker {
             }
             Cmd::RestartApp => {
                 // The program on disk is the new one: start it, then leave.
-                let exe = std::fs::read_link("/proc/self/exe").map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")));
+                let exe = own_exe();
                 match exe.map(|p| std::process::Command::new(p).args(std::env::args_os().skip(1)).spawn()) {
                     Ok(Ok(_)) => std::process::exit(0),
                     Ok(Err(e)) => self.toast(format!("Couldn't restart the app: {e}"), 4),

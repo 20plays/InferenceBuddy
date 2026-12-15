@@ -411,12 +411,7 @@ impl Controller {
                                 self.runtime.stop().await;
                                 let why = missing.join(", ");
                                 warn!(missing = %why, "not sharing: this machine doesn't pass every privacy check");
-                                let hint = if missing.contains(&"no_swap") && !crate::sandbox::swap_scope_works() {
-                                    // Typical on a server started outside a login session.
-                                    " (needs a systemd user session: run ibd as a user service and `loginctl enable-linger`)"
-                                } else {
-                                    ""
-                                };
+                                let hint = if missing.contains(&"no_swap") { crate::sandbox::swap_hint() } else { "" };
                                 self.shared.set_status(format!("not sharing: lacks {why}{hint}"));
                                 self.shared.stay_off.store(true, Ordering::SeqCst);
                                 continue;
