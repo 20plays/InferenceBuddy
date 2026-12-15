@@ -52,6 +52,8 @@ pub struct ClientState {
     pub token: String,
     /// The settings ibd started with (some only apply at a restart).
     pub started: Arc<crate::config::Settings>,
+    /// Serves this machine's own model to its local API (None when it isn't shared).
+    pub local: Option<crate::owner::Handler>,
     /// "Share now": share as if the owner were away, until turned off.
     pub share_now: Arc<tokio::sync::watch::Sender<bool>>,
     /// The shared model's profile as ibd started with it, to notice edits to it.
@@ -1137,6 +1139,14 @@ async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task:
 /// GET /v1/models: every model some friend can serve right now.
 async fn models(State(s): State<ClientState>) -> Response {
     let mut data: Vec<serde_json::Value> = Vec::new();
+    // This machine's own model first.
+    if local_ready(&s) {
+        for m in s.owner.info_for_own().models {
+            if !data.iter().any(|d| d["id"] == m) {
+                data.push(serde_json::json!({"id": m, "object": "model", "owned_by": "you (this machine)"}));
+            }
+        }
+    }
     for (friend, _, info) in available_now(&s).into_iter().filter(|(p, _, i)| privacy_missing(&s, p, i).is_empty()) {
         for m in info.models {
             if !data.iter().any(|d| d["id"] == m) {
@@ -1242,8 +1252,41 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     let body = scrub(body);
     let model = if method == Method::POST { requested_model(&body) } else { None };
 
+    // This machine's own model, when it's loaded (or would load for us) and has the model.
+    if local_ready(&s)
+        && let Some(h) = s.local.clone()
+        && model.as_ref().is_none_or(|m| s.owner.info_for_own().models.iter().any(|x| x == m))
+    {
+        let head = ReqHead { method: method.to_string(), path: path.clone(), content_type: content_type.clone() };
+        let me = s.friends.me();
+        let who = Peer { name: "you".into(), key: me.person.clone(), device: crate::identity::hostname(), own: true };
+        let (mut ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (b, w) = (body.to_vec(), who.clone());
+        tokio::spawn(async move {
+            if let Err(e) = h.serve_model(w, head, b, theirs).await {
+                warn!("local request: {e:#}");
+            }
+        });
+        match proto::read_head::<_, RespHead>(&mut ours).await {
+            Ok(rh) if rh.ib_error.as_deref() == Some("not_available") => {} // try other machines
+            Ok(rh) if rh.ib_error.is_some() => {
+                let reason = rh.ib_error.unwrap_or_default();
+                let status = StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return (status, Json(serde_json::json!({"error": {"message": cut_message_local(&reason), "type": "inferencebuddy", "code": reason}})))
+                    .into_response();
+            }
+            Ok(rh) => return stream_reply(&s, "you (this machine)", &who.key, rh, ours, body.len()),
+            Err(e) => warn!("local request: {e:#}"),
+        }
+    }
+
     if s.friends.snapshot().is_empty() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "no friends added yet (ibd invite <name>)");
+        let msg = match &model {
+            Some(m) if s.local.is_some() => format!("this machine doesn't serve model \"{m}\" right now, and you have no friends added yet (see GET /v1/models)"),
+            _ if s.local.is_some() => "this machine's model isn't loaded, and you have no friends added yet".to_string(),
+            _ => "no friends added yet: invite a friend or join a group in the app".to_string(),
+        };
+        return err(StatusCode::SERVICE_UNAVAILABLE, &msg);
     }
     let available = available_now(&s);
     let serving_model: Vec<_> = available
@@ -1297,31 +1340,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
                 return (status, Json(serde_json::json!({"error": {"message": msg, "type": "inferencebuddy", "code": reason}})))
                     .into_response();
             }
-            Ok((rh, recv)) => {
-                info!(friend = %friend.name, status = rh.status, "forwarding response");
-                let mut resp = Response::builder()
-                    .status(StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY))
-                    .header("x-inferencebuddy-friend", &friend.name);
-                // Count our own usage as the response streams to the caller. The guard
-                // records it when the stream ends, including if the caller hangs up.
-                let guard = UsageGuard {
-                    counter: Some(crate::usage::Counter::new(rh.content_type.as_deref(), body.len())),
-                    owner: s.owner.clone(),
-                    key: friend.key.clone(),
-                };
-                if let Some(ct) = rh.content_type {
-                    resp = resp.header(header::CONTENT_TYPE, ct);
-                }
-                let counted = ReaderStream::new(recv).scan(guard, |g, chunk| {
-                    if let (Ok(bytes), Some(c)) = (&chunk, g.counter.as_mut()) {
-                        c.feed(bytes);
-                    }
-                    std::future::ready(Some(chunk))
-                });
-                return resp
-                    .body(Body::from_stream(counted))
-                    .unwrap_or_else(|_| err(StatusCode::BAD_GATEWAY, "bad response"));
-            }
+            Ok((rh, recv)) => return stream_reply(&s, &friend.name, &friend.key, rh, recv, body.len()),
             Err(e) => {
                 warn!(friend = %friend.name, "unreachable: {e:#}");
                 s.conns.lock().await.remove(id);
@@ -1334,6 +1353,46 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         return err(StatusCode::TOO_MANY_REQUESTS, &msg);
     }
     err(StatusCode::SERVICE_UNAVAILABLE, "no friend's machine is available right now")
+}
+
+/// This machine shares a model that is loaded, or would load for our own request.
+fn local_ready(s: &ClientState) -> bool {
+    s.local.is_some() && (s.owner.available() || s.owner.loads_on_request(true))
+}
+
+fn cut_message_local(reason: &str) -> &'static str {
+    match reason {
+        "session_limit" => "the session time limit was reached",
+        "owner_returned" => "sharing stopped (you came back), so the request ended",
+        "runtime_error" => "the model on this machine failed",
+        "path_not_allowed" => "that API path isn't shared",
+        _ => "this machine's model refused the request",
+    }
+}
+
+/// A reply streaming to the caller, counting our usage as it goes.
+fn stream_reply<R: tokio::io::AsyncRead + Send + 'static>(s: &ClientState, from: &str, key: &str, rh: RespHead, recv: R, req_len: usize) -> Response {
+    info!(friend = %from, status = rh.status, "forwarding response");
+    let mut resp = Response::builder()
+        .status(StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY))
+        .header("x-inferencebuddy-friend", from);
+    // Count our own usage as the response streams to the caller. The guard records it
+    // when the stream ends, including if the caller hangs up.
+    let guard = UsageGuard {
+        counter: Some(crate::usage::Counter::new(rh.content_type.as_deref(), req_len)),
+        owner: s.owner.clone(),
+        key: key.to_string(),
+    };
+    if let Some(ct) = rh.content_type {
+        resp = resp.header(header::CONTENT_TYPE, ct);
+    }
+    let counted = ReaderStream::new(recv).scan(guard, |g, chunk| {
+        if let (Ok(bytes), Some(c)) = (&chunk, g.counter.as_mut()) {
+            c.feed(bytes);
+        }
+        std::future::ready(Some(chunk))
+    });
+    resp.body(Body::from_stream(counted)).unwrap_or_else(|_| err(StatusCode::BAD_GATEWAY, "bad response"))
 }
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(6);

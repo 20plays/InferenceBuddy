@@ -437,20 +437,18 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         shared.set_status("not sharing");
     }
     // Every daemon accepts friends: to receive their presence, and to serve them if sharing.
-    let router = router
-        .accept(
-            proto::ALPN,
-            owner::Handler {
-                shared: shared.clone(),
-                friends: friends.clone(),
-                runtime: handler_runtime,
-                session_max: Duration::from_secs(cfg.owner.session_max_s),
-                load_wait,
-                presence: presence.clone(),
-                backoff: backoff.clone(),
-            },
-        )
-        .spawn();
+    let handler = owner::Handler {
+        shared: shared.clone(),
+        friends: friends.clone(),
+        runtime: handler_runtime,
+        session_max: Duration::from_secs(cfg.owner.session_max_s),
+        load_wait,
+        presence: presence.clone(),
+        backoff: backoff.clone(),
+    };
+    // This machine's own model, for its local API too.
+    let local = handler.runtime.is_some().then(|| handler.clone());
+    let router = router.accept(proto::ALPN, handler).spawn();
 
     let state = client::ClientState {
         endpoint: endpoint.clone(),
@@ -470,6 +468,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         model_test: Default::default(),
         idle_test: idle_test_tx.map(Arc::new),
         share_now: share_now.clone(),
+        local,
     };
     client::spawn_presence(state.clone());
     let goodbye = state.clone();

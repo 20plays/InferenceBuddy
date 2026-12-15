@@ -657,10 +657,39 @@ impl Drop for InflightGuard {
     }
 }
 
-async fn reply(send: &mut SendStream, status: u16, err: &str) -> anyhow::Result<()> {
+/// Where a reply goes: a friend's stream, or this machine's own local API.
+pub trait Out: tokio::io::AsyncWrite + Unpin + Send {
+    /// The reply is complete.
+    fn done(&mut self) -> anyhow::Result<()>;
+    /// The reply was cut off.
+    fn cut(&mut self) -> anyhow::Result<()>;
+}
+
+impl Out for SendStream {
+    fn done(&mut self) -> anyhow::Result<()> {
+        self.finish()?;
+        Ok(())
+    }
+    fn cut(&mut self) -> anyhow::Result<()> {
+        self.reset(1u32.into())?;
+        Ok(())
+    }
+}
+
+/// The local API reads the other end; closing it (on drop) ends the reply.
+impl Out for tokio::io::DuplexStream {
+    fn done(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn cut(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+async fn reply<W: Out>(send: &mut W, status: u16, err: &str) -> anyhow::Result<()> {
     let head = RespHead { status, content_type: None, ib_error: Some(err.into()) };
     proto::write_head(send, &head).await?;
-    send.finish()?;
+    send.done()?;
     Ok(())
 }
 
@@ -669,7 +698,7 @@ impl Handler {
         // Checked again here: the friend may have been removed since connecting.
         let Some(who) = self.friends.peer(&peer) else { return Ok(()) };
         let head: ReqHead = proto::read_head(&mut recv).await?;
-        let mut body = recv.read_to_end(proto::MAX_BODY).await?;
+        let body = recv.read_to_end(proto::MAX_BODY).await?;
         self.backoff.lock().unwrap().remove(&peer);
         if head.path == proto::PRESENCE_PATH
             && let Ok(info) = serde_json::from_slice::<proto::Info>(&body) {
@@ -689,6 +718,12 @@ impl Handler {
             send.finish()?;
             return Ok(());
         }
+        self.serve_model(who, head, body, send).await
+    }
+
+    /// A model request from `who` (a friend, one of our machines, or this machine itself).
+    pub async fn serve_model<W: Out>(&self, who: crate::friends::Peer, head: ReqHead, mut body: Vec<u8>, mut send: W) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
         if !proto::path_allowed(&head.path) {
             return reply(&mut send, 403, "path_not_allowed").await;
         }
@@ -806,15 +841,15 @@ impl Handler {
         self.shared.ledger.add_served(&who.key, tokens, wh, timing);
         self.shared.changes.send_modify(|v| *v += 1);
         match outcome {
-            None => send.finish()?,
+            None => send.done()?,
             Some("requester_gone") => {}
             Some(reason) if is_sse => {
                 // Tell the requester why the stream ended, in a form OpenAI clients surface.
                 let msg = serde_json::json!({"error": {"message": cut_message(reason), "type": "inferencebuddy", "code": reason}});
                 send.write_all(format!("data: {msg}\n\n").as_bytes()).await?;
-                send.finish()?;
+                send.done()?;
             }
-            Some(_) => send.reset(1u32.into())?,
+            Some(_) => send.cut()?,
         }
         let outcome = outcome.unwrap_or("done");
         info!(
