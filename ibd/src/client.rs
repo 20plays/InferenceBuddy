@@ -103,10 +103,33 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .fallback(forward)
         .layer(axum::middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let listener = listen_on(listen).await?;
     info!("OpenAI-compatible endpoint on http://{listen}/v1");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
+}
+
+/// Bind the local API. On Windows a restart starts the replacement before the old process has
+/// exited, so give the port a few seconds to be released.
+async fn listen_on(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::net::TcpListener::bind(addr).await
+    }
+    #[cfg(windows)]
+    {
+        let mut last = None;
+        for _ in 0..40 {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => return Ok(l),
+                Err(e) => {
+                    last = Some(e);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+        Err(last.expect("at least one attempt"))
+    }
 }
 
 /// The /ib/ control routes are for the app and the CLI of this machine's user only: the

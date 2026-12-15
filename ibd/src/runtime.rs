@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(target_os = "linux")]
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -126,6 +127,8 @@ pub struct Runtime {
     /// Strata's learned state, copied back when the model has stopped.
     strata: Option<crate::strata::Sync>,
     cache_home: Option<PathBuf>,
+    /// Windows: where the sandbox helper records the model's pid.
+    pid_file: Option<PathBuf>,
     pub privacy: RunPrivacy,
 }
 
@@ -136,7 +139,7 @@ impl Runtime {
             http: reqwest::Client::new(),
             key: Arc::new(RwLock::new(None)),
         };
-        Self { key, profile, link, child: None, private: None, strata: None, cache_home: None, privacy: RunPrivacy::default() }
+        Self { key, profile, link, child: None, private: None, strata: None, cache_home: None, pid_file: None, privacy: RunPrivacy::default() }
     }
 
     pub fn link(&self) -> Link {
@@ -146,6 +149,20 @@ impl Runtime {
     /// The process group of the running runtime (its pid).
     pub fn pgid(&self) -> Option<i32> {
         self.child.as_ref().and_then(|c| c.id()).map(|p| p as i32)
+    }
+
+    /// The pid the privacy checks must look at: the model itself. On Linux the child ibd
+    /// spawned execs into the model (its pid is the process group); on Windows it is a helper
+    /// that starts the model as its own process, which the helper records.
+    pub fn model_pid(&self) -> Option<i32> {
+        #[cfg(windows)]
+        {
+            self.child.as_ref()?;
+            let text = std::fs::read_to_string(self.pid_file.as_ref()?).ok()?;
+            text.trim().parse().ok()
+        }
+        #[cfg(not(windows))]
+        self.pgid()
     }
 
     async fn probe(&self) -> bool {
@@ -272,6 +289,7 @@ impl Runtime {
                 }
             };
             status_file = Some(spec.status_file.clone());
+            self.pid_file = Some(crate::sandbox::pid_file(&spec.status_file));
             privacy.writes = spec.write.iter().skip(1).map(|p| shown_path(p)).collect();
             if self.strata.is_some()
                 && let Some(d) = crate::inspect::strata_cache_dir()
@@ -293,10 +311,24 @@ impl Runtime {
             // Runtime output is discarded: it could contain request text.
             .stdout(Stdio::null())
             .stderr(debug_stderr())
-            .process_group(0)
             .kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            // No console window, and its own group so a Ctrl-Break can stop the tree.
+            cmd.creation_flags(0x0800_0000 | 0x0000_0200);
+        }
         if let Some(private) = &self.private {
             cmd.env("TMPDIR", private);
+            #[cfg(windows)]
+            {
+                cmd.env("TEMP", private)
+                    .env("TMP", private)
+                    // CUDA compiles kernels on first use; keep that cache in the folder
+                    // the container may write, instead of the owner's profile.
+                    .env("CUDA_CACHE_PATH", private.join("cuda"));
+            }
             if let Some(cache) = &self.cache_home {
                 cmd.env("XDG_CACHE_HOME", cache);
             }
@@ -308,8 +340,8 @@ impl Runtime {
             privacy.api_key = true;
         }
         // No core dumps from the process that holds prompts. (PR_SET_DUMPABLE resets on
-        // exec, but RLIMIT_CORE is inherited.)
-        // SAFETY: setrlimit is async-signal-safe and touches no shared state.
+        // exec, but RLIMIT_CORE is inherited.) Windows uses the job object instead.
+        #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(|| {
                 nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)
@@ -338,6 +370,7 @@ impl Runtime {
                 self.cleanup();
                 // Shells exit 126 when they may not run a program and 127 when it isn't there;
                 // in the sandbox, 126 nearly always means a program outside the allowed folders.
+                #[cfg(target_os = "linux")]
                 let hint = match status.code() {
                     Some(126) if self.profile.sandbox => {
                         " (it wasn't allowed to run a program: locked down, the model may only run programs from its \
@@ -348,7 +381,18 @@ impl Runtime {
                     Some(127) => " (a program it runs wasn't found: check the paths in the command or script)",
                     _ => "",
                 };
-                bail!("runtime exited during startup: {status}{hint}");
+                #[cfg(not(target_os = "linux"))]
+                let hint = "";
+                // The sandbox helper records why it couldn't apply the sandbox; that reason
+                // is the useful part of the message.
+                let reason = status_file
+                    .as_ref()
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "full")
+                    .map(|s| format!("\n{s}"))
+                    .unwrap_or_default();
+                bail!("runtime exited during startup: {status}{hint}{reason}");
             }
             if self.probe().await {
                 break;
@@ -364,7 +408,7 @@ impl Runtime {
         }
         privacy.swap_off = self.pgid().is_some_and(|p| crate::sandbox::swap_off_for(p as u32));
         if self.profile.sandbox && privacy.sandbox.as_deref() != Some("full") {
-            warn!(landlock = ?privacy.sandbox, "the model's sandbox is not fully enforced on this kernel");
+            warn!(sandbox = ?privacy.sandbox, "the model's sandbox is not fully enforced");
         }
         // The key only protects the model if the server checks it: ask without it.
         if privacy.api_key {
@@ -407,21 +451,31 @@ impl Runtime {
     pub async fn stop(&mut self) {
         let Some(mut child) = self.child.take() else { return self.cleanup() };
         let Some(pid) = child.id() else { return self.cleanup() };
+        #[cfg(target_os = "linux")]
         let pgid = Pid::from_raw(pid as i32);
+        #[cfg(target_os = "linux")]
         let _ = killpg(pgid, Signal::SIGTERM);
+        #[cfg(windows)]
+        stop_tree(pid, false);
         // Strata saves what it learned while stopping: don't cut that short.
         let stop_s = if self.strata.is_some() { self.profile.stop_timeout_s.max(40) } else { self.profile.stop_timeout_s };
         let timeout = Duration::from_secs(stop_s);
         match tokio::time::timeout(timeout, child.wait()).await {
             Ok(_) => info!(runtime = %self.key, "runtime stopped"),
             Err(_) => {
-                warn!(runtime = %self.key, "runtime ignored SIGTERM, killing");
+                warn!(runtime = %self.key, "runtime ignored the stop request, killing");
+                #[cfg(target_os = "linux")]
                 let _ = killpg(pgid, Signal::SIGKILL);
+                #[cfg(windows)]
+                stop_tree(pid, true);
                 let _ = child.wait().await;
             }
         }
         // Children that left the group or outlived the leader.
+        #[cfg(target_os = "linux")]
         let _ = killpg(pgid, Signal::SIGKILL);
+        #[cfg(windows)]
+        stop_tree(pid, true);
         self.cleanup();
     }
 
@@ -461,14 +515,14 @@ impl Runtime {
             }
             write.push(path);
         }
-        Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".landlock") })
+        Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".sandbox") })
     }
 }
 
 /// A path as friends see it: home shown as ~, folders with a trailing '/'.
 fn shown_path(p: &Path) -> String {
     let mut s = p.display().to_string();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    if let Some(home) = dirs::home_dir()
         && let Ok(rest) = p.strip_prefix(&home)
     {
         s = format!("~/{}", rest.display());
@@ -480,6 +534,7 @@ fn shown_path(p: &Path) -> String {
 }
 
 /// Is a process with this name (as in /proc/<pid>/comm) running?
+#[cfg(target_os = "linux")]
 fn process_running(name: &str) -> bool {
     let Ok(dir) = std::fs::read_dir("/proc") else { return false };
     dir.flatten().any(|e| {
@@ -487,7 +542,41 @@ fn process_running(name: &str) -> bool {
     })
 }
 
-/// Free VRAM on the amdgpu card with the most free memory, if readable.
+/// Is a process with this name (with or without `.exe`) running?
+#[cfg(windows)]
+fn process_running(name: &str) -> bool {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    let wanted = name.trim_end_matches(".exe").to_ascii_lowercase();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let exe = String::from_utf16_lossy(&entry.szExeFile);
+                let exe = exe.trim_end_matches('\0').trim_end_matches(".exe").to_ascii_lowercase();
+                if exe == wanted {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// Free VRAM on the card with the most free memory, if readable.
+#[cfg(target_os = "linux")]
 fn vram_free_mib() -> Option<u64> {
     let mut best = None;
     for e in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
@@ -499,6 +588,23 @@ fn vram_free_mib() -> Option<u64> {
         }
     }
     best
+}
+
+/// Free VRAM via DXGI (implemented with the Windows hardware backend).
+#[cfg(windows)]
+fn vram_free_mib() -> Option<u64> {
+    crate::platform_win::vram_free_mib()
+}
+
+/// Stop a Windows process tree. `force` uses TerminateProcess; otherwise ask nicely first.
+#[cfg(windows)]
+fn stop_tree(pid: u32, force: bool) {
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T"]);
+    if force {
+        cmd.arg("/F");
+    }
+    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
 /// Debug builds only: IBD_DEBUG_RUNTIME_STDERR=<file> keeps the runtime's stderr there.

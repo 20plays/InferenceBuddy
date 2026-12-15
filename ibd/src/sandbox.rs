@@ -1,56 +1,31 @@
 //! Locking down the model process.
 //!
-//! The runtime is started as `[systemd-run --user --scope -p MemorySwapMax=0 --] ibd
-//! __sandbox-exec SPEC -- <start command>`. The scope keeps the model's memory (which
-//! holds prompts and the KV cache) out of swap. `__sandbox-exec` turns off core dumps,
-//! applies a Landlock ruleset and then execs the real command, so the whole runtime
-//! process tree:
+//! Linux starts the runtime through `ibd __sandbox-exec`: a Landlock ruleset and a cgroup
+//! scope keep the model's memory (prompts and KV cache) out of swap and its filesystem and
+//! network access inside a small allow-list. Windows has no Landlock; the Windows backend
+//! (added in stages) uses an AppContainer token, a job object and an owner-only DACL. If
+//! the full Windows sandbox can't be applied, the posture says so and the machine doesn't
+//! share.
 //!
-//! - can't write anywhere except a private folder in RAM that is deleted at unload, the
-//!   GPU driver's shader caches (compiled GPU programs, no prompt data; without them every
-//!   load recompiles mid-answer and runs slower) and paths the owner listed (such as a
-//!   runtime's expert-usage profile), so no logs, saved chats, prompt caches or crash
-//!   dumps reach the disk;
-//! - can't open network connections or send UDP: it may only listen on its own port;
-//! - can't connect to other programs' unix sockets or signal processes outside it.
-//!
-//! Landlock is used instead of a namespace sandbox (bubblewrap) on purpose: a process in
-//! a user namespace can have its memory read by any of the owner's programs, while a
-//! normal child process is covered by Yama's ptrace restriction.
+//! `Spec` is the shared description of a run on both platforms.
 
 use std::{
     ffi::OsString,
-    os::unix::process::CommandExt,
-    path::{Path, PathBuf},
-    sync::OnceLock,
+    path::PathBuf,
 };
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-use landlock::{
-    ABI, Access, AccessFs, AccessNet, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
-    RulesetCreatedAttr, RulesetStatus, Scope,
-};
+use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
 pub const EXEC_ARG: &str = "__sandbox-exec";
 
-/// System folders the runtime may read (and execute from).
-const SYSTEM_READ: &[&str] =
-    &["/usr", "/etc", "/opt", "/sys", "/bin", "/sbin", "/lib", "/lib64", "/run/opengl-driver"];
-
-/// GPU driver shader caches, relative to the cache folder (~/.cache).
+/// GPU driver shader caches, relative to the cache folder. They hold compiled GPU programs
+/// only, and without them every load recompiles mid-answer.
 pub const GPU_CACHES: &[&str] = &["mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders", "nvidia"];
-
-/// The GPU shader cache folders that exist. They hold compiled GPU programs only.
-fn gpu_caches() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".cache")));
-    let mut out: Vec<PathBuf> = cache.iter().flat_map(|c| GPU_CACHES.iter().map(move |d| c.join(d))).collect();
-    out.extend(home.map(|h| h.join(".nv")));
-    out.extend(std::env::var_os("MESA_SHADER_CACHE_DIR").map(PathBuf::from));
-    out.retain(|p| p.is_dir());
-    out
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Spec {
@@ -60,148 +35,285 @@ pub struct Spec {
     pub write: Vec<PathBuf>,
     /// The one TCP port the runtime may listen on.
     pub port: u16,
-    /// Where `__sandbox-exec` records how fully Landlock was applied.
+    /// Where the sandbox trampoline records how fully it was applied.
     pub status_file: PathBuf,
 }
 
-/// Entry point of `ibd __sandbox-exec SPEC -- CMD...`. Runs before any async runtime.
-pub fn exec_main() -> Result<()> {
-    let args: Vec<OsString> = std::env::args_os().collect();
-    let spec: Spec = serde_json::from_str(args.get(2).and_then(|a| a.to_str()).context("missing spec")?)?;
-    if args.get(3).is_none_or(|a| a != "--") || args.len() < 5 {
-        bail!("usage: ibd {EXEC_ARG} SPEC -- COMMAND...");
-    }
-    nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)?;
-    let status = restrict(&spec)?;
-    std::fs::write(&spec.status_file, status)?;
-    let err = std::process::Command::new(&args[4]).args(&args[5..]).exec();
-    Err(err).with_context(|| format!("exec {:?}", args[4]))
-}
-
-fn restrict(spec: &Spec) -> Result<&'static str> {
-    let abi = ABI::V10;
-    let all = AccessFs::from_all(abi);
-    let read = AccessFs::from_read(abi);
-    let mut rs = Ruleset::default()
-        .handle_access(all)?
-        .handle_access(AccessNet::from_all(abi))?
-        .scope(Scope::from_all(abi))?
-        .create()?;
-    for p in SYSTEM_READ.iter().map(PathBuf::from).chain(spec.read.iter().cloned()) {
-        if let Ok(fd) = PathFd::new(&p) {
-            rs = rs.add_rule(PathBeneath::new(fd, read))?;
-        }
-    }
-    // GPU device nodes need read, write and ioctl. Nothing in /dev may be created, so
-    // nothing can be left in /dev/shm (RAM shared with every program, kept until reboot).
-    rs = rs.add_rule(PathBeneath::new(PathFd::new("/dev")?, read | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::IoctlDev))?;
-    // A process may adjust its own /proc entries (e.g. oom_score_adj).
-    rs = rs.add_rule(PathBeneath::new(PathFd::new("/proc")?, read | AccessFs::WriteFile | AccessFs::Truncate))?;
-    // Folders (the private RAM folder) get full rights. A listed file may only be
-    // rewritten: nothing new can be created next to it.
-    for p in &spec.write {
-        let rights = if p.is_dir() {
-            all
-        } else {
-            (read | AccessFs::WriteFile | AccessFs::Truncate) & AccessFs::from_file(abi)
-        };
-        rs = rs.add_rule(PathBeneath::new(PathFd::new(p)?, rights))?;
-    }
-    for p in gpu_caches() {
-        if let Ok(fd) = PathFd::new(&p) {
-            rs = rs.add_rule(PathBeneath::new(fd, all))?;
-        }
-    }
-    rs = rs.add_rule(NetPort::new(spec.port, AccessNet::BindTcp))?;
-    let st = rs.restrict_self()?;
-    Ok(match st.ruleset {
-        RulesetStatus::FullyEnforced => "full",
-        RulesetStatus::PartiallyEnforced => "partial",
-        RulesetStatus::NotEnforced => "none",
-    })
-}
-
-/// Can we put a process in a scope with swap turned off? Checked once.
-pub fn swap_scope_works() -> bool {
-    static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        std::process::Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0", "--", "true"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
-}
-
-/// The program and arguments that start `start` inside the sandbox.
-/// ibd's own binary. If ibd was updated while running, Linux reports the old file as
-/// "… (deleted)": use the new one at the same path (this process is non-dumpable, so
-/// /proc/self/exe is closed).
-pub fn own_exe() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("finding ibd's own binary")?;
-    if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)"))
-        && Path::new(path).exists()
-    {
-        return Ok(PathBuf::from(path));
-    }
-    Ok(exe)
-}
-
-pub fn wrap(start: &[String], spec: &Spec, no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
-    let exe = own_exe()?;
-    let mut inner: Vec<OsString> =
-        vec![exe.clone().into(), EXEC_ARG.into(), serde_json::to_string(spec)?.into(), "--".into()];
-    inner.extend(start.iter().map(OsString::from));
-    if no_swap && swap_scope_works() {
-        let mut args: Vec<OsString> = ["--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0", "--"]
-            .iter()
-            .map(OsString::from)
-            .collect();
-        args.extend(inner);
-        return Ok((PathBuf::from("systemd-run"), args));
-    }
-    let prog = PathBuf::from(inner.remove(0));
-    Ok((prog, inner))
-}
-
-/// A private folder in $XDG_RUNTIME_DIR (RAM), readable only by this user.
-pub fn private_dir(tag: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .context("XDG_RUNTIME_DIR is not set, so there's no private folder in RAM (run ibd as a systemd user service; on a server also `loginctl enable-linger`)")?
-        .join("inferencebuddy");
-    std::fs::create_dir_all(&base)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
-    let dir = base.join(format!("{tag}-{}", random_hex(6)));
-    std::fs::create_dir(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+/// Where the Windows helper records the model's own pid (the helper stays running as its
+/// parent, so the child ibd spawned is not the model).
+pub fn pid_file(status_file: &std::path::Path) -> PathBuf {
+    let mut p = status_file.as_os_str().to_owned();
+    p.push(".pid");
+    PathBuf::from(p)
 }
 
 pub fn random_hex(bytes: usize) -> String {
-    use std::io::Read;
     let mut buf = vec![0u8; bytes];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .expect("reading /dev/urandom");
+    getrandom::fill(&mut buf).expect("reading the OS random source");
     hex::encode(buf)
 }
 
-/// Is swap turned off for the cgroup this process is in?
-pub fn swap_off_for(pid: u32) -> bool {
-    let Ok(cg) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else { return false };
-    let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::")) else { return false };
-    let mut dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-    // A parent's limit applies too.
-    loop {
-        if std::fs::read_to_string(dir.join("memory.swap.max")).is_ok_and(|v| v.trim() == "0") {
-            return true;
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::sync::OnceLock;
+    use std::os::unix::process::CommandExt;
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
+        RulesetCreatedAttr, RulesetStatus, Scope,
+    };
+
+    /// System folders the runtime may read (and execute from).
+    const SYSTEM_READ: &[&str] =
+        &["/usr", "/etc", "/opt", "/sys", "/bin", "/sbin", "/lib", "/lib64", "/run/opengl-driver"];
+
+    /// The GPU shader cache folders that exist. They hold compiled GPU programs only.
+    fn gpu_caches() -> Vec<PathBuf> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".cache")));
+        let mut out: Vec<PathBuf> = cache.iter().flat_map(|c| GPU_CACHES.iter().map(move |d| c.join(d))).collect();
+        out.extend(home.map(|h| h.join(".nv")));
+        out.extend(std::env::var_os("MESA_SHADER_CACHE_DIR").map(PathBuf::from));
+        out.retain(|p| p.is_dir());
+        out
+    }
+
+    /// Entry point of `ibd __sandbox-exec SPEC -- CMD...`. Runs before any async runtime.
+    pub fn exec_main() -> Result<()> {
+        let args: Vec<OsString> = std::env::args_os().collect();
+        let spec: Spec = serde_json::from_str(args.get(2).and_then(|a| a.to_str()).context("missing spec")?)?;
+        if args.get(3).is_none_or(|a| a != "--") || args.len() < 5 {
+            bail!("usage: ibd {EXEC_ARG} SPEC -- COMMAND...");
         }
-        if !dir.pop() || dir == Path::new("/sys/fs/cgroup") {
-            return false;
+        nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)?;
+        let status = restrict(&spec)?;
+        std::fs::write(&spec.status_file, status)?;
+        let err = std::process::Command::new(&args[4]).args(&args[5..]).exec();
+        Err(err).with_context(|| format!("exec {:?}", args[4]))
+    }
+
+    fn restrict(spec: &Spec) -> Result<&'static str> {
+        let abi = ABI::V10;
+        let all = AccessFs::from_all(abi);
+        let read = AccessFs::from_read(abi);
+        let mut rs = Ruleset::default()
+            .handle_access(all)?
+            .handle_access(AccessNet::from_all(abi))?
+            .scope(Scope::from_all(abi))?
+            .create()?;
+        for p in SYSTEM_READ.iter().map(PathBuf::from).chain(spec.read.iter().cloned()) {
+            if let Ok(fd) = PathFd::new(&p) {
+                // A file can't have directory-only rights such as ReadDir. Asking for them
+                // leaves the ruleset only partially enforced, which ibd treats as a failed
+                // `sandboxed` check, so a profile that lists a file would stop sharing.
+                // Keep only the rights a file can actually have, like the write paths below.
+                let rights = if p.is_dir() { read } else { read & AccessFs::from_file(abi) };
+                rs = rs.add_rule(PathBeneath::new(fd, rights))?;
+            }
+        }
+        // GPU device nodes need read, write and ioctl. Nothing in /dev may be created, so
+        // nothing can be left in /dev/shm (RAM shared with every program, kept until reboot).
+        rs = rs.add_rule(PathBeneath::new(PathFd::new("/dev")?, read | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::IoctlDev))?;
+        // A process may adjust its own /proc entries (e.g. oom_score_adj).
+        rs = rs.add_rule(PathBeneath::new(PathFd::new("/proc")?, read | AccessFs::WriteFile | AccessFs::Truncate))?;
+        // Folders (the private RAM folder) get full rights. A listed file may only be
+        // rewritten: nothing new can be created next to it.
+        for p in &spec.write {
+            let rights = if p.is_dir() {
+                all
+            } else {
+                (read | AccessFs::WriteFile | AccessFs::Truncate) & AccessFs::from_file(abi)
+            };
+            rs = rs.add_rule(PathBeneath::new(PathFd::new(p)?, rights))?;
+        }
+        for p in gpu_caches() {
+            if let Ok(fd) = PathFd::new(&p) {
+                rs = rs.add_rule(PathBeneath::new(fd, all))?;
+            }
+        }
+        rs = rs.add_rule(NetPort::new(spec.port, AccessNet::BindTcp))?;
+        let st = rs.restrict_self()?;
+        Ok(match st.ruleset {
+            RulesetStatus::FullyEnforced => "full",
+            RulesetStatus::PartiallyEnforced => "partial",
+            RulesetStatus::NotEnforced => "none",
+        })
+    }
+
+    /// Can we put a process in a scope with swap turned off? Checked once.
+    pub fn swap_scope_works() -> bool {
+        static OK: OnceLock<bool> = OnceLock::new();
+        *OK.get_or_init(|| {
+            std::process::Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0", "--", "true"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    /// What the owner can do about `no_swap` when ibd couldn't arrange it itself.
+    pub fn swap_hint() -> &'static str {
+        if swap_scope_works() {
+            ""
+        } else {
+            // Typical on a server started outside a login session.
+            " (needs a systemd user session: run ibd as a user service and `loginctl enable-linger`)"
+        }
+    }
+
+    /// The program and arguments that start `start` inside the sandbox.
+    /// ibd's own binary. If ibd was updated while running, Linux reports the old file as
+    /// "… (deleted)": use the new one at the same path (this process is non-dumpable, so
+    /// /proc/self/exe is closed).
+    pub fn own_exe() -> Result<PathBuf> {
+        let exe = std::env::current_exe().context("finding ibd's own binary")?;
+        if let Some(path) = exe.to_str().and_then(|p| p.strip_suffix(" (deleted)"))
+            && Path::new(path).exists()
+        {
+            return Ok(PathBuf::from(path));
+        }
+        Ok(exe)
+    }
+
+    pub fn wrap(start: &[String], spec: &Spec, no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
+        let exe = own_exe()?;
+        let mut inner: Vec<OsString> =
+            vec![exe.clone().into(), EXEC_ARG.into(), serde_json::to_string(spec)?.into(), "--".into()];
+        inner.extend(start.iter().map(OsString::from));
+        if no_swap && swap_scope_works() {
+            let mut args: Vec<OsString> = ["--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0", "--"]
+                .iter()
+                .map(OsString::from)
+                .collect();
+            args.extend(inner);
+            return Ok((PathBuf::from("systemd-run"), args));
+        }
+        let prog = PathBuf::from(inner.remove(0));
+        Ok((prog, inner))
+    }
+
+    /// A private folder in $XDG_RUNTIME_DIR (RAM), readable only by this user.
+    pub fn private_dir(tag: &str) -> Result<PathBuf> {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .context("XDG_RUNTIME_DIR is not set, so there's no private folder in RAM (run ibd as a systemd user service; on a server also `loginctl enable-linger`)")?
+            .join("inferencebuddy");
+        crate::fs_private::create_dir_all(&base)?;
+        let dir = base.join(format!("{tag}-{}", random_hex(6)));
+        std::fs::create_dir(&dir)?;
+        crate::fs_private::set_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// Is swap turned off for the cgroup this process is in?
+    pub fn swap_off_for(pid: u32) -> bool {
+        let Ok(cg) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else { return false };
+        let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::")) else { return false };
+        let mut dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+        // A parent's limit applies too.
+        loop {
+            if std::fs::read_to_string(dir.join("memory.swap.max")).is_ok_and(|v| v.trim() == "0") {
+                return true;
+            }
+            if !dir.pop() || dir == Path::new("/sys/fs/cgroup") {
+                return false;
+            }
+        }
+    }
+
+    pub fn restart_in_place() -> Result<()> {
+        let err = std::process::Command::new(own_exe()?).args(std::env::args_os().skip(1)).exec();
+        bail!("could not restart: {err}");
+    }
+
+    pub fn disable_dumps() {
+        if let Err(e) = nix::sys::prctl::set_dumpable(false) {
+            tracing::warn!("could not disable core dumps: {e}");
         }
     }
 }
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+
+    pub use crate::sandbox_win::{exec_main, process_dacl_hardened};
+
+    /// Windows creates the child itself, so `ibd` starts its own binary as the helper that
+    /// applies the AppContainer, job object and process DACL, then waits for the model.
+    pub fn wrap(start: &[String], spec: &Spec, _no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
+        let mut args: Vec<OsString> =
+            vec![EXEC_ARG.into(), serde_json::to_string(spec)?.into(), "--".into()];
+        args.extend(start.iter().map(OsString::from));
+        Ok((own_exe()?, args))
+    }
+
+    /// A private folder on disk, readable only by this user. Deleted at unload. Unlike
+    /// Linux this is not RAM; the posture and docs say so.
+    pub fn private_dir(tag: &str) -> Result<PathBuf> {
+        let base = dirs::data_local_dir()
+            .context("no local app data folder")?
+            .join("inferencebuddy")
+            .join("run");
+        crate::fs_private::create_dir_all(&base)?;
+        let dir = base.join(format!("{tag}-{}", random_hex(6)));
+        std::fs::create_dir(&dir)?;
+        crate::fs_private::set_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// Windows keeps swap in one pagefile for the whole machine, so this is a machine
+    /// setting rather than a per-process scope: off means no pagefile and no hibernation
+    /// file, for the model and for ibd alike.
+    pub fn swap_off_for(_pid: u32) -> bool {
+        crate::platform_win::pagefile_off() && crate::platform_win::hibernation_off()
+    }
+
+    /// ibd cannot turn swap off by itself on Windows; the owner does it once in Settings.
+    #[allow(dead_code)] // main.rs only re-runs itself inside a scope on Linux.
+    pub fn swap_scope_works() -> bool {
+        false
+    }
+
+    /// What the owner can do about `no_swap`.
+    pub fn swap_hint() -> &'static str {
+        " (turn the pagefile and hibernation off in Windows settings, then restart Windows)"
+    }
+
+    pub fn own_exe() -> Result<PathBuf> {
+        std::env::current_exe().context("finding ibd's own binary")
+    }
+
+    pub fn restart_in_place() -> Result<()> {
+        // Windows has no exec. Start a replacement and exit; it waits for our listen
+        // socket to be released. The app supervisor also restarts on the reserved code.
+        let exe = own_exe()?;
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .spawn()
+            .context("starting the replacement ibd")?;
+        std::process::exit(75);
+    }
+
+    pub fn disable_dumps() {
+        // The model's job object stops WER in the sandbox path; for ibd itself, ask WER not
+        // to write a dump. Best effort.
+        unsafe {
+            let _ = ::windows::Win32::System::Diagnostics::Debug::SetErrorMode(
+                ::windows::Win32::System::Diagnostics::Debug::SEM_NOGPFAULTERRORBOX,
+            );
+        }
+        // Other programs of this user can't read ibd's memory either.
+        if let Err(e) = crate::sandbox_win::harden_self() {
+            tracing::warn!("couldn't protect ibd's own memory: {e:#}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(windows)]
+pub use windows::*;

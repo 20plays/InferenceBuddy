@@ -34,6 +34,7 @@ pub fn get() -> Specs {
     S.get_or_init(read).clone()
 }
 
+#[cfg(target_os = "linux")]
 fn read() -> Specs {
     let file = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let os = file("/etc/os-release")
@@ -56,6 +57,12 @@ fn read() -> Specs {
     Specs { os, cpu, threads, ram_gib, gpus: gpus() }
 }
 
+#[cfg(windows)]
+fn read() -> Specs {
+    crate::platform_win::specs()
+}
+
+#[cfg(target_os = "linux")]
 fn gpus() -> Vec<Gpu> {
     let mut out = Vec::new();
     // NVIDIA: the driver's tool knows the name and memory.
@@ -124,6 +131,7 @@ fn amdgpu_ids_name(dev: &std::path::Path) -> Option<String> {
 }
 
 /// The marketing name from lspci, e.g. "Navi 48 [Radeon RX 9070 XT]" -> "Radeon RX 9070 XT".
+#[cfg(target_os = "linux")]
 fn lspci_name(dev: &std::path::Path) -> Option<String> {
     let slot = dev.file_name()?.to_string_lossy().to_string();
     let o = std::process::Command::new("lspci").args(["-mm", "-s", &slot]).output().ok()?;
@@ -159,6 +167,7 @@ fn lspci_name(dev: &std::path::Path) -> Option<String> {
     Some(format!("{brand}{short}"))
 }
 
+#[cfg(target_os = "linux")]
 /// The card's stock power limit in watts (amdgpu), which tells apart models that share
 /// a chip and memory size.
 fn power_cap_default_w(dev: &std::path::Path) -> Option<f64> {
@@ -168,6 +177,7 @@ fn power_cap_default_w(dev: &std::path::Path) -> Option<f64> {
     })
 }
 
+#[cfg(target_os = "linux")]
 /// What is known about the models that share a PCI id: (name, memory options in GiB, stock watts).
 const KNOWN: &[(&str, &[f64], f64)] = &[
     ("Radeon RX 9070 XT", &[16.0], 304.0),
@@ -177,6 +187,7 @@ const KNOWN: &[(&str, &[f64], f64)] = &[
     ("Radeon RX 9060", &[8.0], 132.0),
 ];
 
+#[cfg(target_os = "linux")]
 /// "Radeon RX 9060 XT/9060/9050" -> the one that fits `vram` and `watts`, or all of them
 /// with " or " when the card can't be told apart (never the wrong one).
 fn resolve_variant(list: &str, vram: Option<f64>, watts: Option<f64>) -> String {
@@ -209,7 +220,7 @@ fn resolve_variant(list: &str, vram: Option<f64>, watts: Option<f64>) -> String 
     left.join(" or ")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     #[test]
     fn tells_models_on_one_chip_apart() {

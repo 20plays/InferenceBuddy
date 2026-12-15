@@ -65,7 +65,10 @@ impl Sync {
         for name in crate::sandbox::GPU_CACHES {
             let real = real_cache.join(name);
             if real.is_dir() {
+                #[cfg(unix)]
                 let _ = std::os::unix::fs::symlink(&real, cache.join(name));
+                #[cfg(windows)]
+                let _ = std::os::windows::fs::symlink_dir(&real, cache.join(name));
             }
         }
         let mut before = HashMap::new();

@@ -1,0 +1,12 @@
+# Cross-compiling for Windows from Linux (`cargo build --target x86_64-pc-windows-gnu`).
+# Native Windows builds use MSVC and ignore this section.
+#
+# - `-fuse-ld=lld`: GNU ld runs out of export ordinals on iroh-relay's cdylib
+#   ("export ordinal too large"); lld handles it, and links faster.
+# - `--exclude-all-symbols`: iroh-relay builds a cdylib whose every public symbol would be
+#   exported (more than 65535, the PE limit). ibd uses the rlib, so exporting nothing is fine.
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+  "-C", "link-arg=-fuse-ld=lld",
+  "-C", "link-arg=-Wl,--exclude-all-symbols",
+]
