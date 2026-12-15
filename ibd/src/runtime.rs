@@ -230,7 +230,19 @@ impl Runtime {
             {
                 self.child = None;
                 self.cleanup();
-                bail!("runtime exited during startup: {status}");
+                // Shells exit 126 when they may not run a program and 127 when it isn't there;
+                // in the sandbox, 126 nearly always means a program outside the allowed folders.
+                let hint = match status.code() {
+                    Some(126) if self.profile.sandbox => {
+                        " (it wasn't allowed to run a program: locked down, the model may only run programs from its \
+                         script's folder and system folders. If your script starts a program somewhere else, add that \
+                         program's folder under More options, Extra folders it may read)"
+                    }
+                    Some(126) => " (it wasn't allowed to run a program: check that it's executable)",
+                    Some(127) => " (a program it runs wasn't found: check the paths in the command or script)",
+                    _ => "",
+                };
+                bail!("runtime exited during startup: {status}{hint}");
             }
             if self.probe().await {
                 break;

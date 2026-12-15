@@ -362,6 +362,9 @@ export component AppWindow inherits Window {
     in-out property <string> ed-server;
     in property <[string]> gguf-options;
     in-out property <int> gguf-index: -1;
+    // The same files as gguf-options, as file names and their folders.
+    in property <[string]> gguf-names;
+    in property <[string]> gguf-folders;
     in-out property <string> ed-model-file;
     in-out property <string> ed-ctx;
     in-out property <string> ed-port;
@@ -1540,7 +1543,7 @@ export component AppWindow inherits Window {
                                     label: "Model file";
                                     help: gguf-options.length > 0 ? "Found in your home folder." : "No .gguf files found in your home folder. Type the full path.";
                                     control-width: 440px;
-                                    if gguf-options.length > 0: Select { options: gguf-options; current <=> gguf-index; changed(i) => { pick-gguf(i); } }
+                                    if gguf-options.length > 0: Select { width: 440px; options: gguf-names; details: gguf-folders; current <=> gguf-index; changed(i) => { pick-gguf(i); } }
                                     if gguf-options.length == 0: Field { text <=> ed-model-file; placeholder: "~/models/model.gguf"; mono: true; width: 440px; }
                                 }
                                 if ed-kind == 0 && ed-server == "": Divider { }

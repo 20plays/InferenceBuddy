@@ -222,7 +222,11 @@ fn find_files(ext: &str, max: usize) -> Vec<String> {
             }
             if p.is_dir() && depth < 4 && !e.file_type().is_ok_and(|t| t.is_symlink()) {
                 stack.push((p, depth + 1));
-            } else if name.ends_with(ext) && (!name.contains("-of-") || name.contains("-00001-of-")) {
+            } else if name.ends_with(ext)
+                && (!name.contains("-of-") || name.contains("-00001-of-"))
+                // Vision add-ons, not models of their own.
+                && !name.to_lowercase().starts_with("mmproj")
+            {
                 out.push(p.to_string_lossy().to_string());
                 if out.len() >= max {
                     return out;

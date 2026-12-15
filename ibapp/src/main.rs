@@ -523,6 +523,8 @@ struct Worker {
     wz_before: Option<Vec<String>>,
     /// The model test whose reported model id was last put in the form.
     test_filled: String,
+    /// A model test was started from the open editor (older results aren't shown).
+    test_mine: bool,
 }
 
 impl Worker {
@@ -605,6 +607,21 @@ impl Worker {
                     .map(|(key, name, kind, summary, active)| ProfileRow { key: key.into(), name: name.into(), kind: kind.into(), summary: summary.into(), active })
                     .collect(),
             ));
+            // File names first; long paths all looked the same when cut short.
+            let home = std::env::var("HOME").unwrap_or_default();
+            let split = |g: &String| {
+                let p = std::path::Path::new(g);
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                let dir = match dir.strip_prefix(&home) {
+                    Some(rest) if !home.is_empty() => format!("~{rest}"),
+                    _ => dir,
+                };
+                (name, dir)
+            };
+            let (names, folders): (Vec<_>, Vec<_>) = gguf.iter().map(split).unzip();
+            w.set_gguf_names(model(names.into_iter().map(SharedString::from).collect()));
+            w.set_gguf_folders(model(folders.into_iter().map(SharedString::from).collect()));
             w.set_gguf_options(model(gguf.into_iter().map(SharedString::from).collect()));
         });
     }
@@ -631,6 +648,7 @@ impl Worker {
         };
         self.editing = original;
         self.extra_args = extra;
+        self.test_mine = false;
         let is_new = key.is_none();
         let gguf: Vec<String> = self.profiles["gguf"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
         self.ui(move |w| {
@@ -689,7 +707,7 @@ impl Worker {
         let update = if self.page == 6 { self.tget("/ib/update").unwrap_or(Value::Null) } else { status["update"].clone() };
         let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person, update, app_replaced: app_replaced() };
         let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
-        let test = if self.page == 5 { self.tget("/ib/runtime/test").ok() } else { None };
+        let test = if self.page == 5 && self.test_mine { self.tget("/ib/runtime/test").ok() } else { None };
         // A finished test fills in the model id the server reported, once, if it's empty.
         let fill_model = test.as_ref().filter(|t| t["ok"] == true).and_then(|t| {
             let id = format!("{}/{}", t["key"], t["secs"]);
@@ -987,7 +1005,10 @@ impl Worker {
                 };
                 let key = if form.key.is_empty() { editor::slug(p["name"].as_str().unwrap_or("")) } else { form.key.clone() };
                 match self.tpost("/ib/runtime/test", json!({"key": key, "profile": p})) {
-                    Ok(_) => self.ui(|w| w.set_test_state(1)),
+                    Ok(_) => {
+                        self.test_mine = true;
+                        self.ui(|w| w.set_test_state(1));
+                    }
                     Err(e) => self.ui(move |w| {
                         w.set_test_state(3);
                         w.set_test_msg(capitalize(&e).into());
@@ -1119,6 +1140,7 @@ fn worker(api: Api, svc: service::Service, rx: mpsc::Receiver<Cmd>, ui: slint::W
         target: None,
         wz_before: None,
         test_filled: String::new(),
+        test_mine: false,
     };
     loop {
         wk.poll();
@@ -1214,6 +1236,14 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                     // IBAPP_SNAPSHOT_EDITOR=script|<endpoint>[|<model id>]: "My own script" with that
                     // address, after IBAPP_SNAPSHOT_TYPE has typed the command; without a model id
                     // it's tested (which fills the id in).
+                    if std::env::var("IBAPP_SNAPSHOT_EDITOR").is_ok_and(|v| !v.starts_with("script|")) {
+                        let w2 = ui.as_weak();
+                        slint::Timer::single_shot(Duration::from_millis(900), move || {
+                            if let Some(ui) = w2.upgrade() {
+                                snapshot_type(&ui);
+                            }
+                        });
+                    }
                     if let Some(spec) = std::env::var("IBAPP_SNAPSHOT_EDITOR").ok().and_then(|v| v.strip_prefix("script|").map(String::from)) {
                         let (endpoint, model) = spec.split_once('|').map_or((spec.clone(), String::new()), |(e, m)| (e.to_string(), m.to_string()));
                         if model.is_empty() {

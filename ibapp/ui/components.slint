@@ -365,6 +365,8 @@ export component Segmented inherits Rectangle {
 // A drop-down list.
 export component Select inherits Rectangle {
     in property <[string]> options;
+    // Shown in the open list instead of the options, when given (e.g. with a second line).
+    in property <[string]> details;
     in-out property <int> current;
     in property <string> placeholder: "Choose…";
     callback changed(int);
@@ -396,7 +398,9 @@ export component Select inherits Rectangle {
         x: 0;
         y: root.height + 4px;
         width: root.width;
+        height: min(320px, options.length * (details.length > 0 ? 44px : 30px) + 8px);
         Rectangle {
+            clip: true;
             background: Theme.raised;
             border-radius: Theme.r-md;
             border-width: 1px;
@@ -404,17 +408,24 @@ export component Select inherits Rectangle {
             drop-shadow-blur: 16px;
             drop-shadow-offset-y: 4px;
             drop-shadow-color: #00000055;
+            Flickable {
+            viewport-height: options.length * (details.length > 0 ? 44px : 30px) + 8px;
             VerticalLayout {
                 padding: 4px;
+                alignment: start;
                 for o[i] in options: Rectangle {
-                    height: 30px;
+                    height: details.length > 0 ? 44px : 30px;
                     border-radius: Theme.r-sm - 2px;
                     background: ita.has-hover ? Theme.hover : i == current ? Theme.selected : transparent;
                     HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
                         spacing: 8px;
-                        Text { text: o; color: Theme.text; font-size: Theme.t-base; vertical-alignment: center; overflow: elide; }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: o; color: Theme.text; font-size: Theme.t-base; overflow: elide; }
+                            if i < details.length: Text { text: details[i]; color: Theme.text-3; font-size: Theme.t-sm; overflow: elide; }
+                        }
                         if i == current: VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 0;
@@ -423,6 +434,7 @@ export component Select inherits Rectangle {
                     }
                     ita := TouchArea { clicked => { current = i; root.changed(i); } }
                 }
+            }
             }
         }
     }
