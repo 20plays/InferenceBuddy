@@ -4,13 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>InferenceBuddy: your friends' GPUs, while they're not using them</title>
-<meta name="description" content="Share your AI machine with friends while you're away, and use theirs when you need it. Private by design. No accounts and no subscription.">
+<meta name="description" content="Share your AI machine with friends while you're away, and use theirs when you need it. It is private by design, with no accounts and no subscription.">
 <meta name="theme-color" content="#0b0c10" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f8f9fb" media="(prefers-color-scheme: light)">
-<meta property="og:title" content="InferenceBuddy">
+<meta property="og:title" content="InferenceBuddy: your friends' GPUs, while they're not using them">
 <meta property="og:description" content="Your friends' GPUs, while they're not using them. Private by design.">
 <meta property="og:type" content="website">
-<meta property="og:image" content="assets/shots/home.webp">
+<meta property="og:image" content="https://20plays.github.io/InferenceBuddy/assets/og.png">
+<meta property="og:image:width" content="1180">
+<meta property="og:image:height" content="780">
+<meta property="og:image:alt" content="InferenceBuddy's home screen, showing your machine sharing and the machines in your pool.">
+<meta name="twitter:card" content="summary_large_image">
+<meta property="og:url" content="https://20plays.github.io/InferenceBuddy/">
 <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="assets/logo-256.png">
 <link rel="preload" href="assets/fonts/Inter.woff2" as="font" type="font/woff2" crossorigin>
@@ -21,10 +26,10 @@
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
-  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
   <symbol id="i-zap" viewBox="0 0 24 24"><path d="M15.914 4a1.5 1.5 0 0 0-2.474-1.561l-9 9A1.5 1.5 0 0 0 5.5 14h4.002a.5.5 0 0 1 .471.666L8.086 20a1.5 1.5 0 0 0 2.475 1.56l9-9A1.5 1.5 0 0 0 18.5 10h-3.997a.5.5 0 0 1-.472-.667z"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
   <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></symbol>
   <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><path d="M16 3.128a4 4 0 0 1 0 7.744"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/></symbol>
   <symbol id="i-cable" viewBox="0 0 24 24"><path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/></symbol>
 </svg>
@@ -38,6 +43,15 @@
       <a href="#pool">The pool</a>
       <a href="https://github.com/20plays/InferenceBuddy/tree/main/docs">Docs</a>
       <a class="btn primary small" href="#install">Install</a>
+      <details class="menu">
+        <summary aria-label="Menu"><svg class="i" aria-hidden="true"><use href="#i-menu"/></svg></summary>
+        <div class="menu-panel">
+          <a href="#how">How it works</a>
+          <a href="#privacy">Privacy</a>
+          <a href="#pool">The pool</a>
+          <a href="https://github.com/20plays/InferenceBuddy/tree/main/docs">Docs</a>
+        </div>
+      </details>
     </nav>
   </div>
 </header>
@@ -48,7 +62,7 @@
   <div class="wrap">
     <div class="hero-copy">
       <h1>Your friends' GPUs, while they're not using them.</h1>
-      <p class="lead">Share your AI machine with friends while you're away, and use theirs when you need it. Private by design. No accounts and no subscription.</p>
+      <p class="lead">Share your AI machine with friends while you're away, and use theirs when you need it. It is private by design, with no accounts and no subscription.</p>
       <div class="hero-actions">
         <div class="cmd">
           <span class="prompt">$</span>
@@ -57,16 +71,14 @@
             <svg class="i copy"><use href="#i-copy"/></svg>
             <svg class="i tick"><use href="#i-check"/></svg>
           </button>
+          <span class="sr-only" role="status" data-status></span>
         </div>
       </div>
-      <p class="fine">Linux, x86_64 and ARM64. No root needed. In early development.</p>
+      <p class="fine">Linux on x86_64 and ARM64, with no root needed. In early development.</p>
     </div>
     <div class="shot-stage">
       <div class="shot">
-        <picture>
-          <source srcset="assets/shots/usage-light.webp" media="(prefers-color-scheme: light)">
-          <img src="assets/shots/home.webp" width="1180" height="780" alt="InferenceBuddy's home screen: your machine is sharing, with power draw, speed, time to first token, and the machines in your pool.">
-        </picture>
+        <img src="assets/shots/home.webp" width="1180" height="780" alt="InferenceBuddy's home screen: your machine is sharing, with power draw, speed, time to first token, and the machines in your pool.">
       </div>
     </div>
   </div>
@@ -105,19 +117,19 @@
 
 <section id="privacy" class="band">
   <div class="wrap">
-    <div class="split" style="margin-bottom: 3rem">
-      <div class="intro" style="position: static">
+    <div class="split privacy-top">
+      <div class="intro">
         <h2>Your prompts stay yours.</h2>
       </div>
-      <p class="lead" style="margin: 0">The model runs locked down on every machine, and every machine is checked. If a friend's machine is caught being watched, everyone is told and stops using it.</p>
+      <p class="lead">The model runs locked down on every machine, and every machine is checked. If a friend's machine is caught being watched, everyone is told and stops using it.</p>
     </div>
     <ul class="checks">
-      <li><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><div><strong>Nothing reaches the disk</strong><span>No logs, saved chats, prompt caches or crash dumps. It works in a private folder in RAM that's deleted when the model unloads.</span></div></li>
-      <li><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><div><strong>No way out</strong><span>The model can't open network connections. It only listens on its own port, behind a fresh key at every start.</span></div></li>
-      <li><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><div><strong>Never swapped</strong><span>Its memory stays out of swap, and other programs can't read it.</span></div></li>
-      <li><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><div><strong>Watched for debuggers</strong><span>Every two seconds. If one shows up, the machine stops sharing and tells every friend, who each keep the report for 30 days.</span></div></li>
-      <li><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><div><strong>Everyone has the same setup</strong><span>Six checks, and every machine must pass all of them. Prompts only go to machines that do.</span></div></li>
-      <li><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><div><strong>You're not identified</strong><span>Before a request leaves your machine, fields that identify you are stripped.</span></div></li>
+      <li><div><strong>Nothing reaches the disk</strong><span>No logs, saved chats, prompt caches or crash dumps. It works in a private folder in RAM that's deleted when the model unloads.</span></div></li>
+      <li><div><strong>No way out</strong><span>The model can't open network connections. It only listens on its own port, behind a fresh key at every start.</span></div></li>
+      <li><div><strong>Never swapped</strong><span>Its memory stays out of swap, and other programs can't read it.</span></div></li>
+      <li><div><strong>Watched for debuggers</strong><span>Every two seconds. If one shows up, the machine stops sharing and tells every friend, who each keep the report for 30 days.</span></div></li>
+      <li><div><strong>Everyone has the same setup</strong><span>Six checks, and every machine must pass all of them. Prompts only go to machines that do.</span></div></li>
+      <li><div><strong>You're not identified</strong><span>Before a request leaves your machine, fields that identify you are stripped.</span></div></li>
     </ul>
     <p class="honest">One honest limit: these protections stop accidents, other software and casual looking. They can't stop an owner who sets out to read prompts on their own machine, because a model has to see the prompt to answer it. Share with friends you'd trust. <a href="https://github.com/20plays/InferenceBuddy/blob/main/docs/privacy.md">How privacy works in detail</a></p>
   </div>
@@ -125,9 +137,9 @@
 
 <section id="pool">
   <div class="wrap">
-    <div class="intro" style="max-width: 40rem">
+    <div class="intro">
       <h2>Built for a circle of friends, not a marketplace.</h2>
-      <p>No accounts, no central server to trust. Energy, not money, is what's shared, and you decide how much of it you give away.</p>
+      <p>There are no accounts and no central server to trust. What's shared is energy, not money, and you decide how much of it you give away.</p>
     </div>
 
     <div class="showcase">
@@ -162,7 +174,7 @@
   </div>
 </section>
 
-<section id="api" style="padding-top: 0">
+<section id="api">
   <div class="wrap split">
     <div class="intro">
       <h2>Works with the tools you already use.</h2>
@@ -189,8 +201,9 @@ curl http://127.0.0.1:11500/v1/chat/completions \
         <svg class="i copy"><use href="#i-copy"/></svg>
         <svg class="i tick"><use href="#i-check"/></svg>
       </button>
+      <span class="sr-only" role="status" data-status></span>
     </div>
-    <div class="hero-actions" style="margin-top: 1.6rem">
+    <div class="hero-actions">
       <a class="btn" href="https://github.com/20plays/InferenceBuddy/blob/main/docs/install.md">Install guide</a>
       <a class="btn" href="https://github.com/20plays/InferenceBuddy">View on GitHub</a>
     </div>
@@ -220,12 +233,35 @@ curl http://127.0.0.1:11500/v1/chat/completions \
 <script>
 document.querySelectorAll("[data-copy]").forEach((b) => {
   b.addEventListener("click", async () => {
-    const text = b.parentElement.querySelector("code").textContent;
-    try { await navigator.clipboard.writeText(text); } catch { return; }
+    const cmd = b.parentElement;
+    const status = cmd.querySelector("[data-status]");
+    try {
+      await navigator.clipboard.writeText(cmd.querySelector("code").textContent);
+    } catch {
+      if (status) status.textContent = "Could not copy";
+      return;
+    }
     b.dataset.done = "true";
-    setTimeout(() => delete b.dataset.done, 1800);
+    if (status) status.textContent = "Copied to clipboard";
+    setTimeout(() => {
+      delete b.dataset.done;
+      if (status) status.textContent = "";
+    }, 1800);
   });
 });
+
+const menu = document.querySelector(".menu");
+if (menu) {
+  document.querySelectorAll(".menu-panel a").forEach((a) =>
+    a.addEventListener("click", () => menu.removeAttribute("open")),
+  );
+  document.addEventListener("click", (e) => {
+    if (menu.open && !menu.contains(e.target)) menu.removeAttribute("open");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") menu.removeAttribute("open");
+  });
+}
 </script>
 </body>
 </html>
