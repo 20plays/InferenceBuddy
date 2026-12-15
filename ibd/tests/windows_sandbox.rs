@@ -15,17 +15,25 @@ use std::{
 
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
 
-fn wait_for(path: &Path, what: &str) -> String {
-    let end = Instant::now() + Duration::from_secs(60);
+fn wait_for(path: &Path, what: &str, helper: &mut std::process::Child, dir: &Path) -> String {
+    let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
         if let Ok(s) = std::fs::read_to_string(path)
             && !s.is_empty()
         {
             return s;
         }
+        if let Ok(Some(_)) = helper.try_wait() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("timed out waiting for {what} ({})", path.display());
+    // Say what the helper left behind: the status file and error file hold the reason.
+    let exit = helper.try_wait();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        println!("  {}: {:?}", f.file_name().to_string_lossy(), std::fs::read_to_string(f.path()).unwrap_or_default());
+    }
+    panic!("timed out waiting for {what} ({}); helper exit: {exit:?}", path.display());
 }
 
 #[test]
@@ -69,7 +77,7 @@ fn model_is_confined() {
         .spawn()
         .unwrap();
 
-    let report = wait_for(&dir.join("probe.txt"), "the probe's report");
+    let report = wait_for(&dir.join("probe.txt"), "the probe's report", &mut helper, &dir);
     println!("probe report:\n{report}");
     let status = std::fs::read_to_string(&status_file).unwrap_or_default();
     assert_eq!(status.trim(), "full", "sandbox status");
