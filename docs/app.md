@@ -5,12 +5,12 @@ The app is how you use InferenceBuddy on a desktop: everything ibd can do is in 
 ## Pages
 
 - **Home**: whether your machine is sharing (pause and resume), friends' power draw, speed, energy today against your budget, who's using it now, and your pool of machines.
-- **Chat**: ask a model in your pool. Replies stream in, with speed and time to first token. Nothing is saved.
+- **Chat**: ask a model in your pool. Replies stream in, and each one's footer says which machine served it, the speed, and the time to first token. `pool/auto`, `pool/fast`, `pool/best` and `pool/cheap` ask the pool to choose (see [other programs](openai-api.md)). Nothing is saved.
 - **People**: invite a friend or paste a code you got; your groups and friends. Click a group or a person to open their page.
 - **Group page**: what the group served in total (tokens, energy and cost, replies), how many machines are sharing now, and every member with each of their machines: status, models, speed, time to first token, tokens served, GPU and memory. **Invite people** shows the group's code; you can also remove someone or leave.
 - **Person page** (a friend, or yourself): tokens and energy they served to friends and used on friends' machines, what they used on yours and you on theirs, how much of the last week they were available and how well they kept to their schedule, an hour-by-hour availability grid for the last 7 days with their expected free times outlined, and each machine's specs. For a friend you also set a nickname, a daily limit, or remove them.
 - **Your machines**: every machine of yours with its specs and status. **Set up** opens Model & schedule and Settings for that machine, **Add a machine** walks you through adding one, and you can remove one.
-- **Usage**: energy over the last week, and who used how much on whose machine.
+- **Usage**: energy over the last week, who used how much on whose machine, and **Recent calls**: the last 500 requests with the model that answered, who and which machine served it (or that this machine did), tokens, speed and how it went. Only metadata is kept, never prompts or replies.
 - **Model & schedule**: set up the model this machine shares. Say how it starts:
   - **A model file**: pick a GGUF file, and llama.cpp's `llama-server` runs it.
   - **My own script**: just the command that starts your model server. When you press **Test it** or **Save**, InferenceBuddy reads the script (and the scripts it runs) and fills in what's empty: the address it answers on, the folders outside the script's own that the locked-down model needs (a program or model kept elsewhere), and how its engine takes an API key. Known engines get their set-up too: RustingStrata is told to leave 2 GiB of graphics memory for your desktop, and Strata shares its learned expert profiles and calibrated speed settings with copies you run yourself, new models included. The test then asks the server for its **Model ID**, the model name it expects in requests, and uses that (replacing a name the server doesn't know). It also checks the server really refuses requests without the API key, and says if friends' machines would still refuse it, and why.
@@ -19,7 +19,9 @@ The app is how you use InferenceBuddy on a desktop: everything ibd can do is in 
   Everything else (the name friends see, other model names, context length, port, environment, sandbox folders) is under **More options**. Test it before sharing.
 
   Then choose when to share: while you're away (after how many minutes), always, or when asked. **More options** there has the rest: waiting for games and videos, how long to keep serving after you come back, the longest request, the GPU-busy check, and when you expect to be free.
-- **Settings**: your name, electricity price and budgets, sharing hours, and the background service (log, restart, stop, start at login).
+- **Settings**: your name, electricity price and budgets, **Serving friends** (requests at once, queue length, each friend at once, and whether your own machines go first), **Choosing a machine** (preference, keep conversations together, allow a similar model, how many requests to forward at once, how long to wait for a cold model, and your own daily token/energy limits), sharing hours, and the background service (log, restart, stop, start at login).
+
+  **Requests at once** follows the runtime's own parallel slots when left empty. **Preference** decides what the pool picks first: your own machines, already-loaded models, balanced (load, speed, reliability, price and energy debt), fastest, cheapest energy, or even with friends. **Allow a similar model** only helps when the exact model isn't free; it can use another name from the same family. Routing preferences apply at the next restart, which the app offers right away when nothing is running.
 
 - **Share now** (on Home and in the status card, when sharing waits for you to step away): share right away, as if you'd left, until you turn it off. It stays on across restarts.
 

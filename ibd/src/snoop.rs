@@ -187,6 +187,10 @@ impl SnoopLog {
              Your prompts won't go to {who} for 30 days."
         );
         warn!(friend = %who, "{msg}");
+        // Unit tests build real reports; don't pop desktop notifications while they run.
+        if cfg!(test) {
+            return;
+        }
         let _ = std::process::Command::new("notify-send")
             .args(["--app-name=InferenceBuddy", "--urgency=critical", "InferenceBuddy: possible snooping", &msg])
             .stdin(std::process::Stdio::null())

@@ -62,6 +62,10 @@ pub struct ClientState {
     pub model_test: Arc<std::sync::Mutex<serde_json::Value>>,
     /// Only with --force-idle: lets tests flip the idle signal.
     pub idle_test: Option<Arc<tokio::sync::watch::Sender<bool>>>,
+    /// Fresh route cards, health cooldowns, measured speed and sticky conversations.
+    pub router: Arc<crate::router::Router>,
+    /// How many requests this machine forwards at once (the rest wait here).
+    pub slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
@@ -879,6 +883,9 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
             "desktop_idle": s.owner.idle.load(std::sync::atomic::Ordering::SeqCst),
             "share_now": *s.share_now.borrow(),
             "inflight": s.owner.inflight(),
+            "running": s.owner.capacity.running(),
+            "queued": s.owner.capacity.queued(),
+            "max_concurrent": s.owner.capacity.limits().max_concurrent,
             "gpu_watts": crate::energy::gpu_watts(),
             // Watts that friends' requests draw right now, above the idle desktop.
             "sharing_watts": s.owner.meter.request_watts(s.owner.inflight()),
@@ -987,17 +994,164 @@ fn all_info(s: &ClientState) -> Vec<(Peer, EndpointId, Option<crate::presence::S
     }).collect()
 }
 
-/// Machines that are online and take requests now, or will load the model for one
-/// (on_demand). Our own first, then machines whose model is already loaded.
-fn available_now(s: &ClientState) -> Vec<(Peer, EndpointId, Info)> {
-    let mut v: Vec<_> = all_info(s)
-        .into_iter()
-        .filter_map(|(f, id, seen)| {
-            seen.filter(|x| x.fresh() && (x.info.available || x.info.on_demand)).map(|x| (f, id, x.info))
-        })
-        .collect();
-    v.sort_by_key(|(p, _, i)| (!p.own, !i.available));
-    v
+/// A machine we passed over, and why (shown only when nothing is left).
+#[derive(Debug, Clone)]
+struct Skipped {
+    label: String,
+    why: String,
+}
+
+/// Everything that could answer, best first. The ranking is done by `router::rank`.
+fn candidates(
+    s: &ClientState,
+    needs: &crate::model::Needs,
+) -> (Vec<crate::router::Candidate>, Vec<Skipped>) {
+    use crate::model::How;
+    use crate::router::Candidate;
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    for (peer, id, seen) in all_info(s) {
+        let label = if peer.device.is_empty() {
+            peer.name.clone()
+        } else {
+            format!("{}'s {}", peer.name, peer.device)
+        };
+        // A person can be blocked or favoured in the config file.
+        let rank = s
+            .started
+            .client_rank
+            .iter()
+            .find(|r| {
+                r.person == peer.key
+                    || r.person.eq_ignore_ascii_case(&peer.name)
+            });
+        if rank.is_some_and(|r| r.deny) {
+            skipped.push(Skipped { label, why: "blocked in your settings".into() });
+            continue;
+        }
+        let weight = rank.map_or(1.0, |r| r.weight);
+        let Some(seen) = seen.filter(|x| x.fresh()) else {
+            skipped.push(Skipped {
+                label,
+                why: "offline".into(),
+            });
+            continue;
+        };
+        let info = seen.info.clone();
+        // What the owner last said we have left there today.
+        if let Some(a) = &info.your_allowance
+            && (a.blocked || a.tokens_left == Some(0) || a.kwh_left.is_some_and(|k| k <= 0.0))
+        {
+            skipped.push(Skipped { label, why: "your allowance there is used up".into() });
+            continue;
+        }
+        let route = s
+            .router
+            .route(id)
+            .or_else(|| s.presence.route(&id))
+            .unwrap_or_else(|| crate::model::route_of(&info));
+        if !(route.available || route.on_demand) {
+            skipped.push(Skipped {
+                label,
+                why: if route.loaded {
+                    "paused".into()
+                } else {
+                    "not available".into()
+                },
+            });
+            continue;
+        }
+        let missing = privacy_missing(s, &peer, &info);
+        if !missing.is_empty() {
+            skipped.push(Skipped {
+                label,
+                why: format!("lacks {}", missing.join(", ")),
+            });
+            continue;
+        }
+        let (model, how) =
+            match crate::model::pick(&route.models, needs, s.started.allow_substitution) {
+                Some(x) => x,
+                // A machine that never loaded its model yet can't advertise ids: let the owner
+                // decide, and retry elsewhere if it turns out not to have it.
+                None if route.models.is_empty() => {
+                    (needs.model.clone().unwrap_or_default(), How::Any)
+                }
+                None => {
+                    let why = needs
+                        .model
+                        .as_ref()
+                        .map_or_else(|| "no known model".into(), |m| format!("doesn't serve {m}"));
+                    skipped.push(Skipped { label, why });
+                    continue;
+                }
+            };
+        if let Some(why) = s.router.cooling(id) {
+            skipped.push(Skipped {
+                label,
+                why: why.into(),
+            });
+            continue;
+        }
+        out.push(Candidate {
+            id,
+            name: peer.name,
+            person: peer.key,
+            device: peer.device,
+            own: peer.own,
+            info,
+            route,
+            model,
+            how,
+            weight,
+        });
+    }
+    (out, skipped)
+}
+
+/// What we owe each person: energy they used on this machine minus what we used on theirs.
+/// Positive = they have used us more, so "even" routes to them.
+fn debts(s: &ClientState) -> HashMap<String, f64> {
+    let mut d: HashMap<String, f64> = HashMap::new();
+    for (k, t) in s.owner.ledger.served() {
+        *d.entry(k).or_default() += t.energy_wh;
+    }
+    for (k, t) in s.owner.ledger.used() {
+        *d.entry(k).or_default() -= t.energy_wh;
+    }
+    d.into_iter().map(|(k, wh)| (k, wh / 1000.0)).collect()
+}
+
+/// The conversation id: an explicit header, or OpenAI's prompt_cache_key (hashed, then
+/// scrubbed from the forwarded body).
+fn session_key(headers: &axum::http::HeaderMap, body: &[u8]) -> Option<String> {
+    if let Some(v) = headers
+        .get("x-inferencebuddy-session")
+        .and_then(|v| v.to_str().ok())
+    {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(v.chars().take(128).collect());
+        }
+    }
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let k = v.get("prompt_cache_key")?.as_str()?.trim();
+    (!k.is_empty()).then(|| blake3::hash(k.as_bytes()).to_hex().to_string())
+}
+
+/// The request body with `model` set to the machine's canonical id.
+fn with_model(body: &[u8], model: &str) -> Vec<u8> {
+    if model.is_empty() {
+        return body.to_vec();
+    }
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
+    };
+    if v.get("model").and_then(|m| m.as_str()) == Some(model) {
+        return body.to_vec();
+    }
+    v["model"] = model.into();
+    serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec())
 }
 
 /// The privacy checks this machine doesn't pass (all of them without a report). Our
@@ -1033,44 +1187,67 @@ fn scrub(body: bytes::Bytes) -> bytes::Bytes {
     serde_json::to_vec(&map).map(bytes::Bytes::from).unwrap_or(body)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Push {
+    /// The full report: history, schedule, groups, privacy.
+    Full,
+    /// Just the route card: availability, models, load.
+    Route,
+}
+
 /// Send our presence to every friend; their replies carry their presence back. A friend
 /// we couldn't reach is retried when its backoff ends (5 s, doubling), not at the next
 /// minute, so two machines that start together find each other within seconds.
+///
+/// Load changes go out as small route cards within about a second; the full report keeps
+/// its minute cadence, so a busy machine no longer rebuilds a fortnight of history per
+/// request.
 pub fn spawn_presence(s: ClientState) {
     let mut changes = s.owner.changes.subscribe();
     let mut friend_changes = s.friends.subscribe();
+    let route_changes = s.owner.route_changes.clone();
     tokio::spawn(async move {
         // Dials made before we reach a relay fail; wait for it briefly.
         let _ = tokio::time::timeout(Duration::from_secs(10), s.endpoint.online()).await;
         let mut targets: Option<Vec<EndpointId>> = None;
+        let mut kind = Push::Full;
         loop {
             // Pushes run in the background; dropping the set would cancel them.
-            push_to(&s, targets.take()).await.detach_all();
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.tick().await;
-            let full = tokio::time::sleep(crate::presence::PUSH_EVERY);
-            tokio::pin!(full);
-            loop {
-                tokio::select! {
-                    r = changes.changed() => {
-                        if r.is_err() { return }
-                        // Let a burst of status changes settle before telling everyone.
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        changes.borrow_and_update();
-                    }
-                    r = friend_changes.changed() => {
-                        if r.is_err() { return }
-                        friend_changes.borrow_and_update();
-                    }
-                    _ = &mut full => {}
-                    _ = tick.tick() => {
-                        let due = retries_due(&s);
-                        if due.is_empty() { continue }
-                        targets = Some(due);
+            push_to(&s, targets.take(), kind).await.detach_all();
+            kind = {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.tick().await;
+                let full = tokio::time::sleep(crate::presence::PUSH_EVERY);
+                tokio::pin!(full);
+                loop {
+                    tokio::select! {
+                        r = changes.changed() => {
+                            if r.is_err() { return }
+                            // Let a burst of status changes settle before telling everyone.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            changes.borrow_and_update();
+                            break Push::Full;
+                        }
+                        _ = route_changes.notified() => {
+                            // Coalesce a burst of requests starting and ending.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            break Push::Route;
+                        }
+                        r = friend_changes.changed() => {
+                            if r.is_err() { return }
+                            friend_changes.borrow_and_update();
+                            break Push::Full;
+                        }
+                        _ = &mut full => break Push::Full,
+                        _ = tick.tick() => {
+                            let due = retries_due(&s);
+                            if due.is_empty() { continue }
+                            targets = Some(due);
+                            break Push::Full;
+                        }
                     }
                 }
-                break;
-            }
+            };
         }
     });
 }
@@ -1091,22 +1268,40 @@ fn retries_due(s: &ClientState) -> Vec<EndpointId> {
 }
 
 pub async fn push_all(s: &ClientState) -> tokio::task::JoinSet<()> {
-    push_to(s, None).await
+    push_to(s, None, Push::Full).await
 }
 
 /// Push our presence to these friends (None = all of them, except those in backoff;
 /// a list = retries, dialed even though they are in backoff).
-async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task::JoinSet<()> {
+async fn push_to(
+    s: &ClientState,
+    only: Option<Vec<EndpointId>>,
+    kind: Push,
+) -> tokio::task::JoinSet<()> {
     let mut set = tokio::task::JoinSet::new();
-    let Ok(body) = serde_json::to_vec(&s.owner.info()) else { return set };
-    let Ok(own_body) = serde_json::to_vec(&s.owner.info_for_own()) else { return set };
     let info = s.owner.info();
+    let own_info = s.owner.info_for_own();
+    let body = match kind {
+        Push::Full => serde_json::to_vec(&info),
+        Push::Route => serde_json::to_vec(&s.owner.route()),
+    };
+    let own_body = match kind {
+        Push::Full => serde_json::to_vec(&own_info),
+        Push::Route => own_info
+            .route
+            .as_ref()
+            .map(serde_json::to_vec)
+            .unwrap_or_else(|| serde_json::to_vec(&s.owner.route())),
+    };
+    let (Ok(body), Ok(own_body)) = (body, own_body) else {
+        return set;
+    };
     for (peer, id) in s.friends.snapshot() {
         // Friends also get the groups they share with us.
         let shares = if peer.own { Vec::new() } else { s.friends.shares_for(&peer.key) };
         let body = if peer.own {
             own_body.clone()
-        } else if shares.is_empty() {
+        } else if kind == Push::Route || shares.is_empty() {
             body.clone()
         } else {
             let mut i = info.clone();
@@ -1117,18 +1312,41 @@ async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task:
         if only.as_ref().is_some_and(|o| !o.contains(&id)) {
             continue;
         }
-        let (s, retry) = (s.clone(), only.is_some());
+        let (s, retry, kind) = (s.clone(), only.is_some(), kind);
         set.spawn(async move {
-            let head = ReqHead { method: "POST".into(), path: proto::PRESENCE_PATH.into(), content_type: None };
+            let path = match kind {
+                Push::Full => proto::PRESENCE_PATH,
+                Push::Route => proto::ROUTE_PATH,
+            };
+            let head = ReqHead {
+                method: "POST".into(),
+                path: path.into(),
+                content_type: None,
+            };
             match open_request_with(&s, id, &head, &body, retry).await {
                 Ok((rh, mut recv)) if rh.status == 200 => {
-                    if let Ok(b) = recv.read_to_end(1024 * 1024).await
-                        && let Ok(info) = serde_json::from_slice::<Info>(&b)
-                    {
-                        s.presence.record(id, info);
+                    let Ok(b) = recv.read_to_end(1024 * 1024).await else {
+                        return;
+                    };
+                    match kind {
+                        Push::Full => {
+                            if let Ok(info) = serde_json::from_slice::<Info>(&b) {
+                                s.presence.record(id, info.clone());
+                                s.router.note_info(id, &info);
+                            }
+                        }
+                        Push::Route => {
+                            if let Ok(route) = serde_json::from_slice::<crate::proto::Route>(&b) {
+                                s.presence.record_route(id, route.clone());
+                                s.router.note_route(id, route);
+                            }
+                        }
                     }
                 }
                 Ok(_) => {}
+                // A lost lightweight update says nothing about being offline; the full
+                // report still expires friends that are really gone.
+                Err(_) if kind == Push::Route => {}
                 Err(_) => s.presence.expire(&id),
             }
         });
@@ -1136,22 +1354,33 @@ async fn push_to(s: &ClientState, only: Option<Vec<EndpointId>>) -> tokio::task:
     set
 }
 
-/// GET /v1/models: every model some friend can serve right now.
+/// GET /v1/models: every model some machine can serve right now, plus the pool names.
 async fn models(State(s): State<ClientState>) -> Response {
     let mut data: Vec<serde_json::Value> = Vec::new();
+    let mut push = |id: &str, owned_by: String, context: Option<u32>| {
+        if id.trim().is_empty() || data.iter().any(|d| d["id"] == id) {
+            return;
+        }
+        let mut m = serde_json::json!({"id": id, "object": "model", "owned_by": owned_by});
+        if let Some(c) = context {
+            m["context_length"] = c.into();
+        }
+        data.push(m);
+    };
+    // Choose-for-me names, so a client can leave routing to the pool.
+    for (name, _) in crate::model::VIRTUALS {
+        push(name, "your pool".into(), None);
+    }
     // This machine's own model first.
     if local_ready(&s) {
-        for m in s.owner.info_for_own().models {
-            if !data.iter().any(|d| d["id"] == m) {
-                data.push(serde_json::json!({"id": m, "object": "model", "owned_by": "you (this machine)"}));
-            }
+        for card in s.owner.model_cards() {
+            push(&card.id, "you (this machine)".into(), card.context);
         }
     }
-    for (friend, _, info) in available_now(&s).into_iter().filter(|(p, _, i)| privacy_missing(&s, p, i).is_empty()) {
-        for m in info.models {
-            if !data.iter().any(|d| d["id"] == m) {
-                data.push(serde_json::json!({"id": m, "object": "model", "owned_by": friend.name}));
-            }
+    let needs = crate::model::Needs::default();
+    for c in candidates(&s, &needs).0 {
+        for card in &c.route.models {
+            push(&card.id, c.label(), card.context);
         }
     }
     Json(serde_json::json!({"object": "list", "data": data})).into_response()
@@ -1210,6 +1439,8 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
         "served": rows(s.owner.ledger.served()),
         "used": rows(used),
         "summary": summary,
+        // Newest first: model, who/which machine, tokens, speed, result.
+        "calls": s.owner.calls.recent(200),
         "energy": {
             "price_per_kwh": e.price_per_kwh,
             "currency": e.currency,
@@ -1227,18 +1458,15 @@ async fn usage_view(State(s): State<ClientState>) -> Response {
     .into_response()
 }
 
-/// Model a request asks for, if any. "any"/"auto"/"" mean whatever is available.
-fn requested_model(body: &[u8]) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let m = v.get("model")?.as_str()?;
-    (!matches!(m, "" | "any" | "auto")).then(|| m.to_string())
-}
-
 async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default();
-    let content_type = req
-        .headers()
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.to_string())
+        .unwrap_or_default();
+    let headers = req.headers().clone();
+    let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
@@ -1250,109 +1478,364 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         return err(StatusCode::NOT_FOUND, "not an allowed /v1 path");
     }
     let body = scrub(body);
-    let model = if method == Method::POST { requested_model(&body) } else { None };
+    let needs = if method == Method::POST {
+        crate::model::needs(&body)
+    } else {
+        Default::default()
+    };
+    let sub = s.started.allow_substitution;
+    let sticky_key = if s.started.sticky_sessions {
+        session_key(&headers, &body)
+    } else {
+        None
+    };
+    let mut last_problem: Option<String> = None;
 
-    // This machine's own model, when it's loaded (or would load for us) and has the model.
+    // What this machine has already used today, for the requester's own limits.
+    if method == Method::POST {
+        let (tokens, wh) = used_today(&s);
+        if let Some(limit) = s.started.client_daily_tokens
+            && tokens >= limit
+        {
+            return err(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "you've used today's {limit} tokens across the pool (change it in Settings)"
+                ),
+            );
+        }
+        if let Some(limit) = s.started.client_daily_kwh
+            && wh >= limit * 1000.0
+        {
+            return err(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("you've used today's {limit} kWh across the pool (change it in Settings)"),
+            );
+        }
+    }
+    // One slot per forwarded request; the rest wait here instead of piling onto friends.
+    let mut slot = s.slots.clone().acquire_owned().await.ok();
+
+    // This machine's own model, when it's loaded (or would load for us) and fits.
     if local_ready(&s)
         && let Some(h) = s.local.clone()
-        && model.as_ref().is_none_or(|m| s.owner.info_for_own().models.iter().any(|x| x == m))
     {
-        let head = ReqHead { method: method.to_string(), path: path.clone(), content_type: content_type.clone() };
-        let me = s.friends.me();
-        let who = Peer { name: "you".into(), key: me.person.clone(), device: crate::identity::hostname(), own: true };
-        let (mut ours, theirs) = tokio::io::duplex(64 * 1024);
-        let (b, w) = (body.to_vec(), who.clone());
-        tokio::spawn(async move {
-            if let Err(e) = h.serve_model(w, head, b, theirs).await {
-                warn!("local request: {e:#}");
+        let cards = s.owner.model_cards();
+        let local_model = match crate::model::pick(&cards, &needs, sub) {
+            Some((m, _)) => Some(m),
+            // Nothing known yet: the owner checks, and its refusal is retryable.
+            None if cards.is_empty() => needs.model.clone(),
+            None => None,
+        };
+        if local_model.is_some() || needs.model.is_none() {
+            let local_body = with_model(&body, local_model.as_deref().unwrap_or(""));
+            let head = ReqHead {
+                method: method.to_string(),
+                path: path.clone(),
+                content_type: content_type.clone(),
+            };
+            let me = s.friends.me();
+            let who = Peer {
+                name: "you".into(),
+                key: me.person.clone(),
+                device: crate::identity::hostname(),
+                own: true,
+            };
+            let (mut ours, theirs) = tokio::io::duplex(64 * 1024);
+            let (b, w) = (local_body.clone(), who.clone());
+            tokio::spawn(async move {
+                if let Err(e) = h.serve_model(w, head, b, theirs).await {
+                    warn!("local request: {e:#}");
+                }
+            });
+            match proto::read_head::<_, RespHead>(&mut ours).await {
+                Ok(rh) if rh.ib_error.as_deref() == Some("path_not_allowed") => {
+                    return err(StatusCode::FORBIDDEN, cut_message_local("path_not_allowed"));
+                }
+                Ok(rh) if rh.ib_error.is_some() => {
+                    // Busy, loading or the wrong model here: a friend may still answer.
+                    let reason = rh.ib_error.unwrap_or_default();
+                    info!(reason = %reason, "local machine passed");
+                    let me = s.friends.me();
+                    record_attempt(&s, "local", "you", &me.person, &who.device, local_model.as_deref().unwrap_or(""), &reason, rh.status);
+                    last_problem = Some("this machine couldn't take it".into());
+                }
+                Ok(rh) => {
+                    return stream_reply(
+                        &s,
+                        "you",
+                        &who.key,
+                        &who.device,
+                        local_model.as_deref().unwrap_or(""),
+                        None,
+                        rh,
+                        ours,
+                        local_body.len(),
+                        slot.take(),
+                    );
+                }
+                Err(e) => {
+                    warn!("local request: {e:#}");
+                    last_problem = Some("this machine's model failed".into());
+                }
             }
-        });
-        match proto::read_head::<_, RespHead>(&mut ours).await {
-            Ok(rh) if rh.ib_error.as_deref() == Some("not_available") => {} // try other machines
-            Ok(rh) if rh.ib_error.is_some() => {
-                let reason = rh.ib_error.unwrap_or_default();
-                let status = StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                return (status, Json(serde_json::json!({"error": {"message": cut_message_local(&reason), "type": "inferencebuddy", "code": reason}})))
-                    .into_response();
-            }
-            Ok(rh) => return stream_reply(&s, "you (this machine)", &who.key, rh, ours, body.len()),
-            Err(e) => warn!("local request: {e:#}"),
         }
     }
 
-    if s.friends.snapshot().is_empty() {
-        let msg = match &model {
-            Some(m) if s.local.is_some() => format!("this machine doesn't serve model \"{m}\" right now, and you have no friends added yet (see GET /v1/models)"),
-            _ if s.local.is_some() => "this machine's model isn't loaded, and you have no friends added yet".to_string(),
+    if s.friends.snapshot().is_empty() && !s.owner.available() {
+        let msg = match &needs.model {
+            Some(m) if s.local.is_some() => format!(
+                "this machine doesn't serve model \"{m}\" right now, and you have no friends added yet (see GET /v1/models)"
+            ),
+            _ if s.local.is_some() => {
+                "this machine's model isn't loaded, and you have no friends added yet".to_string()
+            }
             _ => "no friends added yet: invite a friend or join a group in the app".to_string(),
         };
         return err(StatusCode::SERVICE_UNAVAILABLE, &msg);
     }
-    let available = available_now(&s);
-    let serving_model: Vec<_> = available
-        .iter()
-        // A machine that never loaded its model yet doesn't know its model ids: try it.
-        .filter(|(_, _, i)| model.as_ref().is_none_or(|m| i.models.iter().any(|x| x == m) || (i.on_demand && i.models.is_empty())))
-        .collect();
-    let candidates: Vec<_> =
-        serving_model.iter().copied().filter(|(p, _, i)| privacy_missing(&s, p, i).is_empty()).collect();
-    if candidates.is_empty() && !serving_model.is_empty() {
-        let why: Vec<String> = serving_model
-            .iter()
-            .map(|(f, _, i)| format!("{} lacks {}", f.name, privacy_missing(&s, f, i).join(", ")))
-            .collect();
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &format!("no available friend passes every privacy check: {}", why.join("; ")),
-        );
+
+    let (mut cands, skipped) = candidates(&s, &needs);
+    if cands.is_empty() {
+        return no_machine(&needs, &skipped, &[]);
     }
-    if candidates.is_empty() {
-        let msg = match &model {
-            Some(m) => format!("no available friend is serving model \"{m}\" right now (see GET /v1/models)"),
-            None => "no friend's machine is available right now".into(),
-        };
-        return err(StatusCode::SERVICE_UNAVAILABLE, &msg);
+    let debt = debts(&s);
+    // The pool/* names ask for a policy: fastest, cheapest, largest.
+    let prefer = match needs.virtual_model {
+        Some(crate::model::Virtual::Fast) => crate::config::RoutePrefer::Speed,
+        Some(crate::model::Virtual::Cheap) => crate::config::RoutePrefer::Cheap,
+        _ => s.started.prefer,
+    };
+    crate::router::rank(
+        &mut cands,
+        prefer,
+        &s.router,
+        |p| debt.get(p).copied().unwrap_or(0.0),
+        s.router.seq(),
+        needs.virtual_model,
+    );
+    // A conversation sticks to the machine that first answered it, while it can.
+    if let Some(key) = &sticky_key
+        && let Some(id) = s
+            .router
+            .session(key, Duration::from_secs(s.started.sticky_ttl_s))
+        && let Some(i) = cands.iter().position(|c| c.id == id)
+    {
+        let c = cands.remove(i);
+        cands.insert(0, c);
     }
 
     let mut capped = Vec::new();
-    for (friend, id, _) in candidates {
-        let head = ReqHead { method: method.to_string(), path: path.clone(), content_type: content_type.clone() };
-        match open_request(&s, *id, &head, &body).await {
-            Ok((rh, _)) if rh.ib_error.as_deref() == Some("not_available") => {
-                info!(friend = %friend.name, "no longer available, trying next");
-                s.presence.expire(id);
+    let wait_budget = Duration::from_secs(s.started.client_max_wait_s.max(1));
+    let began = Instant::now();
+    for cand in cands.iter().take(6) {
+        // A cold on-demand machine is worth waiting for, but not past the budget.
+        if !cand.route.loaded && began.elapsed() > wait_budget {
+            info!(friend = %cand.label(), "still cold, past the wait budget");
+            last_problem = Some(format!("{}: still loading", cand.label()));
+            continue;
+        }
+        let mut req_body = body.to_vec();
+        if method == Method::POST {
+            req_body = with_model(&body, &cand.model);
+        }
+        let head = ReqHead {
+            method: method.to_string(),
+            path: path.clone(),
+            content_type: content_type.clone(),
+        };
+        s.router.start(cand.id);
+        // A cold machine may load first; the owner holds the reply head until then, so
+        // bound the wait with `client.max_wait_s` instead of hanging on it.
+        let attempt = if !cand.route.loaded {
+            let left = wait_budget
+                .saturating_sub(began.elapsed())
+                .max(Duration::from_secs(5));
+            match tokio::time::timeout(left, open_request(&s, cand.id, &head, &req_body)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    info!(friend = %cand.label(), "still loading, past the wait budget");
+                    record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "timed_out", 0);
+                    last_problem = Some(format!("{}: still loading", cand.label()));
+                    s.router.finish(cand.id);
+                    s.router
+                        .cool(cand.id, "still loading", Duration::from_secs(10));
+                    continue;
+                }
             }
-            Ok((rh, _)) if rh.ib_error.as_deref() == Some("friend_cap") => {
-                info!(friend = %friend.name, "daily allowance on their machine used up, trying next");
-                capped.push(friend.name.clone());
-            }
-            Ok((rh, _)) if rh.ib_error.is_some() => {
-                let reason = rh.ib_error.unwrap_or_default();
-                let msg = match reason.as_str() {
-                    "session_limit" => "the owner's session time limit was reached",
-                    "owner_returned" => "the machine's owner came back, so the session ended",
-                    "runtime_error" => "the model on the owner's machine failed",
-                    "path_not_allowed" => "that API path isn't shared",
-                    _ => "the owner's machine refused the request",
-                };
-                info!(friend = %friend.name, %reason, "request ended by owner");
-                let status = StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                return (status, Json(serde_json::json!({"error": {"message": msg, "type": "inferencebuddy", "code": reason}})))
-                    .into_response();
-            }
-            Ok((rh, recv)) => return stream_reply(&s, &friend.name, &friend.key, rh, recv, body.len()),
+        } else {
+            open_request(&s, cand.id, &head, &req_body).await
+        };
+        match attempt {
+            Ok((rh, recv)) => match rh.ib_error.as_deref() {
+                // A normal reply, error body included.
+                None if rh.status < 400 => {
+                    if let Some(key) = &sticky_key {
+                        s.router.stick(key, cand.id);
+                    }
+                    return stream_reply(
+                        &s,
+                        &cand.name,
+                        &cand.person,
+                        &cand.device,
+                        &cand.model,
+                        Some(cand.id),
+                        rh,
+                        recv,
+                        req_body.len(),
+                        slot.take(),
+                    );
+                }
+                None if rh.status == 429 || rh.status >= 500 => {
+                    info!(friend = %cand.label(), status = rh.status, "temporary error, trying next");
+                    record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, if rh.status == 429 { "busy" } else { "runtime_error" }, rh.status);
+                    last_problem = Some(format!("{}: HTTP {}", cand.label(), rh.status));
+                    s.router.finish(cand.id);
+                    s.router
+                        .cool(cand.id, "temporary error", Duration::from_secs(10));
+                    if let Some(key) = &sticky_key {
+                        s.router.unstick(key, cand.id);
+                    }
+                }
+                // A caller error (400, 413, ...): another machine won't fix it.
+                None => {
+                    s.router.finish(cand.id);
+                    return stream_reply(
+                        &s,
+                        &cand.name,
+                        &cand.person,
+                        &cand.device,
+                        &cand.model,
+                        Some(cand.id),
+                        rh,
+                        recv,
+                        req_body.len(),
+                        slot.take(),
+                    );
+                }
+                Some("not_available") => {
+                    info!(friend = %cand.label(), "not taking requests, trying next");
+                    record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "not_available", rh.status);
+                    last_problem = Some(format!("{}: not available", cand.label()));
+                    s.router.finish(cand.id);
+                    s.router
+                        .cool(cand.id, "not available", Duration::from_secs(5));
+                }
+                Some("busy") => {
+                    let wait = rh.retry_after_s.unwrap_or(5);
+                    info!(friend = %cand.label(), wait, "busy, trying next");
+                    record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "busy", rh.status);
+                    last_problem = Some(format!("{}: busy", cand.label()));
+                    s.router.finish(cand.id);
+                    s.router
+                        .cool(cand.id, "busy", Duration::from_secs(wait as u64));
+                }
+                Some("friend_cap") => {
+                    info!(friend = %cand.label(), "daily allowance on their machine used up");
+                    record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "friend_cap", rh.status);
+                    capped.push(cand.label());
+                    s.router.finish(cand.id);
+                    s.router
+                        .cool(cand.id, "allowance used up", Duration::from_secs(3600));
+                }
+                Some("model_mismatch") => {
+                    info!(friend = %cand.label(), "does not have that model, trying next");
+                    record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, "model_mismatch", rh.status);
+                    last_problem = Some(format!("{}: doesn't have {}", cand.label(), cand.model));
+                    s.router.finish(cand.id);
+                    s.router
+                        .cool(cand.id, "model mismatch", Duration::from_secs(600));
+                }
+                Some("path_not_allowed") => {
+                    s.router.finish(cand.id);
+                    return err(
+                        StatusCode::FORBIDDEN,
+                        "that API path isn't shared by your friends",
+                    );
+                }
+                Some(reason) => {
+                    let msg = refusal_message(reason);
+                    info!(friend = %cand.label(), reason, "request ended early, trying next");
+                    record_attempt(&s, "used", &cand.name, &cand.person, &cand.device, &cand.model, reason, rh.status);
+                    last_problem = Some(format!("{}: {msg}", cand.label()));
+                    s.router.finish(cand.id);
+                    s.router
+                        .cool(cand.id, reason_static(reason), Duration::from_secs(30));
+                    if let Some(key) = &sticky_key {
+                        s.router.unstick(key, cand.id);
+                    }
+                }
+            },
             Err(e) => {
-                warn!(friend = %friend.name, "unreachable: {e:#}");
-                s.conns.lock().await.remove(id);
-                s.presence.expire(id);
+                warn!(friend = %cand.label(), "unreachable: {e:#}");
+                s.conns.lock().await.remove(&cand.id);
+                s.presence.expire(&cand.id);
+                s.router.finish(cand.id);
+                s.router
+                    .cool(cand.id, "unreachable", Duration::from_secs(10));
+                last_problem = Some(format!("{}: unreachable", cand.label()));
             }
         }
     }
     if !capped.is_empty() {
-        let msg = format!("you've used today's allowance on {}'s machine", capped.join(", "));
+        let msg = format!("you've used today's allowance on {}", capped.join(", "));
         return err(StatusCode::TOO_MANY_REQUESTS, &msg);
     }
-    err(StatusCode::SERVICE_UNAVAILABLE, "no friend's machine is available right now")
+    let had_problem = last_problem.is_some();
+    let mut msg = last_problem
+        .or_else(|| skipped.first().map(|s| format!("{}: {}", s.label, s.why)))
+        .unwrap_or_else(|| "no friend's machine is available right now".into());
+    if !skipped.is_empty() && !had_problem {
+        msg = format!("no machine can take this request ({msg})");
+    }
+    err(StatusCode::SERVICE_UNAVAILABLE, &msg)
+}
+
+/// The friendly explanation when nothing could serve the request.
+fn no_machine(needs: &crate::model::Needs, skipped: &[Skipped], capped: &[String]) -> Response {
+    if !capped.is_empty() {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("you've used today's allowance on {}", capped.join(", ")),
+        );
+    }
+    let detail = skipped
+        .iter()
+        .take(4)
+        .map(|s| format!("{}: {}", s.label, s.why))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let head = match &needs.model {
+        Some(m) => format!("no machine is serving model \"{m}\" right now"),
+        None => "no machine is available right now".into(),
+    };
+    let msg = if detail.is_empty() {
+        head
+    } else {
+        format!("{head} ({detail})")
+    };
+    err(StatusCode::SERVICE_UNAVAILABLE, &msg)
+}
+
+fn refusal_message(reason: &str) -> &'static str {
+    match reason {
+        "session_limit" => "the owner's session time limit was reached",
+        "owner_returned" => "the machine's owner came back, so the session ended",
+        "runtime_error" => "the model on the owner's machine failed",
+        "path_not_allowed" => "that API path isn't shared",
+        _ => "the owner's machine refused the request",
+    }
+}
+
+/// A short, stable cooldown reason (the router keeps `&'static str`).
+fn reason_static(reason: &str) -> &'static str {
+    match reason {
+        "session_limit" => "session limit",
+        "owner_returned" => "owner returned",
+        "runtime_error" => "runtime error",
+        "model_mismatch" => "model mismatch",
+        _ => "refused",
+    }
 }
 
 /// This machine shares a model that is loaded, or would load for our own request.
@@ -1370,18 +1853,83 @@ fn cut_message_local(reason: &str) -> &'static str {
     }
 }
 
-/// A reply streaming to the caller, counting our usage as it goes.
-fn stream_reply<R: tokio::io::AsyncRead + Send + 'static>(s: &ClientState, from: &str, key: &str, rh: RespHead, recv: R, req_len: usize) -> Response {
-    info!(friend = %from, status = rh.status, "forwarding response");
+/// One failed attempt, for the Recent calls table.
+fn record_attempt(s: &ClientState, direction: &str, from: &str, person: &str, device: &str, model: &str, outcome: &str, status: u16) {
+    s.owner.calls.record(crate::calls::Call {
+        at: crate::history::now(),
+        direction: direction.into(),
+        model: model.into(),
+        person: person.into(),
+        name: from.into(),
+        device: device.into(),
+        outcome: outcome.into(),
+        status,
+        ..Default::default()
+    });
+}
+
+/// Tokens and energy this machine has used today (UTC), from the recent-call log.
+fn used_today(s: &ClientState) -> (u64, f64) {
+    let midnight = crate::history::now() / 86_400 * 86_400;
+    s.owner
+        .calls
+        .recent(crate::calls::KEEP)
+        .into_iter()
+        .filter(|c| c.at >= midnight && c.direction != "served")
+        .fold((0, 0.0), |(t, w), c| {
+            (t + c.prompt_tokens + c.completion_tokens, w + c.wh)
+        })
+}
+
+/// A reply streaming to the caller, counting our usage as it goes, learning the machine's
+/// speed, and adding a line to Recent calls.
+#[allow(clippy::too_many_arguments)]
+fn stream_reply<R: tokio::io::AsyncRead + Send + 'static>(
+    s: &ClientState,
+    from: &str,
+    person: &str,
+    device: &str,
+    model: &str,
+    id: Option<EndpointId>,
+    rh: RespHead,
+    recv: R,
+    req_len: usize,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
+    info!(friend = %from, device, model, status = rh.status, "forwarding response");
     let mut resp = Response::builder()
         .status(StatusCode::from_u16(rh.status).unwrap_or(StatusCode::BAD_GATEWAY))
         .header("x-inferencebuddy-friend", from);
+    if !device.is_empty() {
+        resp = resp.header("x-inferencebuddy-device", device);
+    }
+    if !model.is_empty() {
+        resp = resp.header("x-inferencebuddy-model", model);
+    }
     // Count our own usage as the response streams to the caller. The guard records it
     // when the stream ends, including if the caller hangs up.
-    let guard = UsageGuard {
-        counter: Some(crate::usage::Counter::new(rh.content_type.as_deref(), req_len)),
+    let guard = ReplyGuard {
+        counter: Some(crate::usage::Counter::new(
+            rh.content_type.as_deref(),
+            req_len,
+        )),
         owner: s.owner.clone(),
-        key: key.to_string(),
+        router: s.router.clone(),
+        id,
+        key: person.to_string(),
+        call: crate::calls::Call {
+            at: crate::history::now(),
+            direction: if id.is_some() { "used" } else { "local" }.into(),
+            model: model.to_string(),
+            person: person.to_string(),
+            name: from.to_string(),
+            device: device.to_string(),
+            outcome: "done".into(),
+            status: rh.status,
+            ..Default::default()
+        },
+        started: crate::calls::Started::now(),
+        _slot: slot,
     };
     if let Some(ct) = rh.content_type {
         resp = resp.header(header::CONTENT_TYPE, ct);
@@ -1399,19 +1947,41 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(6);
 const BACKOFF_MIN: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 
-struct UsageGuard {
+struct ReplyGuard {
     counter: Option<crate::usage::Counter>,
     owner: Arc<OwnerShared>,
+    router: Arc<crate::router::Router>,
+    id: Option<EndpointId>,
     /// The person's key (our own for our own machines).
     key: String,
+    call: crate::calls::Call,
+    started: crate::calls::Started,
+    /// Held until the reply finishes streaming, so we forward no more than the limit.
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
-impl Drop for UsageGuard {
+impl Drop for ReplyGuard {
     fn drop(&mut self) {
-        if let Some(c) = self.counter.take() {
-            self.owner.ledger.add_used(&self.key, c.finish());
-            // Friends see our totals in our presence: send an update.
-            self.owner.changes.send_modify(|v| *v += 1);
+        let Some(c) = self.counter.take() else { return };
+        let (first, last) = c.times();
+        let tokens = c.finish();
+        let timing =
+            crate::usage::Counter::timing(self.started.instant(), first, last, tokens.completion);
+        let tok_s = timing.and_then(|t| t.decode).map(|(n, s)| n as f64 / s);
+        self.owner.ledger.add_used(&self.key, tokens);
+        self.call.prompt_tokens = tokens.prompt;
+        self.call.completion_tokens = tokens.completion;
+        self.call.estimated = tokens.estimated;
+        self.call.ttft_s = timing.map(|t| t.ttft_secs);
+        self.call.tok_s = tok_s;
+        self.call.secs = self.started.secs();
+        // A local request was already recorded by the owner handler; don't list it twice.
+        if self.id.is_some() {
+            self.owner.calls.record(self.call.clone());
+        }
+        if let Some(id) = self.id {
+            self.router.observe(id, tok_s, self.call.ttft_s);
+            self.router.finish(id);
         }
     }
 }
