@@ -38,11 +38,12 @@ jobs:
         if: failure()
         run: |
           sudo log show --last 10m --info --debug --style compact --predicate 'eventMessage CONTAINS "deny("' | grep -E "sandbox_probe|ibd" | head -40 || true
-          # Trace mode records every operation the probe performs; the output lists what the profile must allow.
-          P=$PWD/target/debug/examples/sandbox_probe
-          sandbox-exec -p '(version 1)(trace "/tmp/probe-trace.sb")' "$P" 18999 18998 /tmp & pid=$!
-          sleep 6; kill $pid || true
-          cat /tmp/probe-trace.sb | head -150 || true
+          # Which commands survive the profile? A system program tells us whether the profile or the probe is at fault.
+          D=$PWD/target/debug; mkdir -p /tmp/ibdx; chmod 700 /tmp/ibdx
+          SPEC="{\"read\":[\"$D/examples\"],\"write\":[\"/tmp/ibdx\"],\"port\":18999,\"status_file\":\"/tmp/ibdx/.sandbox\"}"
+          for c in "/usr/bin/true" "/bin/echo hello" "$D/examples/sandbox_probe 18999 18998 /tmp/ibdx"; do
+            echo "--- $c"; ($D/ibd __sandbox-exec "$SPEC" -- $c 2>&1 & p=$!; sleep 4; kill $p 2>/dev/null; wait $p 2>/dev/null; echo "exit=$?") | head -5
+          done
 
   windows:
     runs-on: windows-latest
