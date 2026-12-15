@@ -135,7 +135,10 @@ fn model_is_confined() {
     assert!(report.contains("profile=blocked"), "the model could read the user's profile: {report}");
     assert!(report.contains("listen=ok"), "the model couldn't listen: {report}");
 
-    // Other programs of this user can't read the model's memory.
+    // Other programs of this user can't read the model's memory. An elevated administrator
+    // with SeDebugPrivilege can (as root can on Linux), and the CI runner's token has it, so
+    // drop it from this process first: this is what an ordinary program of the user sees.
+    drop_debug_privilege();
     let pid: u32 = std::fs::read_to_string(dir.join(".sandbox.pid")).unwrap().trim().parse().unwrap();
     let opened = unsafe { OpenProcess(PROCESS_VM_READ, false, pid) };
     assert!(opened.is_err(), "PROCESS_VM_READ on the model was granted");
@@ -147,4 +150,31 @@ fn model_is_confined() {
     let _ = helper.kill();
     let _ = helper.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn drop_debug_privilege() {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE, LUID},
+            Security::{
+                AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_REMOVED,
+                TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+        core::w,
+    };
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).unwrap();
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(None, w!("SeDebugPrivilege"), &mut luid).unwrap();
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_REMOVED }],
+        };
+        let r = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
+        println!("dropped SeDebugPrivilege: {r:?}");
+        let _ = CloseHandle(token);
+    }
 }
