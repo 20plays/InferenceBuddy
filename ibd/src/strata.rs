@@ -10,8 +10,8 @@
 
 use std::{
     collections::HashMap,
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 use anyhow::Result;
@@ -35,16 +35,23 @@ fn is_state_file(name: &str) -> bool {
 /// Files over this size aren't copied in (state files are tens of KB).
 const MAX_COPY: u64 = 16 << 20;
 
-fn stamp(p: &Path) -> Option<(SystemTime, u64)> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.modified().ok()?, m.len()))
+/// A fingerprint of a file's contents (None: it doesn't exist or can't be read). Compared
+/// by content, not modification time, which can be too coarse to see a quick rewrite.
+fn fingerprint(p: &Path) -> Option<u64> {
+    std::fs::read(p).ok().map(|b| hash(&b))
+}
+
+fn hash(b: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
 }
 
 pub struct Sync {
     real: PathBuf,
     private: PathBuf,
     /// State files as they were when copied in (None: didn't exist).
-    before: HashMap<PathBuf, Option<(SystemTime, u64)>>,
+    before: HashMap<PathBuf, Option<u64>>,
 }
 
 impl Sync {
@@ -85,7 +92,7 @@ impl Sync {
                 }
                 let to = self.real.join(&name).join(&fname);
                 let was = self.before.get(&to).copied().flatten();
-                if stamp(&to) != was {
+                if fingerprint(&to) != was {
                     warn!("{} changed while the model ran; keeping that one", to.display());
                     continue;
                 }
@@ -116,7 +123,7 @@ impl Sync {
     }
 }
 
-fn copy_in(from: &Path, to: &Path, before: &mut HashMap<PathBuf, Option<(SystemTime, u64)>>, root: &Path) {
+fn copy_in(from: &Path, to: &Path, before: &mut HashMap<PathBuf, Option<u64>>, root: &Path) {
     if let Err(e) = std::fs::create_dir_all(to) {
         warn!("{}: {e}", to.display());
         return;
@@ -128,12 +135,12 @@ fn copy_in(from: &Path, to: &Path, before: &mut HashMap<PathBuf, Option<(SystemT
         if t.is_dir() {
             copy_in(&src, &dst, before, root);
         } else if t.is_file() && std::fs::metadata(&src).is_ok_and(|m| m.len() <= MAX_COPY) {
-            // The stamp comes first: a file rewritten during the copy then counts as changed.
+            // One read feeds both the copy and the fingerprint, so a file rewritten during
+            // the copy later counts as changed.
             let state = src.parent() == Some(root) && is_state_file(&e.file_name().to_string_lossy());
-            let stamp_before = stamp(&src);
-            match std::fs::copy(&src, &dst) {
-                Ok(_) if state => {
-                    before.insert(src, stamp_before);
+            match std::fs::read(&src).and_then(|bytes| std::fs::write(&dst, &bytes).map(|()| bytes)) {
+                Ok(bytes) if state => {
+                    before.insert(src, Some(hash(&bytes)));
                 }
                 Ok(_) => {}
                 // Skip one unreadable file rather than start the model without any.
