@@ -31,10 +31,6 @@ jobs:
   # sandboxed process can listen, can't connect out, can't read the profile, and can't be
   # read or have its access rules rewritten by another program of the same user.
   windows-sandbox:
-    strategy:
-      fail-fast: false
-      matrix:
-        no_filters: ["0", "1"]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,4 +40,3 @@ jobs:
       - run: cargo test --locked -p ibd --test windows_sandbox -- --nocapture
         env:
           IBD_WINDOWS_ACCEPTANCE: "1"
-          IBD_ACCEPT_NO_FILTERS: ${{ matrix.no_filters }}

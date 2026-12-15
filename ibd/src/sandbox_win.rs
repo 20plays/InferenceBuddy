@@ -602,12 +602,15 @@ mod wfp {
         Win32::{
             Foundation::HANDLE,
             NetworkManagement::WindowsFilteringPlatform::{
-                FWP_ACTION_BLOCK, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWPM_ACTION0,
-                FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-                FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V6, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
-                FwpmFilterGetByKey0, FwpmFreeMemory0, FwpmTransactionAbort0,
-                FwpmTransactionBegin0, FwpmTransactionCommit0,
+                FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE,
+                FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWPM_ACTION0, FWPM_CONDITION_ALE_PACKAGE_ID,
+                FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+                FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER_FLAGS,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
+                FwpmFilterGetByKey0, FwpmFreeMemory0, FwpmSubLayerAdd0, FwpmSubLayerGetByKey0,
+                FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
             },
             Security::PSID,
         },
@@ -617,10 +620,38 @@ mod wfp {
     use super::wide;
 
     const FWP_SID: FWP_DATA_TYPE = FWP_DATA_TYPE(13);
+    const FWP_UINT32: FWP_DATA_TYPE = FWP_DATA_TYPE(3);
     const RPC_C_AUTHN_DEFAULT: u32 = 0xFFFF_FFFF;
-    const FILTER_V4: GUID = GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a01);
-    const FILTER_V6: GUID = GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a02);
-    const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
+    const FWP_E_NOT_FOUND: [u32; 2] = [0x8032_0003 /* filter */, 0x8032_0005 /* sublayer */];
+    const SUBLAYER: GUID = GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a10);
+
+    /// (key, layer, what it does, permit?, loopback source only?)
+    const FILTERS: [(GUID, GUID, &str, bool); 4] = [
+        (
+            GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a01),
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            "InferenceBuddy model: no outbound connections (IPv4)",
+            false,
+        ),
+        (
+            GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a02),
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            "InferenceBuddy model: no outbound connections (IPv6)",
+            false,
+        ),
+        (
+            GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a03),
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            "InferenceBuddy model: accept local connections (IPv4)",
+            true,
+        ),
+        (
+            GUID::from_u128(0x6f1d5c3a_8b2e_4e0c_9a41_1b7c2d9e5a04),
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            "InferenceBuddy model: accept local connections (IPv6)",
+            true,
+        ),
+    ];
 
     struct Engine(HANDLE);
     impl Engine {
@@ -636,13 +667,13 @@ mod wfp {
         }
     }
 
-    /// Are both filters (IPv4 and IPv6) present?
+    /// Are all the filters present?
     pub fn installed() -> Result<bool, u32> {
         let engine = Engine::open()?;
-        for key in [FILTER_V4, FILTER_V6] {
+        for (key, ..) in FILTERS {
             let mut f: *mut FWPM_FILTER0 = std::ptr::null_mut();
             let r = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut f) };
-            if r == FWP_E_FILTER_NOT_FOUND {
+            if FWP_E_NOT_FOUND.contains(&r) {
                 return Ok(false);
             }
             if r != 0 {
@@ -653,17 +684,37 @@ mod wfp {
         Ok(true)
     }
 
-    /// Add whichever of the two filters is missing, in one transaction. Needs administrator.
+    /// Add whatever is missing, in one transaction. Needs administrator.
+    ///
+    /// Two jobs. The block on connects (above) is what keeps the model from reaching other
+    /// local services. Windows also drops connections *to* a container's listener unless
+    /// something permits them, even with the loopback exemption; the permit is limited to
+    /// connections from this machine. It sits in its own high-priority sublayer with the
+    /// action right cleared, so the isolation sublayer's block can't override it.
     pub fn install(sid: PSID) -> Result<(), u32> {
         let engine = Engine::open()?;
         let r = unsafe { FwpmTransactionBegin0(engine.0, 0) };
         if r != 0 {
             return Err(r);
         }
-        for (key, layer, name) in [
-            (FILTER_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V4, "InferenceBuddy model: no outbound connections (IPv4)"),
-            (FILTER_V6, FWPM_LAYER_ALE_AUTH_CONNECT_V6, "InferenceBuddy model: no outbound connections (IPv6)"),
-        ] {
+        let abort = |r: u32| {
+            unsafe { FwpmTransactionAbort0(engine.0) };
+            Err(r)
+        };
+        let mut sub: *mut FWPM_SUBLAYER0 = std::ptr::null_mut();
+        let got = unsafe { FwpmSubLayerGetByKey0(engine.0, &SUBLAYER, &mut sub) };
+        if got == 0 {
+            unsafe { FwpmFreeMemory0((&mut sub as *mut *mut FWPM_SUBLAYER0).cast()) };
+        } else {
+            let mut name = wide("InferenceBuddy model");
+            let mut layer = FWPM_SUBLAYER0 { subLayerKey: SUBLAYER, flags: 1 /* persistent */, weight: 0xFFFF, ..Default::default() };
+            layer.displayData.name = PWSTR(name.as_mut_ptr());
+            let r = unsafe { FwpmSubLayerAdd0(engine.0, &layer, None) };
+            if r != 0 {
+                return abort(r);
+            }
+        }
+        for (key, layer, name, permit) in FILTERS {
             let mut existing: *mut FWPM_FILTER0 = std::ptr::null_mut();
             let got = unsafe { FwpmFilterGetByKey0(engine.0, &key, &mut existing) };
             if got == 0 {
@@ -671,29 +722,55 @@ mod wfp {
                 continue;
             }
             let mut name_w = wide(name);
-            let mut cond = FWPM_FILTER_CONDITION0 {
+            let v6 = layer == FWPM_LAYER_ALE_AUTH_CONNECT_V6 || layer == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
+            let mut loopback_v6 = FWP_BYTE_ARRAY16 { byteArray16: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] };
+            let mut conds = [FWPM_FILTER_CONDITION0::default(), FWPM_FILTER_CONDITION0::default()];
+            conds[0] = FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_PACKAGE_ID,
                 matchType: FWP_MATCH_EQUAL,
                 ..Default::default()
             };
-            cond.conditionValue.r#type = FWP_SID;
-            cond.conditionValue.Anonymous.sid = sid.0.cast();
+            conds[0].conditionValue.r#type = FWP_SID;
+            conds[0].conditionValue.Anonymous.sid = sid.0.cast();
+            let mut count = 1;
+            if permit {
+                // Only connections that come from this machine itself.
+                conds[1] = FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    ..Default::default()
+                };
+                if v6 {
+                    conds[1].conditionValue.r#type = FWP_BYTE_ARRAY16_TYPE;
+                    conds[1].conditionValue.Anonymous.byteArray16 = &mut loopback_v6;
+                } else {
+                    conds[1].conditionValue.r#type = FWP_UINT32;
+                    conds[1].conditionValue.Anonymous.uint32 = 0x7F00_0001;
+                }
+                count = 2;
+            }
+            let mut flags = FWPM_FILTER_FLAG_PERSISTENT.0;
+            if permit {
+                flags |= FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT.0;
+            }
             let mut filter = FWPM_FILTER0 {
                 filterKey: key,
-                flags: FWPM_FILTER_FLAG_PERSISTENT,
+                flags: FWPM_FILTER_FLAGS(flags),
                 layerKey: layer,
-                numFilterConditions: 1,
-                filterCondition: &mut cond,
-                action: FWPM_ACTION0 { r#type: FWP_ACTION_BLOCK, ..Default::default() },
+                subLayerKey: SUBLAYER,
+                numFilterConditions: count,
+                filterCondition: conds.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: if permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK },
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             filter.displayData.name = PWSTR(name_w.as_mut_ptr());
-            // The weight stays empty: the engine picks one. A block in any sublayer wins
-            // over the loopback exemption's permit.
+            // The weight stays empty: the engine picks one.
             let r = unsafe { FwpmFilterAdd0(engine.0, &filter, None, None) };
             if r != 0 {
-                unsafe { FwpmTransactionAbort0(engine.0) };
-                return Err(r);
+                return abort(r);
             }
         }
         let r = unsafe { FwpmTransactionCommit0(engine.0) };
