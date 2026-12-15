@@ -44,6 +44,11 @@ jobs:
           for c in "/usr/bin/true" "/bin/echo hello" "$D/examples/sandbox_probe 18999 18998 /tmp/ibdx"; do
             echo "--- $c"; ($D/ibd __sandbox-exec "$SPEC" -- $c 2>&1 & p=$!; sleep 4; kill $p 2>/dev/null; wait $p 2>/dev/null; echo "exit=$?") | head -5
           done
+          sleep 3
+          echo "=== denials"
+          sudo log show --last 5m --info --debug --style compact --predicate 'eventMessage CONTAINS "deny("' | grep -E "Sandbox: (true|echo|ibd|sandbox_probe)\(" | sed 's/.*Sandbox: //' | sort | uniq -c | head -40 || true
+          echo "=== trace"
+          (sandbox-exec -p '(version 1)(allow default)(trace "/tmp/t.sb")' /usr/bin/true; cat /tmp/t.sb | head -80) 2>&1 || true
 
   windows:
     runs-on: windows-latest
