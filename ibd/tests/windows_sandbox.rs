@@ -33,6 +33,7 @@ fn wait_for(path: &Path, what: &str, helper: &mut std::process::Child, dir: &Pat
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         println!("  {}: {:?}", f.file_name().to_string_lossy(), std::fs::read_to_string(f.path()).unwrap_or_default());
     }
+    println!("{}", String::from_utf8_lossy(&Command::new("icacls").arg(r"C:\").output().unwrap().stdout));
     let mut p = Some(dir.join("sandbox_probe.exe"));
     while let Some(q) = p {
         let out = Command::new("icacls").arg(&q).output().unwrap();
@@ -78,6 +79,15 @@ fn model_is_confined() {
         "port": listen_port,
         "status_file": status_file,
     });
+    // First, can the container run a system program at all? (Tells apart a broken sandbox
+    // from a file the container can't reach.)
+    let sys = Command::new(ibd)
+        .args(["__sandbox-exec", &spec.to_string(), "--", r"C:\Windows\System32\whoami.exe"])
+        .env("IBD_SANDBOX_TRACE", "1")
+        .output()
+        .unwrap();
+    println!("system program in the container: {:?} {}{}", sys.status, String::from_utf8_lossy(&sys.stdout), String::from_utf8_lossy(&sys.stderr));
+    let _ = std::fs::remove_file(&status_file);
     let mut helper = Command::new(ibd)
         .args(["__sandbox-exec", &spec.to_string(), "--", probe.to_str().unwrap()])
         .args([listen_port.to_string(), victim_port.to_string(), dir.to_string_lossy().into_owned()])
