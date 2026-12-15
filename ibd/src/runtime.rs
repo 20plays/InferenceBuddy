@@ -56,6 +56,7 @@ pub struct Runtime {
     private: Option<PathBuf>,
     /// Strata's learned state, copied back when the model has stopped.
     strata: Option<crate::strata::Sync>,
+    cache_home: Option<PathBuf>,
     pub privacy: RunPrivacy,
 }
 
@@ -66,7 +67,7 @@ impl Runtime {
             http: reqwest::Client::new(),
             key: Arc::new(RwLock::new(None)),
         };
-        Self { key, profile, link, child: None, private: None, strata: None, privacy: RunPrivacy::default() }
+        Self { key, profile, link, child: None, private: None, strata: None, cache_home: None, privacy: RunPrivacy::default() }
     }
 
     pub fn link(&self) -> Link {
@@ -171,7 +172,24 @@ impl Runtime {
         let (prog, args) = if self.profile.sandbox {
             let private = crate::sandbox::private_dir("model")?;
             self.private = Some(private.clone());
-            let spec = match self.sandbox_spec(&start, &private) {
+            let mut extra_read = Vec::new();
+            if crate::inspect::inspect(&start, self.profile.cwd.as_deref()).engine.as_deref().is_some_and(crate::inspect::is_strata)
+                && let Some(real) = crate::inspect::strata_cache_dir().and_then(|d| d.parent().map(Path::to_path_buf))
+            {
+                // The model learns in a private copy of Strata's cache folder; see strata.rs.
+                match crate::strata::Sync::start(&real, &private) {
+                    Ok((sync, cache)) => {
+                        self.strata = Some(sync);
+                        self.cache_home = Some(cache);
+                    }
+                    Err(e) => {
+                        // At least let it read what was learned.
+                        warn!("not sharing what Strata learns (it can still read it): {e}");
+                        extra_read.extend(crate::inspect::strata_cache_dir());
+                    }
+                }
+            }
+            let spec = match self.sandbox_spec(&start, &private, extra_read) {
                 Ok(s) => s,
                 Err(e) => {
                     self.cleanup();
@@ -180,6 +198,14 @@ impl Runtime {
             };
             status_file = Some(spec.status_file.clone());
             privacy.writes = spec.write.iter().skip(1).map(|p| shown_path(p)).collect();
+            if self.strata.is_some()
+                && let Some(d) = crate::inspect::strata_cache_dir()
+            {
+                // What ibd copies back after the run, so friends see it.
+                let d = shown_path(&d);
+                privacy.writes.push(format!("{d}profile-*.f32"));
+                privacy.writes.push(format!("{d}strata-*.json"));
+            }
             let (p, a) = crate::sandbox::wrap(&start, &spec, self.profile.no_swap)?;
             (p.into_os_string(), a)
         } else {
@@ -196,17 +222,8 @@ impl Runtime {
             .kill_on_drop(true);
         if let Some(private) = &self.private {
             cmd.env("TMPDIR", private);
-            if crate::inspect::inspect(&start, self.profile.cwd.as_deref()).engine.as_deref().is_some_and(crate::inspect::is_strata)
-                && let Some(real) = crate::inspect::strata_cache_dir().and_then(|d| d.parent().map(Path::to_path_buf))
-            {
-                // The model learns in a private copy of Strata's cache folder; see strata.rs.
-                match crate::strata::Sync::start(&real, private) {
-                    Ok((sync, cache)) => {
-                        self.strata = Some(sync);
-                        cmd.env("XDG_CACHE_HOME", cache);
-                    }
-                    Err(e) => warn!("not sharing Strata's learned state: {e}"),
-                }
+            if let Some(cache) = &self.cache_home {
+                cmd.env("XDG_CACHE_HOME", cache);
             }
         }
         if let Some(var) = &self.profile.api_key_env {
@@ -317,7 +334,9 @@ impl Runtime {
         let Some(pid) = child.id() else { return self.cleanup() };
         let pgid = Pid::from_raw(pid as i32);
         let _ = killpg(pgid, Signal::SIGTERM);
-        let timeout = Duration::from_secs(self.profile.stop_timeout_s);
+        // Strata saves what it learned while stopping: don't cut that short.
+        let stop_s = if self.strata.is_some() { self.profile.stop_timeout_s.max(40) } else { self.profile.stop_timeout_s };
+        let timeout = Duration::from_secs(stop_s);
         match tokio::time::timeout(timeout, child.wait()).await {
             Ok(_) => info!(runtime = %self.key, "runtime stopped"),
             Err(_) => {
@@ -334,6 +353,7 @@ impl Runtime {
     /// Forget the run's API key and delete its private folder.
     fn cleanup(&mut self) {
         *self.link.key.write().unwrap() = None;
+        self.cache_home = None;
         if let Some(sync) = self.strata.take() {
             sync.finish();
         }
@@ -345,12 +365,13 @@ impl Runtime {
         self.privacy = RunPrivacy::default();
     }
 
-    fn sandbox_spec(&self, start: &[String], private: &Path) -> Result<crate::sandbox::Spec> {
+    fn sandbox_spec(&self, start: &[String], private: &Path, extra_read: Vec<PathBuf>) -> Result<crate::sandbox::Spec> {
         let port = reqwest::Url::parse(&self.link.endpoint)
             .ok()
             .and_then(|u| u.port_or_known_default())
             .context("endpoint has no port")?;
         let mut read: Vec<PathBuf> = self.profile.read.iter().map(|p| expand_tilde(p).into()).collect();
+        read.extend(extra_read);
         if let Some(dir) = Path::new(&start[0]).parent() {
             read.push(dir.to_path_buf());
         }
