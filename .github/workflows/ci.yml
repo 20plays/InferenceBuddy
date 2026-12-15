@@ -30,6 +30,10 @@ jobs:
       - run: cargo build --locked --workspace
       - name: ibd can read this Mac (prints its specs and which recipes fit)
         run: ./target/debug/ibd recipes
+      # Runs the Seatbelt sandbox for real: a sandboxed process may listen on its port and
+      # nothing else (no connecting out, no reading or writing the home folder).
+      - run: cargo build --locked -p ibd --example sandbox_probe
+      - run: cargo test --locked -p ibd --test macos_sandbox -- --nocapture
 
   windows:
     runs-on: windows-latest

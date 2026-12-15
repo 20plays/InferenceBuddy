@@ -11,9 +11,15 @@ fn main() {
     let victim_addr = format!("127.0.0.1:{victim}").parse().unwrap();
     let connect = TcpStream::connect_timeout(&victim_addr, Duration::from_secs(3));
     report += &format!("connect={}\n", if connect.is_ok() { "open" } else { "blocked" });
-    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+    let profile = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
     let read = std::fs::read_dir(&profile);
     report += &format!("profile={}\n", if read.is_ok() { "readable" } else { "blocked" });
+    // Writing next to the user's data must fail too (macOS test; the Windows one checks
+    // the profile above).
+    let probe_file = PathBuf::from(&profile).join(".ibd-probe-write");
+    let wrote = std::fs::write(&probe_file, "x").is_ok();
+    let _ = std::fs::remove_file(&probe_file);
+    report += &format!("write={}\n", if wrote { "allowed" } else { "blocked" });
     let listener = match TcpListener::bind(format!("127.0.0.1:{listen}")) {
         Ok(l) => {
             report += "listen=ok\n";

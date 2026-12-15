@@ -313,25 +313,40 @@ mod windows {
     }
 }
 
-/// macOS. There is no sandbox here yet (the plan is Seatbelt, `sandbox-exec` with a profile),
-/// so the model starts as an ordinary process and no status file is written: the posture
-/// then reads "none", the `sandboxed`, `no_swap` and `ptrace_restricted` checks fail, and
-/// this Mac can run a model for its owner but doesn't share it with friends.
+/// macOS: a Seatbelt profile (see `sandbox_mac.rs`), applied by the same `__sandbox-exec`
+/// helper the other platforms use. macOS still can't promise the model stays out of swap or
+/// that another program of this user can't read its memory, so `no_swap` and
+/// `ptrace_restricted` keep failing and a Mac doesn't share until those are decided.
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
     use std::os::unix::process::CommandExt;
 
-    /// Only the Linux and Windows helpers are started through `__sandbox-exec`; nothing on
-    /// macOS ever runs it.
+    /// Entry point of `ibd __sandbox-exec SPEC -- CMD...`. Runs before any async runtime.
     pub fn exec_main() -> Result<()> {
-        anyhow::bail!("there is no model sandbox on macOS yet")
+        let args: Vec<OsString> = std::env::args_os().collect();
+        let spec: Spec = serde_json::from_str(args.get(2).and_then(|a| a.to_str()).context("missing spec")?)?;
+        if args.get(3).is_none_or(|a| a != "--") || args.len() < 5 {
+            anyhow::bail!("usage: ibd {EXEC_ARG} SPEC -- COMMAND...");
+        }
+        nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)?;
+        match crate::sandbox_mac::apply(&spec) {
+            Ok(()) => std::fs::write(&spec.status_file, "full")?,
+            Err(e) => {
+                // The reason reaches the owner in the "runtime exited" message.
+                let _ = std::fs::write(&spec.status_file, format!("{e:#}"));
+                return Err(e);
+            }
+        }
+        let err = std::process::Command::new(&args[4]).args(&args[5..]).exec();
+        Err(err).with_context(|| format!("exec {:?}", args[4]))
     }
 
-    /// Start the program as it is. See the module note.
-    pub fn wrap(start: &[String], _spec: &Spec, _no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
-        let prog = start.first().context("the profile has no start command")?;
-        Ok((PathBuf::from(prog), start[1..].iter().map(OsString::from).collect()))
+    /// The program and arguments that start `start` inside the sandbox: ibd itself, as the helper.
+    pub fn wrap(start: &[String], spec: &Spec, _no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
+        let mut args: Vec<OsString> = vec![EXEC_ARG.into(), serde_json::to_string(spec)?.into(), "--".into()];
+        args.extend(start.iter().map(OsString::from));
+        Ok((own_exe()?, args))
     }
 
     /// A private folder in this user's temp folder (`$TMPDIR`, mode 0700, on disk and not in
