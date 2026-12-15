@@ -347,8 +347,9 @@ fn configure(process: HANDLE, job: HANDLE, sid: PSID) -> Result<()> {
         bail!("the model did not start in an AppContainer");
     }
     harden_process(process)?;
-    if !dacl_is_hardened(process) {
-        bail!("the model's process DACL doesn't deny memory access");
+    let sddl = dacl_sddl(process);
+    if !sddl.as_deref().is_some_and(sddl_is_hardened) {
+        bail!("the model's process DACL doesn't deny memory access (it reads back as {})", sddl.unwrap_or_default());
     }
     let _ = sid;
     Ok(())
@@ -953,18 +954,33 @@ pub fn process_dacl_hardened(pid: u32) -> bool {
 }
 
 fn dacl_is_hardened(process: HANDLE) -> bool {
+    dacl_sddl(process).is_some_and(|sddl| sddl_is_hardened(&sddl))
+}
+
+/// Does this DACL (in SDDL form) deny the owner memory access and limit their own rights?
+fn sddl_is_hardened(sddl: &str) -> bool {
+    let owner = crate::fs_private::user_sid_string().unwrap_or_default();
+    let deny = format!("D;;0x{DENIED:x};;;{owner}");
+    let sddl = sddl.to_ascii_uppercase();
+    // Both the denial and the owner-rights limit must be there, or the owner could just
+    // rewrite the DACL.
+    sddl.contains(&deny.to_ascii_uppercase()) && sddl.contains("(A;;RC;;;OW)")
+}
+
+/// The process's DACL as SDDL text.
+fn dacl_sddl(process: HANDLE) -> Option<String> {
     unsafe {
         let mut size = 0u32;
         let _ = GetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION.0, None, 0, &mut size);
         if size == 0 {
-            return false;
+            return None;
         }
         let mut buf = vec![0u8; size as usize];
         let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr().cast());
         if GetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION.0, Some(sd), size, &mut size)
             .is_err()
         {
-            return false;
+            return None;
         }
         // The SDDL form is the simplest way to inspect the ACEs we wrote.
         let mut text = windows::core::PWSTR::null();
@@ -976,16 +992,11 @@ fn dacl_is_hardened(process: HANDLE) -> bool {
             None,
         );
         if r.is_err() {
-            return false;
+            return None;
         }
         let sddl = text.to_string().unwrap_or_default();
         let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        let owner = crate::fs_private::user_sid_string().unwrap_or_default();
-        let deny = format!("D;;0x{DENIED:x};;;{owner}");
-        let sddl = sddl.to_ascii_uppercase();
-        // Both the denial and the owner-rights limit must be there, or the owner could just
-        // rewrite the DACL.
-        sddl.contains(&deny.to_ascii_uppercase()) && sddl.contains("(A;;RC;;;OW)")
+        Some(sddl)
     }
 }
 
