@@ -36,7 +36,7 @@ jobs:
       - run: cargo test --locked -p ibd --test macos_sandbox -- --nocapture
       - name: What the sandbox refused (only if the test failed)
         if: failure()
-        run: sudo log show --last 10m --style compact --predicate 'sender == "Sandbox" OR process == "sandboxd" OR eventMessage CONTAINS "deny"' | grep -i "sandbox_probe\|ibd" | head -60
+        run: sudo log show --last 5m --info --debug --style compact --predicate 'eventMessage CONTAINS "deny("' | tail -80 || true
 
   windows:
     runs-on: windows-latest
