@@ -53,7 +53,15 @@ fn model_is_confined() {
     assert!(probe.exists(), "build the example first: cargo build --example sandbox_probe");
 
     // One-time elevated setup.
-    let setup = Command::new(ibd).arg("sandbox-setup").output().unwrap();
+    // The first pass leaves the connect filter out: if ibd then reaches the listener, the
+    // filter is what breaks it; if not, the loopback exemption itself isn't enough.
+    let no_filters = std::env::var("IBD_ACCEPT_NO_FILTERS").as_deref() == Ok("1");
+    let mut setup_cmd = Command::new(ibd);
+    setup_cmd.arg("sandbox-setup").env("IBD_SANDBOX_TRACE", "1");
+    if no_filters {
+        setup_cmd.env("IBD_SANDBOX_NO_FILTERS", "1");
+    }
+    let setup = setup_cmd.output().unwrap();
     println!("setup: {}{}", String::from_utf8_lossy(&setup.stdout), String::from_utf8_lossy(&setup.stderr));
     assert!(setup.status.success(), "sandbox-setup failed (is this an elevated shell?)");
 
@@ -103,6 +111,7 @@ fn model_is_confined() {
             .args([listen_port.to_string(), victim_port.to_string(), dir.to_string_lossy().into_owned()])
             .env("IBD_SANDBOX_TRACE", "1")
             .env("IBD_SANDBOX_CAPS", caps)
+            .envs(no_filters.then_some(("IBD_SANDBOX_NO_FILTERS", "1")))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

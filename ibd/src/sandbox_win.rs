@@ -137,6 +137,11 @@ pub fn exec_main() -> Result<()> {
 }
 
 /// Apply the sandbox, start the model, wait for it, and return its exit code.
+/// Experiment switches work only together with IBD_SANDBOX_TRACE.
+fn debug_flag(name: &str) -> bool {
+    std::env::var_os("IBD_SANDBOX_TRACE").is_some() && std::env::var_os(name).is_some()
+}
+
 /// Progress notes on stderr, for the acceptance test and for debugging (IBD_SANDBOX_TRACE=1).
 fn trace(step: &str) {
     if std::env::var_os("IBD_SANDBOX_TRACE").is_some() {
@@ -158,7 +163,7 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
         );
     }
     trace("filters");
-    match wfp::installed() {
+    match if debug_flag("IBD_SANDBOX_NO_FILTERS") { Ok(true) } else { wfp::installed() } {
         Ok(true) => {}
         Ok(false) => bail!(
             "the model's outbound connections aren't blocked yet. Run `ibd sandbox-setup` once as \
@@ -721,7 +726,8 @@ pub fn setup() -> Result<String> {
             ));
         }
     }
-    let filtered = wfp::install(sid);
+    // Experiments only (acceptance test): leave the connect filter out.
+    let filtered = if debug_flag("IBD_SANDBOX_NO_FILTERS") { Ok(()) } else { wfp::install(sid) };
     unsafe {
         let _ = LocalFree(Some(HLOCAL(list.cast())));
         let _ = FreeSid(sid);
