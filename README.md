@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/brand/logo.svg" width="96" alt="InferenceBuddy logo">
+
 # InferenceBuddy
 
 **Your friends' GPUs, while they're not using them.**

@@ -217,6 +217,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let (home, default_home) = api::home();
     let api = Api::new(home.clone());
     let ui = AppWindow::new()?;
+    // Matches inferencebuddy.desktop, so the taskbar shows the app's icon (Wayland). Needs
+    // the platform (made with the window) and must come before the window is shown.
+    let _ = slint::set_xdg_app_id("inferencebuddy");
     if let Ok(t) = std::env::var("IBAPP_THEME") {
         Theme::get(&ui).set_dark(t != "light");
     }

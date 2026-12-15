@@ -15,6 +15,7 @@ BASE="${IB_BASE_URL:-$REPO_URL/latest/download}"
 DIR="${IB_INSTALL_DIR:-$HOME/.local/lib/inferencebuddy}"
 BIN="$HOME/.local/bin"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_MARK="# Written by the InferenceBuddy installer."
 
@@ -40,7 +41,7 @@ if [ "$mode" = uninstall ]; then
     for f in "$UNIT_DIR/ibd.service"; do
         if [ -f "$f" ] && head -n1 "$f" | grep -q "^# Written by the InferenceBuddy"; then rm -f "$f"; fi
     done
-    rm -f "$BIN/ibd" "$BIN/inferencebuddy" "$APPS/inferencebuddy.desktop"
+    rm -f "$BIN/ibd" "$BIN/inferencebuddy" "$APPS/inferencebuddy.desktop" "$ICONS/inferencebuddy.svg"
     rm -rf "$DIR"
     say "InferenceBuddy is removed. Your data (friends, settings, history) is still in ~/.local/share/inferencebuddy; delete that folder too to forget everything."
     exit 0
@@ -89,14 +90,24 @@ files=$(for p in $progs; do printf '"%s",' "$p"; done)
 printf '{\n  "files": [%s],\n  "version": "%s"\n}\n' "${files%,}" "$version" > "$DIR/install.json"
 
 if [ "$mode" = desktop ]; then
-    mkdir -p "$APPS"
+    mkdir -p "$APPS" "$ICONS"
+    cat > "$ICONS/inferencebuddy.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="116" fill="#3a63f0"/>
+  <circle cx="256" cy="256" r="138" fill="none" stroke="#ffffff" stroke-opacity="0.4" stroke-width="28"/>
+  <circle cx="158.4" cy="158.4" r="42" fill="#ffffff"/>
+  <circle cx="353.6" cy="353.6" r="42" fill="#ffffff"/>
+  <path d="M276 156 202 270h58l-22 86 74-116h-58z" fill="#ffffff" stroke="#ffffff" stroke-width="12" stroke-linejoin="round"/>
+</svg>
+SVG
     cat > "$APPS/inferencebuddy.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=InferenceBuddy
 Comment=Share your idle AI machine with friends
 Exec=$DIR/inferencebuddy
-Icon=network-workgroup
+Icon=inferencebuddy
+StartupWMClass=inferencebuddy
 Categories=Network;Utility;
 EOF
     # The app manages the service: point a unit it wrote at this ibd, and restart a running
