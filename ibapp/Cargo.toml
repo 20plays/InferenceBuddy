@@ -21,7 +21,13 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 
 [target.'cfg(windows)'.dependencies]
 arboard = { version = "3", default-features = false }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 
 [build-dependencies]

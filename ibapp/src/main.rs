@@ -45,6 +45,7 @@ enum Cmd {
     UseProfile(String),
     TestProfile(editor::Form),
     SetAutostart(bool),
+    SetupHosting,
     Restart,
     UpdateNow,
     UpdateMachine(String),
@@ -223,7 +224,7 @@ fn own_exe() -> std::io::Result<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let p = std::fs::read_link("/proc/self/exe")?;
-        Ok(PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")))
+        Ok(std::path::PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")))
     }
     #[cfg(windows)]
     {
@@ -246,6 +247,7 @@ fn main() -> Result<(), slint::PlatformError> {
         Theme::get(&ui).set_dark(t != "light");
     }
     ui.set_endpoint(format!("{}/v1", api.base).into());
+    ui.set_windows_os(cfg!(windows));
 
     let sched = Rc::new(VecModel::<WinRow>::default());
     let hours = Rc::new(VecModel::<WinRow>::default());
@@ -341,6 +343,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_delete_profile, |k| Cmd::DeleteProfile(k.into()));
     on!(on_use_profile, |k| Cmd::UseProfile(k.into()));
     on!(on_set_autostart, |v| Cmd::SetAutostart(v));
+    on!(on_setup_hosting, | | Cmd::SetupHosting);
     on!(on_restart_ibd, | | Cmd::Restart);
     on!(on_update_now, | | Cmd::UpdateNow);
     on!(on_update_machine, |id| Cmd::UpdateMachine(id.to_string()));
@@ -1120,6 +1123,10 @@ impl Worker {
             }
             Cmd::SetAutostart(on) => match self.svc.set_autostart(on) {
                 Ok(()) => self.toast(if on { "InferenceBuddy starts when you log in." } else { "It won't start at login any more." }, 2),
+                Err(e) => self.toast(e, 4),
+            },
+            Cmd::SetupHosting => match self.svc.setup_hosting() {
+                Ok(m) => self.toast(format!("{m} Sharing starts on its own within half a minute."), 2),
                 Err(e) => self.toast(e, 4),
             },
             Cmd::Restart if self.target.is_some() => {

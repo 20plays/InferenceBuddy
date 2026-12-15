@@ -42,6 +42,12 @@ impl Service {
         imp::how(self)
     }
 
+    /// Windows: the one-time, elevated setup that lets the model's AppContainer use
+    /// loopback. The app offers it from the sharing card; Linux needs nothing.
+    pub fn setup_hosting(&self) -> Result<String, String> {
+        imp::setup_hosting(self)
+    }
+
     pub fn log(&self, lines: usize) -> String {
         strip_colors(&imp::log(self, lines))
     }
@@ -228,6 +234,10 @@ WantedBy=graphical-session.target\n",
         let bin = ibd_binary().ok_or("couldn't find the ibd program")?;
         install_unit(s, &bin)?;
         systemctl(&[if on { "enable" } else { "disable" }, UNIT]).map(|_| ())
+    }
+
+    pub fn setup_hosting(_s: &Service) -> Result<String, String> {
+        Ok("Nothing to set up: the Linux sandbox needs no one-time setup.".into())
     }
 
     pub fn how(s: &Service) -> &'static str {
@@ -447,6 +457,73 @@ mod imp {
 
     pub fn how(_s: &Service) -> &'static str {
         "in the background (Windows)"
+    }
+
+    /// Run `ibd sandbox-setup` elevated and wait for it. The child can't share our console,
+    /// so it writes its message to a temporary file. A cancelled UAC prompt changes nothing.
+    pub fn setup_hosting(s: &Service) -> Result<String, String> {
+        use windows::{
+            Win32::{
+                Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0},
+                System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+                UI::{
+                    Shell::{
+                        SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+                    },
+                    WindowsAndMessaging::SW_HIDE,
+                },
+            },
+            core::PCWSTR,
+        };
+
+        let bin = ibd_binary().ok_or("couldn't find ibd.exe. Install it next to this app or on your PATH.")?;
+        let report = std::env::temp_dir().join(format!("inferencebuddy-setup-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&report);
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let verb = wide("runas");
+        let file = wide(&bin.to_string_lossy());
+        let params = wide(&format!(
+            "--home \"{}\" sandbox-setup --report \"{}\"",
+            s.home.display(),
+            report.display()
+        ));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+            let _ = std::fs::remove_file(&report);
+            return Err(if unsafe { GetLastError() } == ERROR_CANCELLED {
+                "Setup wasn't allowed. Hosting needs this once: approve the administrator prompt."
+                    .into()
+            } else {
+                format!("couldn't start the setup: {e}")
+            });
+        }
+        let process = info.hProcess;
+        if process.is_invalid() {
+            return Err("couldn't start the setup".into());
+        }
+        let wait = unsafe { WaitForSingleObject(process, 120_000) };
+        let mut code = 1u32;
+        let _ = unsafe { GetExitCodeProcess(process, &mut code) };
+        let _ = unsafe { CloseHandle(process) };
+        let text = std::fs::read_to_string(&report).unwrap_or_default();
+        let _ = std::fs::remove_file(&report);
+        let text = text.trim();
+        if wait != WAIT_OBJECT_0 {
+            return Err("setup didn't finish".into());
+        }
+        if code == 0 {
+            Ok(if text.is_empty() { "Hosting setup is done.".into() } else { text.to_string() })
+        } else {
+            Err(if text.is_empty() { "setup failed".into() } else { text.to_string() })
+        }
     }
 
     pub fn log(s: &Service, lines: usize) -> String {

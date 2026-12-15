@@ -411,7 +411,24 @@ impl Controller {
                                 self.runtime.stop().await;
                                 let why = missing.join(", ");
                                 warn!(missing = %why, "not sharing: this machine doesn't pass every privacy check");
-                                let hint = if missing.contains(&"no_swap") { crate::sandbox::swap_hint() } else { "" };
+                                let mut hint = String::new();
+                                if missing.contains(&"no_swap") {
+                                    hint.push_str(crate::sandbox::swap_hint());
+                                }
+                                #[cfg(windows)]
+                                {
+                                    if missing.contains(&"sandboxed") {
+                                        hint.push_str(
+                                            " (run `ibd sandbox-setup` once as administrator, or use the app's \
+                                             Set up hosting button)",
+                                        );
+                                    }
+                                    if missing.contains(&"managed") {
+                                        hint.push_str(
+                                            " (Windows Error Reporting keeps crash dumps: turn LocalDumps off)",
+                                        );
+                                    }
+                                }
                                 self.shared.set_status(format!("not sharing: lacks {why}{hint}"));
                                 self.shared.stay_off.store(true, Ordering::SeqCst);
                                 continue;

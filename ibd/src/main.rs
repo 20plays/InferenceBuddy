@@ -106,7 +106,11 @@ enum Cmd {
     },
     /// Windows: allow the model's sandbox to use the local network. Run once as
     /// administrator; the app offers this too. Does nothing on Linux.
-    SandboxSetup,
+    SandboxSetup {
+        /// Write the result here as well (the app reads it; ShellExecute can't capture stdout).
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -198,11 +202,24 @@ async fn async_main() -> Result<()> {
             .await??
         }
         Cmd::Run { force_idle } => run(&home, force_idle).await?,
-        Cmd::SandboxSetup => {
+        Cmd::SandboxSetup { report } => {
             #[cfg(windows)]
-            println!("{}", sandbox_win::setup()?);
+            {
+                let result = sandbox_win::setup();
+                if let Some(path) = &report {
+                    let text = match &result {
+                        Ok(m) => m.clone(),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    let _ = std::fs::write(path, text);
+                }
+                println!("{}", result?);
+            }
             #[cfg(not(windows))]
-            println!("Nothing to set up: the Linux sandbox needs no one-time setup.");
+            {
+                let _ = report;
+                println!("Nothing to set up: the Linux sandbox needs no one-time setup.");
+            }
         }
     }
     Ok(())

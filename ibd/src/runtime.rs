@@ -231,7 +231,11 @@ impl Runtime {
             cmd.env("TMPDIR", private);
             #[cfg(windows)]
             {
-                cmd.env("TEMP", private).env("TMP", private);
+                cmd.env("TEMP", private)
+                    .env("TMP", private)
+                    // CUDA compiles kernels on first use; keep that cache in the folder
+                    // the container may write, instead of the owner's profile.
+                    .env("CUDA_CACHE_PATH", private.join("cuda"));
             }
             if let Some(cache) = &self.cache_home {
                 cmd.env("XDG_CACHE_HOME", cache);
