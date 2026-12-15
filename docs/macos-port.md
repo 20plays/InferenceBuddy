@@ -17,12 +17,16 @@ silicon). Intel Macs are not a target.
 
 ## What does not exist yet
 
-**The model sandbox.** The plan is Seatbelt (`sandbox-exec` with a profile that allows no
-outbound network, listening only on the model's port, and a read allow-list). Until it is
-written, `sandbox::wrap` starts the model as an ordinary process and writes no status file, so
-the posture reads `none`. Three of the six privacy checks fail (`sandboxed`, `no_swap`,
-`ptrace_restricted`) and the machine does not share. That is the existing fail-closed rule, not
-a macOS special case.
+**A complete posture.** The model sandbox exists (Seatbelt, `ibd/src/sandbox_mac.rs`): deny by
+default; read system folders and the profile's folders; write only the private folder; listen on the
+model's one loopback port; no outbound network. CI runs it on a real Apple silicon runner
+(`ibd/tests/macos_sandbox.rs`): a sandboxed process listens and answers, and cannot connect out or
+read or write the home folder. What CI cannot check is a real model on the GPU: Metal and its IOKit
+and Mach services are allowed broadly for now, to be narrowed once denials can be watched on a Mac
+(`log stream --predicate 'eventMessage CONTAINS "deny("'`).
+
+Two of the six privacy checks still fail (`no_swap`, `ptrace_restricted`), so a Mac does not share.
+That is the existing fail-closed rule, not a macOS special case.
 
 Open decisions for the owner:
 
@@ -34,7 +38,7 @@ Open decisions for the owner:
 
 ## Still to do
 
-- Seatbelt sandbox and the posture checks above.
+- Narrow the sandbox's Mach and IOKit rules, and the two posture checks above.
 - Packaging: a `.app` bundle, ad-hoc signing at least; notarization needs an Apple developer
   account. The installer script and `release.yml` have no macOS branch.
 - Recipes: the shop's one recipe is Linux and Vulkan. A Mac needs an engine with a Metal build
