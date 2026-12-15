@@ -69,6 +69,8 @@ pub fn profile(spec: &Spec) -> String {
          (allow file-ioctl)\n\
          (allow system-info)\n\
          (allow process-info* (target self))\n\
+         ;; dyld reads the root directory itself (not what is in it) while starting a program\n\
+         (allow file-read-data (literal \"/\"))\n\
          (allow file-write-data (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n",
     );
     for dir in SYSTEM_READ {
