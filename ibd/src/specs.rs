@@ -62,6 +62,11 @@ fn read() -> Specs {
     crate::platform_win::specs()
 }
 
+#[cfg(target_os = "macos")]
+fn read() -> Specs {
+    crate::platform_mac::specs()
+}
+
 #[cfg(target_os = "linux")]
 fn gpus() -> Vec<Gpu> {
     let mut out = Vec::new();
@@ -112,6 +117,7 @@ fn gpus() -> Vec<Gpu> {
     out
 }
 
+#[cfg(target_os = "linux")]
 /// The marketing name from libdrm's amdgpu.ids, which lists every AMD card by PCI device id and
 /// revision (how fastfetch names it): "7550, C0, AMD Radeon RX 9070 XT".
 fn amdgpu_ids_name(dev: &std::path::Path) -> Option<String> {

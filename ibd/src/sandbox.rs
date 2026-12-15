@@ -313,7 +313,77 @@ mod windows {
     }
 }
 
+/// macOS. There is no sandbox here yet (the plan is Seatbelt, `sandbox-exec` with a profile),
+/// so the model starts as an ordinary process and no status file is written: the posture
+/// then reads "none", the `sandboxed`, `no_swap` and `ptrace_restricted` checks fail, and
+/// this Mac can run a model for its owner but doesn't share it with friends.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// Only the Linux and Windows helpers are started through `__sandbox-exec`; nothing on
+    /// macOS ever runs it.
+    pub fn exec_main() -> Result<()> {
+        anyhow::bail!("there is no model sandbox on macOS yet")
+    }
+
+    /// Start the program as it is. See the module note.
+    pub fn wrap(start: &[String], _spec: &Spec, _no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
+        let prog = start.first().context("the profile has no start command")?;
+        Ok((PathBuf::from(prog), start[1..].iter().map(OsString::from).collect()))
+    }
+
+    /// A private folder in this user's temp folder (`$TMPDIR`, mode 0700, on disk and not in
+    /// RAM: macOS has no tmpfs). Deleted at unload.
+    pub fn private_dir(tag: &str) -> Result<PathBuf> {
+        let base = std::env::temp_dir().join("inferencebuddy");
+        crate::fs_private::create_dir_all(&base)?;
+        let dir = base.join(format!("{tag}-{}", random_hex(6)));
+        std::fs::create_dir(&dir)?;
+        crate::fs_private::set_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// macOS swaps whatever it likes and gives a process no way to opt out.
+    pub fn swap_off_for(_pid: u32) -> bool {
+        false
+    }
+
+    #[allow(dead_code)] // main.rs only re-runs itself inside a scope on Linux.
+    pub fn swap_scope_works() -> bool {
+        false
+    }
+
+    pub fn swap_hint() -> &'static str {
+        " (macOS always swaps, to an encrypted volume, and a program can't turn that off)"
+    }
+
+    pub fn own_exe() -> Result<PathBuf> {
+        std::env::current_exe().context("finding ibd's own binary")
+    }
+
+    pub fn restart_in_place() -> Result<()> {
+        let err = std::process::Command::new(own_exe()?).args(std::env::args_os().skip(1)).exec();
+        anyhow::bail!("could not restart: {err}");
+    }
+
+    /// No core dumps, and the debugger can't attach to ibd (PT_DENY_ATTACH).
+    pub fn disable_dumps() {
+        if let Err(e) = nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0) {
+            tracing::warn!("could not disable core dumps: {e}");
+        }
+        // SAFETY: PT_DENY_ATTACH takes no pointer and only affects this process.
+        let r = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+        if r != 0 {
+            tracing::warn!("could not stop debuggers attaching to ibd");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::*;
+#[cfg(target_os = "macos")]
+pub use macos::*;
 #[cfg(windows)]
 pub use windows::*;

@@ -262,6 +262,10 @@ pub fn physical_cores(s: &Specs) -> u32 {
             return seen.len() as u32;
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(n) = crate::platform_mac::sysctl("hw.physicalcpu").and_then(|v| v.parse::<u32>().ok()) {
+        return n.max(1);
+    }
     (s.threads / 2).max(1)
 }
 

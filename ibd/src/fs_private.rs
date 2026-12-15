@@ -28,6 +28,7 @@ pub fn create_file(path: &Path) -> io::Result<File> {
 }
 
 /// Restrict an existing file to the current user (0600 / owner-only DACL).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn set_file(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

@@ -267,4 +267,53 @@ mod platform {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+
+    /// Polls the HID idle counter. Strict mode (also wait out a busy screen) has no macOS
+    /// signal yet, so it behaves like input mode.
+    pub fn native_spawn(after: Duration, _mode: IdleMode, tx: watch::Sender<bool>) -> Result<()> {
+        std::thread::Builder::new()
+            .name("idle-macos".into())
+            .spawn(move || {
+                let mut last = false;
+                loop {
+                    let idle = crate::platform_mac::idle_for().is_some_and(|d| d >= after);
+                    if idle != last {
+                        info!("{}", if idle { "desktop is idle" } else { "owner is back" });
+                        let _ = tx.send(idle);
+                        last = idle;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            })?;
+        Ok(())
+    }
+
+    pub fn probe(after: Duration, run_for: Duration) -> Result<()> {
+        println!(
+            "probing for {}s, idle after {}s. Leave keyboard and mouse alone, then touch them.",
+            run_for.as_secs(),
+            after.as_secs()
+        );
+        let start = std::time::Instant::now();
+        while start.elapsed() < run_for {
+            let idle = crate::platform_mac::idle_for();
+            println!(
+                "{:>6.1}s  input {:>6}",
+                start.elapsed().as_secs_f32(),
+                idle.map_or("-".to_string(), |d| format!("{}s", d.as_secs())),
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        Ok(())
+    }
+
+    /// No unprivileged GPU load counter on macOS.
+    pub fn gpu_busy_percent() -> Option<u8> {
+        None
+    }
+}
+
 pub use platform::{gpu_busy_percent, probe};

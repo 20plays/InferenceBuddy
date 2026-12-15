@@ -116,7 +116,7 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
 /// Bind the local API. On Windows a restart starts the replacement before the old process has
 /// exited, so give the port a few seconds to be released.
 async fn listen_on(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         tokio::net::TcpListener::bind(addr).await
     }

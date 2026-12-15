@@ -79,7 +79,7 @@ impl Job {
 
 /// Free space (bytes) where `path` will be created. None when unknown.
 fn free_bytes(path: &Path) -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let mut p = path;
         while !p.exists() {
@@ -88,7 +88,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
         let s = nix::sys::statvfs::statvfs(p).ok()?;
         Some(s.blocks_available() as u64 * s.fragment_size() as u64)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         let _ = path;
         None

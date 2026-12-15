@@ -319,6 +319,12 @@ fn app_replaced() -> bool {
     std::fs::read_link("/proc/self/exe").is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
 }
 
+/// macOS replaces the file at the same path, so the running program is never "deleted".
+#[cfg(target_os = "macos")]
+fn app_replaced() -> bool {
+    false
+}
+
 /// Windows replaces a running program by renaming it to `.previous` and putting the new one
 /// at the same path (a running `.exe` can be renamed, not overwritten).
 #[cfg(windows)]
@@ -334,7 +340,7 @@ fn own_exe() -> std::io::Result<std::path::PathBuf> {
         let p = std::fs::read_link("/proc/self/exe")?;
         Ok(std::path::PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")))
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         std::env::current_exe()
     }
