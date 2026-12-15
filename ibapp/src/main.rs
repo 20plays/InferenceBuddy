@@ -45,6 +45,7 @@ enum Cmd {
     UseProfile(String),
     TestProfile(editor::Form),
     SetAutostart(bool),
+    SetupHosting,
     Restart,
     UpdateNow,
     UpdateMachine(String),
@@ -242,14 +243,54 @@ fn set_editor(w: &AppWindow, f: &editor::Form) {
 }
 
 /// This app's program on disk was replaced (by an update) since it started.
+#[cfg(target_os = "linux")]
 fn app_replaced() -> bool {
     std::fs::read_link("/proc/self/exe").is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+}
+
+/// Windows replaces a running program by renaming it to `.previous` and putting the new one
+/// at the same path (a running `.exe` can be renamed, not overwritten).
+#[cfg(windows)]
+fn app_replaced() -> bool {
+    std::env::current_exe().is_ok_and(|p| p.with_extension("exe.previous").exists())
+}
+
+/// The program to start for a restart: on Linux the path `/proc/self/exe` points at, without
+/// the " (deleted)" suffix the update leaves behind.
+fn own_exe() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let p = std::fs::read_link("/proc/self/exe")?;
+        Ok(std::path::PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")))
+    }
+    #[cfg(windows)]
+    {
+        std::env::current_exe()
+    }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("inferencebuddy {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    // The installer sets up (or removes) starting at login without opening the window:
+    //   inferencebuddy.exe --autostart on|off
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--autostart") {
+        let (home, default_home) = api::home();
+        let svc = service::Service { home, default_home };
+        let on = args.get(i + 1).is_none_or(|v| v != "off");
+        return match svc.set_autostart(on) {
+            Ok(()) => {
+                println!("{}", if on { "starts at login" } else { "no longer starts at login" });
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
     }
     let (home, default_home) = api::home();
     let api = Api::new(home.clone());
@@ -261,6 +302,7 @@ fn main() -> Result<(), slint::PlatformError> {
         Theme::get(&ui).set_dark(t != "light");
     }
     ui.set_endpoint(format!("{}/v1", api.base).into());
+    ui.set_windows_os(cfg!(windows));
 
     let sched = Rc::new(VecModel::<WinRow>::default());
     let hours = Rc::new(VecModel::<WinRow>::default());
@@ -356,6 +398,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_delete_profile, |k| Cmd::DeleteProfile(k.into()));
     on!(on_use_profile, |k| Cmd::UseProfile(k.into()));
     on!(on_set_autostart, |v| Cmd::SetAutostart(v));
+    on!(on_setup_hosting, | | Cmd::SetupHosting);
     on!(on_restart_ibd, | | Cmd::Restart);
     on!(on_update_now, | | Cmd::UpdateNow);
     on!(on_update_machine, |id| Cmd::UpdateMachine(id.to_string()));
@@ -1138,6 +1181,10 @@ impl Worker {
                 Ok(()) => self.toast(if on { "InferenceBuddy starts when you log in." } else { "It won't start at login any more." }, 2),
                 Err(e) => self.toast(e, 4),
             },
+            Cmd::SetupHosting => match self.svc.setup_hosting() {
+                Ok(m) => self.toast(format!("{m} Sharing starts on its own within half a minute."), 2),
+                Err(e) => self.toast(e, 4),
+            },
             Cmd::Restart if self.target.is_some() => {
                 let name = self.target.as_ref().map(|t| t.1.clone()).unwrap_or_default();
                 let r = self.tpost("/ib/restart", json!({}));
@@ -1191,7 +1238,7 @@ impl Worker {
             }
             Cmd::RestartApp => {
                 // The program on disk is the new one: start it, then leave.
-                let exe = std::fs::read_link("/proc/self/exe").map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)")));
+                let exe = own_exe();
                 match exe.map(|p| std::process::Command::new(p).args(std::env::args_os().skip(1)).spawn()) {
                     Ok(Ok(_)) => std::process::exit(0),
                     Ok(Err(e)) => self.toast(format!("Couldn't restart the app: {e}"), 4),

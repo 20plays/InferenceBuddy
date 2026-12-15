@@ -601,12 +601,24 @@ impl Controller {
                                 self.runtime.stop().await;
                                 let why = missing.join(", ");
                                 warn!(missing = %why, "not sharing: this machine doesn't pass every privacy check");
-                                let hint = if missing.contains(&"no_swap") && !crate::sandbox::swap_scope_works() {
-                                    // Typical on a server started outside a login session.
-                                    " (needs a systemd user session: run ibd as a user service and `loginctl enable-linger`)"
-                                } else {
-                                    ""
-                                };
+                                let mut hint = String::new();
+                                if missing.contains(&"no_swap") {
+                                    hint.push_str(crate::sandbox::swap_hint());
+                                }
+                                #[cfg(windows)]
+                                {
+                                    if missing.contains(&"sandboxed") {
+                                        hint.push_str(
+                                            " (run `ibd sandbox-setup` once as administrator, or use the app's \
+                                             Set up hosting button)",
+                                        );
+                                    }
+                                    if missing.contains(&"managed") {
+                                        hint.push_str(
+                                            " (Windows Error Reporting keeps crash dumps: turn LocalDumps off)",
+                                        );
+                                    }
+                                }
                                 self.shared.set_status(format!("not sharing: lacks {why}{hint}"));
                                 self.shared.stay_off.store(true, Ordering::SeqCst);
                                 continue;
@@ -688,7 +700,7 @@ impl Controller {
     }
 
     fn debugger_attached(&self) -> bool {
-        let Some(pgid) = self.runtime.pgid() else { return false };
+        let Some(pgid) = self.runtime.model_pid() else { return false };
         let traced = crate::privacy::traced_in_group(pgid);
         for (pid, tracer) in &traced {
             warn!(pid, tracer, "a debugger is attached to the model; stopping");
@@ -702,6 +714,12 @@ impl Controller {
         let mut p = self.shared.privacy.lock().unwrap();
         let p = p.get_or_insert_with(Default::default);
         p.managed = self.runtime.profile.manage;
+        #[cfg(windows)]
+        {
+            // ibd starts the model with output discarded and WER dumps off. If the owner
+            // configured WER LocalDumps, a crash could still write the model's memory.
+            p.managed &= crate::platform_win::dumps_off();
+        }
         p.sandbox = run.sandbox.clone();
         p.model_swap_off = run.swap_off;
         p.api_key = run.api_key;
@@ -710,6 +728,11 @@ impl Controller {
         p.ptrace_scope = crate::privacy::ptrace_scope();
         p.disk_swap = crate::privacy::disk_swap();
         p.ibd_swap_off = crate::sandbox::swap_off_for(std::process::id());
+        #[cfg(windows)]
+        {
+            // Set and verified by the Windows sandbox when the model is started.
+            p.model_dacl = self.runtime.model_pid().is_some_and(|pid| crate::platform_win::process_dacl_hardened(pid as u32));
+        }
     }
 
     fn set_available(&self, on: bool) {

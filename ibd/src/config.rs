@@ -552,9 +552,9 @@ listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
 pub fn home_dir(arg: Option<PathBuf>) -> Result<PathBuf> {
     let dir = match arg.or_else(|| std::env::var_os("IBD_HOME").map(PathBuf::from)) {
         Some(d) => d,
-        None => dirs::data_dir().context("no data dir")?.join("inferencebuddy"),
+        None => dirs::data_local_dir().context("no data dir")?.join("inferencebuddy"),
     };
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    crate::fs_private::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     Ok(dir)
 }
 
@@ -880,7 +880,8 @@ pub fn save_friends(home: &Path, friends: &Friends) -> Result<()> {
 }
 
 pub fn expand_tilde(s: &str) -> String {
-    match (s.strip_prefix("~/"), dirs::home_dir()) {
+    let rest = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"));
+    match (rest, dirs::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => s.to_string(),
     }

@@ -34,6 +34,7 @@ pub fn get() -> Specs {
     S.get_or_init(read).clone()
 }
 
+#[cfg(target_os = "linux")]
 fn read() -> Specs {
     let file = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let os = file("/etc/os-release")
@@ -56,6 +57,12 @@ fn read() -> Specs {
     Specs { os, cpu, threads, ram_gib, gpus: gpus() }
 }
 
+#[cfg(windows)]
+fn read() -> Specs {
+    crate::platform_win::specs()
+}
+
+#[cfg(target_os = "linux")]
 fn gpus() -> Vec<Gpu> {
     let mut out = Vec::new();
     // NVIDIA: the driver's tool knows the name and memory.
@@ -105,6 +112,7 @@ fn gpus() -> Vec<Gpu> {
 }
 
 /// The marketing name from lspci, e.g. "Navi 48 [Radeon RX 9070 XT]" -> "Radeon RX 9070 XT".
+#[cfg(target_os = "linux")]
 fn lspci_name(dev: &std::path::Path) -> Option<String> {
     let slot = dev.file_name()?.to_string_lossy().to_string();
     let o = std::process::Command::new("lspci").args(["-mm", "-s", &slot]).output().ok()?;
@@ -134,7 +142,7 @@ fn lspci_name(dev: &std::path::Path) -> Option<String> {
     Some(format!("{brand}{short}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #[test]
     fn reads_something() {

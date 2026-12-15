@@ -378,6 +378,9 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             .collect(),
     ));
     w.set_privacy_ok(!privacy.is_empty() && !privacy.contains("missing"));
+    // On Windows, a missing sandboxed check usually means the one-time loopback setup
+    // hasn't run (or was refused), and that is something the app can do for the owner.
+    w.set_hosting_setup_needed(cfg!(windows) && privacy.contains("sandboxed"));
     w.set_privacy_text(if privacy.is_empty() {
         "Privacy checks run when this machine shares.".into()
     } else if privacy.contains("missing") {

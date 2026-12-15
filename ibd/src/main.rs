@@ -1,4 +1,7 @@
+mod fs_private;
 mod admin;
+#[cfg(windows)]
+mod platform_win;
 mod calls;
 mod capacity;
 mod client;
@@ -21,6 +24,8 @@ mod privacy;
 mod router;
 mod runtime;
 mod sandbox;
+#[cfg(windows)]
+mod sandbox_win;
 mod snoop;
 mod strata;
 mod specs;
@@ -31,15 +36,16 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use iroh::{Endpoint, endpoint::presets, protocol::Router};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
 
 #[derive(Parser)]
 #[command(name = "ibd", version, about = "InferenceBuddy daemon: share idle compute with friends")]
 struct Cli {
-    /// Data directory (config, friends, key). Default ~/.local/share/inferencebuddy, or $IBD_HOME.
+    /// Data directory (config, friends, key). Default is this user's local data folder
+    /// (on Linux ~/.local/share/inferencebuddy, on Windows %LOCALAPPDATA%\inferencebuddy),
+    /// or $IBD_HOME.
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     #[command(subcommand)]
@@ -102,6 +108,13 @@ enum Cmd {
         #[arg(long)]
         install: bool,
     },
+    /// Windows: allow the model's sandbox to use the local network. Run once as
+    /// administrator; the app offers this too. Does nothing on Linux.
+    SandboxSetup {
+        /// Write the result here as well (the app reads it; ShellExecute can't capture stdout).
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -143,6 +156,7 @@ async fn async_main() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
     if !matches!(cli.cmd, Cmd::Run { .. }) {
         // Behave like a normal CLI when piped into head and friends.
         // SAFETY: setting a signal disposition to the default is always sound.
@@ -192,6 +206,25 @@ async fn async_main() -> Result<()> {
             .await??
         }
         Cmd::Run { force_idle } => run(&home, force_idle).await?,
+        Cmd::SandboxSetup { report } => {
+            #[cfg(windows)]
+            {
+                let result = sandbox_win::setup();
+                if let Some(path) = &report {
+                    let text = match &result {
+                        Ok(m) => m.clone(),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    let _ = std::fs::write(path, text);
+                }
+                println!("{}", result?);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = report;
+                println!("Nothing to set up: the Linux sandbox needs no one-time setup.");
+            }
+        }
     }
     Ok(())
 }
@@ -322,6 +355,7 @@ fn friend_cmd(home: &std::path::Path, cmd: FriendCmd) -> Result<()> {
 async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     // ibd holds prompts while forwarding them: keep its memory out of swap on disk.
     // (The systemd unit sets MemorySwapMax=0; started by hand, re-run inside a scope.)
+    #[cfg(target_os = "linux")]
     if privacy::disk_swap()
         && !sandbox::swap_off_for(std::process::id())
         && std::env::var_os("IBD_SWAP_SCOPED").is_none()
@@ -334,12 +368,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
             .args(std::env::args_os().skip(1))
             .env("IBD_SWAP_SCOPED", "1")
             .exec();
-        warn!("could not re-run ibd with swap turned off: {err}");
+        tracing::warn!("could not re-run ibd with swap turned off: {err}");
     }
     // Keep prompts out of core dumps and away from same-user ptrace.
-    if let Err(e) = nix::sys::prctl::set_dumpable(false) {
-        warn!("could not disable core dumps: {e}");
-    }
+    sandbox::disable_dumps();
+    #[cfg(windows)]
+    update::clean_previous();
     let cfg = config::load_config(home)?;
     let key = identity::load_or_create(home)?;
     let me = identity::ensure_person(home, &key)?;
@@ -432,7 +466,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         let (idle_rx, tx) = idle::spawn(if force_idle || cfg.owner.mode != config::ShareMode::Idle {
             idle::IdleSource::Forced
         } else {
-            idle::IdleSource::Wayland(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
+            idle::IdleSource::Native(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
         })?;
         idle_test_tx = tx;
         let idle_rx = idle::either(idle_rx, share_now.subscribe());
@@ -494,11 +528,9 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let goodbye = state.clone();
     let client_task = tokio::spawn(client::serve(listen, state));
 
-    let mut term = signal(SignalKind::terminate())?;
     let mut again = false;
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+        _ = shutdown_signal() => {}
         _ = restart.notified() => { again = true; }
         r = client_task => { r??; }
     }
@@ -515,12 +547,37 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     history.heartbeat();
     calls.save_if_dirty();
     if again {
-        // Asked to restart (e.g. from another of your machines): run again in place, so
-        // the service manager sees the same process.
-        use std::os::unix::process::CommandExt;
+        // Asked to restart (e.g. from another of your machines). Linux execs in place so the
+        // service manager sees one process; Windows starts a replacement and exits.
         info!("restarting");
-        let err = std::process::Command::new(sandbox::own_exe()?).args(std::env::args_os().skip(1)).exec();
-        bail!("could not restart: {err}");
+        sandbox::restart_in_place()?;
+    }
+    Ok(())
+}
+
+/// Wait for the OS's "stop" signals: SIGTERM on Linux; Ctrl-C / Ctrl-Break / close /
+/// shutdown on Windows. Ctrl-C is also handled on Linux.
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut brk = tokio::signal::windows::ctrl_break()?;
+        let mut close = tokio::signal::windows::ctrl_close()?;
+        let mut shutdown = tokio::signal::windows::ctrl_shutdown()?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = brk.recv() => {}
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
     }
     Ok(())
 }
