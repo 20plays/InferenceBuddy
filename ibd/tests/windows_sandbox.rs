@@ -61,6 +61,10 @@ fn model_is_confined() {
 
     let dir = std::env::temp_dir().join(format!("ibd-accept-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Run a copy from the granted folder, so the test doesn't depend on where the repo is.
+    let probe_copy = dir.join("sandbox_probe.exe");
+    std::fs::copy(&probe, &probe_copy).unwrap();
+    let probe = probe_copy;
     let status_file = dir.join(".sandbox");
     let spec = serde_json::json!({
         "read": [probe],

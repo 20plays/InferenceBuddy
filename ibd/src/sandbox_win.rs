@@ -247,6 +247,7 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
     }
     if let Err(e) = created {
         let _ = unsafe { CloseHandle(job) };
+        trace(&format!("create failed in {} for {}", cwd.display(), command.join(" ")));
         return Err(anyhow::anyhow!("starting the model: {e}"));
     }
 
