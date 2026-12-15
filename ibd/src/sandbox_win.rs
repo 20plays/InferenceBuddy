@@ -660,36 +660,18 @@ pub fn setup() -> Result<String> {
     })
 }
 
-/// Grant the AppContainer exactly the files the run needs.
+/// Grant the AppContainer exactly the files the run needs. Folders above them need nothing:
+/// tokens skip traverse checks (SeChangeNotifyPrivilege), and rewriting the DACL of a folder
+/// such as the user's profile would re-propagate through everything inside it.
 fn grant_paths(spec: &Spec, sid: PSID) -> Result<()> {
     let read = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
     let modify = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0 | FILE_GENERIC_WRITE.0;
     let mut seen = HashSet::new();
     for path in &spec.read {
-        grant_ancestors(path, sid, &mut seen)?;
         grant_tree(path, sid, read, read, &mut seen)?;
     }
     for path in &spec.write {
-        grant_ancestors(path, sid, &mut seen)?;
         grant_tree(path, sid, modify, modify, &mut seen)?;
-    }
-    Ok(())
-}
-
-/// Grant traverse (and read attributes) on each folder above `path`, so the model can reach
-/// it. Children don't inherit this: only the path itself gets the real rights.
-fn grant_ancestors(path: &Path, sid: PSID, seen: &mut HashSet<PathBuf>) -> Result<()> {
-    const TRAVERSE: u32 = 0x20 | 0x80 | 0x0010_0000; // FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
-    let mut dir = path.parent().map(Path::to_path_buf);
-    // Nearest first; the drive root is already readable by every app container.
-    while let Some(d) = dir {
-        dir = d.parent().map(Path::to_path_buf);
-        if !seen.insert(d.clone()) {
-            break;
-        }
-        if d.is_dir() {
-            let _ = grant_one(&d, sid, TRAVERSE, false);
-        }
     }
     Ok(())
 }
