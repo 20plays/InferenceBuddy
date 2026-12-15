@@ -720,14 +720,18 @@ pub fn setup() -> Result<String> {
 fn grant_paths(spec: &Spec, sid: PSID) -> Result<()> {
     let read = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
     let modify = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0 | FILE_GENERIC_WRITE.0;
+    // Folders above a path and the path's own grant are tracked apart: a folder that is both
+    // (the private folder holds the model's files) must still get its real rights. Writable
+    // paths go first so a path that is also listed read-only keeps the write grant.
+    let mut above = HashSet::new();
     let mut seen = HashSet::new();
-    for path in &spec.read {
-        grant_ancestors(path, sid, &mut seen);
-        grant_tree(path, sid, read, read, &mut seen)?;
-    }
     for path in &spec.write {
-        grant_ancestors(path, sid, &mut seen);
+        grant_ancestors(path, sid, &mut above);
         grant_tree(path, sid, modify, modify, &mut seen)?;
+    }
+    for path in &spec.read {
+        grant_ancestors(path, sid, &mut above);
+        grant_tree(path, sid, read, read, &mut seen)?;
     }
     Ok(())
 }
