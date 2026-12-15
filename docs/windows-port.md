@@ -335,6 +335,9 @@ the policy is settled.
   dump (`CrashDumpEnabled = 1`) or WER `LocalDumps` makes `managed` fail.
 - An administrator (SeDebugPrivilege) can bypass the process DACL, as root can on Linux.
 - The model can bind other loopback ports (see Phase 3, item 5).
+- `ibd/tests/windows_sandbox.rs` (CI job `windows-sandbox`) is the acceptance test for the
+  sandbox: it runs on a real Windows runner and checks listen, no outbound connect, no
+  profile access, and no memory-read or WRITE_DAC on the model from another process.
 - Filter reading by a non-administrator, the loopback-listener behaviour of a capability-less
   AppContainer, and the owner-rights entry are all **unverified on real Windows**. They are
   the first things the acceptance test in section 4 must confirm.

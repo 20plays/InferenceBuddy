@@ -1,0 +1,97 @@
+//! Acceptance test for the Windows sandbox, run on a real Windows machine (CI's runner has
+//! administrator rights). It changes machine settings (AppContainer profile, loopback
+//! exemption, firewall filters), so it only runs when IBD_WINDOWS_ACCEPTANCE=1.
+//!
+//!   set IBD_WINDOWS_ACCEPTANCE=1 && cargo build --example sandbox_probe && cargo test --test windows_sandbox -- --nocapture
+#![cfg(windows)]
+
+use std::{
+    io::Read,
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
+
+fn wait_for(path: &Path, what: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < end {
+        if let Ok(s) = std::fs::read_to_string(path)
+            && !s.is_empty()
+        {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("timed out waiting for {what} ({})", path.display());
+}
+
+#[test]
+fn model_is_confined() {
+    if std::env::var("IBD_WINDOWS_ACCEPTANCE").as_deref() != Ok("1") {
+        eprintln!("skipped: set IBD_WINDOWS_ACCEPTANCE=1 (this changes machine settings)");
+        return;
+    }
+    let ibd = env!("CARGO_BIN_EXE_ibd");
+    let probe: PathBuf = Path::new(ibd).parent().unwrap().join("examples").join("sandbox_probe.exe");
+    assert!(probe.exists(), "build the example first: cargo build --example sandbox_probe");
+
+    // One-time elevated setup.
+    let setup = Command::new(ibd).arg("sandbox-setup").output().unwrap();
+    println!("setup: {}{}", String::from_utf8_lossy(&setup.stdout), String::from_utf8_lossy(&setup.stderr));
+    assert!(setup.status.success(), "sandbox-setup failed (is this an elevated shell?)");
+
+    // The victim stands for any other local service the model must not reach.
+    let victim = TcpListener::bind("127.0.0.1:0").unwrap();
+    let victim_port = victim.local_addr().unwrap().port();
+    let listen_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ibd-accept-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let status_file = dir.join(".sandbox");
+    let spec = serde_json::json!({
+        "read": [probe],
+        "write": [dir],
+        "port": listen_port,
+        "status_file": status_file,
+    });
+    let mut helper = Command::new(ibd)
+        .args(["__sandbox-exec", &spec.to_string(), "--", probe.to_str().unwrap()])
+        .args([listen_port.to_string(), victim_port.to_string(), dir.to_string_lossy().into_owned()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let report = wait_for(&dir.join("probe.txt"), "the probe's report");
+    println!("probe report:\n{report}");
+    let status = std::fs::read_to_string(&status_file).unwrap_or_default();
+    assert_eq!(status.trim(), "full", "sandbox status");
+    assert!(report.contains("connect=blocked"), "the model could connect out: {report}");
+    assert!(report.contains("profile=blocked"), "the model could read the user's profile: {report}");
+    assert!(report.contains("listen=ok"), "the model couldn't listen: {report}");
+
+    // ibd can still reach the model's listener (the loopback exemption works).
+    let mut s = TcpStream::connect_timeout(&format!("127.0.0.1:{listen_port}").parse().unwrap(), Duration::from_secs(5))
+        .expect("ibd couldn't reach the model's listener");
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "ok");
+
+    // Other programs of this user can't read the model's memory.
+    let pid: u32 = std::fs::read_to_string(dir.join(".sandbox.pid")).unwrap().trim().parse().unwrap();
+    let opened = unsafe { OpenProcess(PROCESS_VM_READ, false, pid) };
+    assert!(opened.is_err(), "PROCESS_VM_READ on the model was granted");
+    // ...and can't rewrite its access rules either (WRITE_DAC).
+    let write_dac = unsafe { OpenProcess(windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(0x0004_0000), false, pid) };
+    assert!(write_dac.is_err(), "WRITE_DAC on the model was granted");
+
+    let _ = helper.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
