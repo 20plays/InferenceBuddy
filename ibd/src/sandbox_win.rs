@@ -463,20 +463,24 @@ mod container {
 }
 
 /// Create the AppContainer profile if this user doesn't have it yet.
+///
+/// Deriving the SID from the name always works, even for a profile that was never created,
+/// and a process can't start in a container whose profile doesn't exist (CreateProcess then
+/// fails with "file not found"). So create first, and derive only when it already exists.
 fn ensure_container() -> Result<PSID> {
+    const ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32; // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
     let name = wide(CONTAINER);
-    if let Some(sid) = container::derive(&name) {
-        return Ok(sid);
-    }
     let display = wide("InferenceBuddy model");
     let desc = wide("The model InferenceBuddy runs for friends");
-    container::create(&name, &display, &desc).map_err(|hr| {
-        anyhow::anyhow!(
+    match container::create(&name, &display, &desc) {
+        Ok(sid) => Ok(sid),
+        Err(ALREADY_EXISTS) => container::derive(&name).context("reading the AppContainer profile's identity"),
+        Err(hr) => Err(anyhow::anyhow!(
             "creating the AppContainer profile {CONTAINER} failed (0x{:08x}); Windows 10 or 11 \
              with AppContainer support is needed",
             hr as u32
-        )
-    })
+        )),
+    }
 }
 
 fn sid_string(sid: PSID) -> Result<String> {
