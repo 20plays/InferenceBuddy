@@ -36,7 +36,10 @@ jobs:
       - run: cargo test --locked -p ibd --test macos_sandbox -- --nocapture
       - name: What the sandbox refused (only if the test failed)
         if: failure()
-        run: sudo log show --last 5m --info --debug --style compact --predicate 'eventMessage CONTAINS "deny("' | tail -80 || true
+        run: |
+          sudo log show --last 10m --info --debug --style compact --predicate 'eventMessage CONTAINS "deny("' | grep -E "sandbox_probe|ibd" | head -40 || true
+          ls -la ~/Library/Logs/DiagnosticReports/ || true
+          for f in ~/Library/Logs/DiagnosticReports/sandbox_probe*.ips ~/Library/Logs/DiagnosticReports/ibd*.ips; do [ -f "$f" ] && { echo "== $f"; head -c 6000 "$f"; }; done || true
 
   windows:
     runs-on: windows-latest
