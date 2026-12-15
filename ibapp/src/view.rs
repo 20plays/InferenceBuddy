@@ -689,6 +689,25 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             })
             .collect(),
     ));
+    let serving: Vec<Value> = s.usage["serving"].as_array().cloned().unwrap_or_default();
+    let peak = serving.iter().map(|b| b["n"].as_f64().unwrap_or(0.0)).fold(0.0, f64::max);
+    w.set_serving(model(
+        serving
+            .iter()
+            .map(|b| {
+                let n = b["n"].as_f64().unwrap_or(0.0);
+                ServeBar { frac: if peak > 0.0 { (n / peak.max(1.0)) as f32 } else { 0.0 } }
+            })
+            .collect(),
+    ));
+    w.set_serving_note(
+        if peak > 0.0 {
+            format!("Up to {} {} at once. Counts your machines and your friends' while they were available to you.", peak.ceil() as u32, if peak.ceil() as u32 == 1 { "machine" } else { "machines" })
+        } else {
+            "No machine was serving this week.".to_string()
+        }
+        .into(),
+    );
     let sm = &s.usage["summary"];
     let tok = |x: &Value| short(x["prompt_tokens"].as_u64().unwrap_or(0) + x["completion_tokens"].as_u64().unwrap_or(0));
     w.set_usage_summary(

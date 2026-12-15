@@ -99,6 +99,7 @@ fn gpus() -> Vec<Gpu> {
             .ok()
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty())
+            .or_else(|| amdgpu_ids_name(&dev))
             .or_else(|| lspci_name(&dev))
             .unwrap_or_else(|| match vendor {
                 "0x1002" => "AMD GPU".into(),
@@ -109,6 +110,24 @@ fn gpus() -> Vec<Gpu> {
         out.push(Gpu { name, vram_gib });
     }
     out
+}
+
+/// The marketing name from libdrm's amdgpu.ids, which lists every AMD card by PCI device id and
+/// revision (how fastfetch names it): "7550, C0, AMD Radeon RX 9070 XT".
+fn amdgpu_ids_name(dev: &std::path::Path) -> Option<String> {
+    let hex = |f: &str| {
+        let v = std::fs::read_to_string(dev.join(f)).ok()?;
+        u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+    };
+    let (device, rev) = (hex("device")?, hex("revision")?);
+    let ids = ["/usr/share/libdrm/amdgpu.ids", "/usr/local/share/libdrm/amdgpu.ids", "/usr/share/hwdata/amdgpu.ids"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())?;
+    ids.lines().filter(|l| !l.starts_with('#')).find_map(|l| {
+        let mut f = l.splitn(3, ',').map(str::trim);
+        let (d, r, name) = (f.next()?, f.next()?, f.next()?);
+        (u32::from_str_radix(d, 16).ok()? == device && u32::from_str_radix(r, 16).ok()? == rev && !name.is_empty()).then(|| name.to_string())
+    })
 }
 
 /// The marketing name from lspci, e.g. "Navi 48 [Radeon RX 9070 XT]" -> "Radeon RX 9070 XT".
@@ -134,16 +153,86 @@ fn lspci_name(dev: &std::path::Path) -> Option<String> {
     } else {
         ""
     };
-    // One PCI id covers several models ("Radeon RX 9070/9070 XT/9070 GRE"): say the series.
-    let short = match short.split_once('/') {
-        Some((first, _)) => format!("{first} series"),
-        None => short,
+    // One PCI id covers several models ("Radeon RX 9060 XT/9060/9050"): work out which one
+    // this card is from its memory and power limit, rather than guessing the first.
+    let short = if short.contains('/') {
+        let vram = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .map(|b| b / 1073741824.0);
+        resolve_variant(&short, vram, power_cap_default_w(dev))
+    } else {
+        short
     };
     Some(format!("{brand}{short}"))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(target_os = "linux")]
+/// The card's stock power limit in watts (amdgpu), which tells apart models that share
+/// a chip and memory size.
+fn power_cap_default_w(dev: &std::path::Path) -> Option<f64> {
+    std::fs::read_dir(dev.join("hwmon")).ok()?.flatten().find_map(|h| {
+        let v = std::fs::read_to_string(h.path().join("power1_cap_default")).ok()?;
+        v.trim().parse::<f64>().ok().map(|uw| uw / 1e6)
+    })
+}
+
+#[cfg(target_os = "linux")]
+/// What is known about the models that share a PCI id: (name, memory options in GiB, stock watts).
+const KNOWN: &[(&str, &[f64], f64)] = &[
+    ("Radeon RX 9070 XT", &[16.0], 304.0),
+    ("Radeon RX 9070 GRE", &[12.0, 16.0], 220.0),
+    ("Radeon RX 9070", &[16.0], 220.0),
+    ("Radeon RX 9060 XT", &[8.0, 16.0], 160.0),
+    ("Radeon RX 9060", &[8.0], 132.0),
+];
+
+#[cfg(target_os = "linux")]
+/// "Radeon RX 9060 XT/9060/9050" -> the one that fits `vram` and `watts`, or all of them
+/// with " or " when the card can't be told apart (never the wrong one).
+fn resolve_variant(list: &str, vram: Option<f64>, watts: Option<f64>) -> String {
+    let mut parts = list.split('/').map(str::trim);
+    let Some(first) = parts.next() else { return list.into() };
+    let prefix = &first[..first.find(|c: char| c.is_ascii_digit()).unwrap_or(0)];
+    let mut names = vec![first.to_string()];
+    names.extend(parts.map(|p| if p.starts_with(|c: char| c.is_ascii_digit()) { format!("{prefix}{p}") } else { p.to_string() }));
+    let mut left: Vec<String> = names;
+    if let Some(v) = vram {
+        // Reported memory is a little under the nominal size.
+        let known_fit = |n: &String| KNOWN.iter().find(|k| k.0 == n).is_some_and(|k| k.1.iter().any(|g| (v - g).abs() < g * 0.12));
+        let known_miss = |n: &String| KNOWN.iter().any(|k| k.0 == n) && !known_fit(n);
+        // A name we know fits beats names we know nothing about; known misses go.
+        let sure: Vec<String> = left.iter().filter(|n| known_fit(n)).cloned().collect();
+        let by_mem: Vec<String> = if sure.is_empty() { left.iter().filter(|n| !known_miss(n)).cloned().collect() } else { sure };
+        if !by_mem.is_empty() {
+            left = by_mem;
+        }
+    }
+    if left.len() > 1
+        && let Some(w) = watts
+    {
+        let near = |n: &String| KNOWN.iter().find(|k| k.0 == n).is_some_and(|k| (w - k.2).abs() <= k.2 * 0.12);
+        let by_power: Vec<String> = left.iter().filter(|n| near(n)).cloned().collect();
+        if !by_power.is_empty() {
+            left = by_power;
+        }
+    }
+    left.join(" or ")
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn tells_models_on_one_chip_apart() {
+        use super::resolve_variant as r;
+        // The 16 GB card on the 9060 XT's chip is the 9060 XT, not the "9050".
+        assert_eq!(r("Radeon RX 9060 XT/9060/9050", Some(15.9), None), "Radeon RX 9060 XT");
+        assert_eq!(r("Radeon RX 9070/9070 XT/9070 GRE", Some(15.9), Some(304.0)), "Radeon RX 9070 XT");
+        assert_eq!(r("Radeon RX 9070/9070 XT/9070 GRE", Some(11.9), None), "Radeon RX 9070 GRE");
+        // Can't tell: say so instead of picking one.
+        assert!(r("Radeon RX 9070/9070 XT/9070 GRE", Some(15.9), None).contains(" or "));
+    }
+
     #[test]
     fn reads_something() {
         let s = super::get();

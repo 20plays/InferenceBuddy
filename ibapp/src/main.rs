@@ -17,6 +17,46 @@ slint::include_modules!();
 use api::Api;
 use view::model;
 
+/// A chat message. Replies are shown as markdown; what you typed and errors stay plain.
+fn chat_msg(role: i32, text: &str, meta: &str) -> ChatMsg {
+    let rich = if role == 1 {
+        slint::StyledText::from_markdown(&markdown_for_slint(text)).unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
+    } else {
+        slint::StyledText::from_plain_text(text)
+    };
+    ChatMsg { role, text: text.into(), meta: meta.into(), rich }
+}
+
+/// Slint's markdown has no headings, quotes, rules or code blocks: show those in the
+/// closest way it does have (bold, italics, inline code), so replies stay readable.
+fn markdown_for_slint(src: &str) -> String {
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            // One inline-code span per line, so the code keeps its line breaks.
+            out.push(if line.trim().is_empty() { String::new() } else { format!("`{}`  ", line.replace('`', "'")) });
+            continue;
+        }
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+            out.push(format!("**{}**", t[hashes..].trim()));
+        } else if let Some(q) = t.strip_prefix('>') {
+            out.push(format!("*{}*", q.trim()));
+        } else if t.len() >= 3 && t.chars().all(|c| c == '-' || c == '*' || c == '_') && !t.starts_with("- ") {
+            out.push("———".into());
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
+}
+
 enum Cmd {
     Navigate(i32),
     TogglePause,
@@ -102,6 +142,25 @@ fn windows_from_json(v: &Value) -> Vec<WinRow> {
         .collect()
 }
 
+/// The CPU's energy counter exists but this user can't read it (Linux keeps it root-only).
+fn cpu_power_locked() -> bool {
+    let p = "/sys/class/powercap/intel-rapl:0/energy_uj";
+    std::path::Path::new(p).exists() && std::fs::read_to_string(p).is_err()
+}
+
+/// Let this user read the CPU's energy counter, through the system's own password prompt
+/// (polkit). Sets a boot-time rule that gives the counter to this user's group only.
+fn allow_cpu_power() -> Result<(), String> {
+    let group = std::process::Command::new("id").arg("-gn").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|g| !g.is_empty()).ok_or("Couldn't tell which group you are in.")?;
+    let script = "printf 'z /sys/class/powercap/intel-rapl:*/energy_uj 0440 root %s -\\n' \"$1\" > /etc/tmpfiles.d/inferencebuddy-cpu-power.conf && systemd-tmpfiles --create /etc/tmpfiles.d/inferencebuddy-cpu-power.conf";
+    let out = std::process::Command::new("pkexec").args(["sh", "-c", script, "sh", &group]).output().map_err(|_| "This computer has no password prompt for it (pkexec). Ask an administrator, or add your own figure under Rest of the computer.".to_string())?;
+    if !out.status.success() {
+        // 126/127: the person closed the prompt or got the password wrong.
+        return Err("Not changed: the password prompt was closed or refused.".into());
+    }
+    if cpu_power_locked() { Err("That didn't unlock it on this computer.".into()) } else { Ok(()) }
+}
+
 /// Put ibd's saved settings into the forms (on load, and after saving; not while typing).
 fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecModel<WinRow>) {
     let s = &v["settings"];
@@ -120,6 +179,7 @@ fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecMod
     hours.set_vec(windows_from_json(&s["hours"]));
     w.set_s_name(s["name"].as_str().unwrap_or("").into());
     w.set_s_price(opt("price_per_kwh").into());
+    w.set_cpu_power_offer(cpu_power_locked());
     w.set_s_currency(s["currency"].as_str().unwrap_or("$").into());
     w.set_s_extra(trim_num(s["extra_watts"].as_f64().unwrap_or(0.0)).into());
     w.set_s_daily(opt("daily_budget_kwh").into());
@@ -177,7 +237,15 @@ fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &Mode
     s["schedule"] = windows_to_json(sched);
     s["hours"] = windows_to_json(hours);
     s["name"] = json!(w.get_s_name().trim());
-    s["price_per_kwh"] = json!(field("Price", w.get_s_price())?);
+    let price = field("Price", w.get_s_price())?;
+    if price.is_some_and(|p| p < 0.0) {
+        return Err("Price per kWh can't be negative.".into());
+    }
+    // Electricity costs cents per kWh: 45 is almost surely "45 cents" typed as 45.
+    if price.is_some_and(|p| p > 5.0) && matches!(w.get_s_currency().trim(), "$" | "€" | "£" | "") {
+        return Err(format!("Price per kWh: {} is a lot. It is the price of one kilowatt-hour, so 45 cents is 0.45.", price.unwrap_or(0.0)));
+    }
+    s["price_per_kwh"] = json!(price);
     s["currency"] = json!(if w.get_s_currency().trim().is_empty() { "$".to_string() } else { w.get_s_currency().trim().to_string() });
     s["extra_watts"] = json!(field("Rest of the computer", w.get_s_extra())?.unwrap_or(0.0));
     s["daily_budget_kwh"] = json!(field("Daily budget", w.get_s_daily())?);
@@ -497,13 +565,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             ui.set_chat_input("".into());
-            chat.push(ChatMsg { role: 0, text: text.clone().into(), meta: "".into() });
+            chat.push(chat_msg(0, &text, ""));
             let history: Vec<Value> = chat
                 .iter()
                 .filter(|c| c.role != 2)
                 .map(|c| json!({"role": if c.role == 0 { "user" } else { "assistant" }, "content": c.text.as_str()}))
                 .collect();
-            chat.push(ChatMsg { role: 1, text: "…".into(), meta: "".into() });
+            chat.push(chat_msg(1, "…", ""));
             ui.set_chat_busy(true);
             ui.set_chat_tick(ui.get_chat_tick() + 1);
             let w = w.clone();
@@ -511,8 +579,9 @@ fn main() -> Result<(), slint::PlatformError> {
             api.refresh();
             let model_name = m.to_string();
             std::thread::spawn(move || {
-                let push = |w: &slint::Weak<AppWindow>, msg: ChatMsg, done: bool| {
+                let push = |w: &slint::Weak<AppWindow>, role: i32, text: String, meta: String, done: bool| {
                     let _ = w.upgrade_in_event_loop(move |ui| {
+                        let msg = chat_msg(role, &text, &meta);
                         CHAT.with(|vm| {
                             let n = vm.row_count();
                             if n > 0 {
@@ -531,18 +600,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     acc.push_str(piece);
                     if last.elapsed() > Duration::from_millis(50) {
                         last = std::time::Instant::now();
-                        push(&w, ChatMsg { role: 1, text: acc.clone().into(), meta: "".into() }, false);
+                        push(&w, 1, acc.clone(), String::new(), false);
                     }
                 });
                 match r {
                     Ok((toks, span, ttft, who)) => {
                         let speed = if span > 0.0 && toks > 1 { format!(" · {:.0} tok/s", (toks - 1) as f64 / span) } else { String::new() };
                         let served = if who.is_empty() { String::new() } else { format!(" · served by {who}") };
-                        push(&w, ChatMsg { role: 1, text: acc.into(), meta: format!("{model_name} · first token {ttft:.2} s{speed}{served}").into() }, true);
+                        push(&w, 1, acc, format!("{model_name} · first token {ttft:.2} s{speed}{served}"), true);
                     }
                     Err(e) => {
                         let (text, meta) = if acc.is_empty() { (capitalize(&e), String::new()) } else { (acc, format!("Stopped: {e}")) };
-                        push(&w, ChatMsg { role: 2, text: text.into(), meta: meta.into() }, true);
+                        push(&w, 2, text, meta, true);
                     }
                 }
             });
@@ -551,6 +620,28 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let chat = chat.clone();
         ui.on_chat_new(move || chat.set_vec(Vec::new()));
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_enable_cpu_power(move || {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let r = allow_cpu_power();
+                let _ = w.upgrade_in_event_loop(move |ui| {
+                    match r {
+                        Ok(()) => {
+                            ui.set_cpu_power_offer(false);
+                            ui.set_toast("Done. CPU power is counted the next time the model loads.".into());
+                            ui.set_toast_tone(2);
+                        }
+                        Err(e) => {
+                            ui.set_toast(e.into());
+                            ui.set_toast_tone(4);
+                        }
+                    }
+                });
+            });
+        });
     }
     // Keep the clipboard alive: on Wayland the copied text goes away with it.
     let clip = Rc::new(RefCell::new(arboard::Clipboard::new().ok()));

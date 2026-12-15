@@ -387,6 +387,9 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
 
     let history = Arc::new(history::History::open(home));
     let meter = Arc::new(energy::Meter::open(home, cfg.energy.extra_watts));
+    if !energy::cpu_measurable() {
+        info!("the CPU's power can't be read here (RAPL is root-only), so only the GPU is counted; `extra_watts` adds your own figure. btop reads it through a capability: `sudo setcap cap_dac_read_search+ep` on ibd does the same");
+    }
     {
         let h = history.clone();
         let meter_save = meter.clone();
@@ -637,6 +640,7 @@ fn print_status(v: &serde_json::Value) {
         None => println!("Speed: not measured yet (needs a streamed reply from a friend)"),
     }
     let gpu = o["gpu_watts"].as_f64().map_or("unknown".into(), |w| format!("{w:.0} W"));
+    let gpu = if o["cpu_power_measured"].as_bool() == Some(true) { gpu } else { format!("{gpu} (CPU not measured)") };
     println!(
         "Power now: GPU {gpu} in total; friends' requests {:.0} W above idle ({} running)",
         o["sharing_watts"].as_f64().unwrap_or(0.0),
