@@ -279,12 +279,6 @@ WantedBy=graphical-session.target\n",
         }
         let bin = ibd_binary().ok_or("couldn't find the ibd program")?;
         install_unit(s, &bin)?;
-        if on {
-            // So it keeps running when nobody is logged in. Your own user may normally do this
-            // without a password; if not, the share still works while you are logged in.
-            let ok = Command::new("loginctl").arg("enable-linger").stdin(Stdio::null()).status().is_ok_and(|st| st.success());
-            s.note_setup(if ok { "enabled lingering so the service runs when logged out" } else { "couldn't enable lingering (loginctl enable-linger); sharing works while you're logged in" });
-        }
         systemctl(&[if on { "enable" } else { "disable" }, UNIT]).map(|_| ())
     }
 
