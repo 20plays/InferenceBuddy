@@ -778,13 +778,51 @@ impl Worker {
     /// The model shop: the recipes, which fit, and the download in progress.
     fn load_shop(&mut self) {
         let Ok(v) = self.api.get("/ib/shop") else { return };
-        let gb = |b: f64| format!("{:.1}", b / 1e9);
         let p = &v["progress"];
-        let (done, total) = (p["done"].as_f64().unwrap_or(0.0), p["total"].as_f64().unwrap_or(0.0));
+        let n = |k: &str| p[k].as_f64().unwrap_or(0.0);
+        let (done, total) = (n("done"), n("total"));
         let state = p["state"].as_str().unwrap_or("idle").to_string();
-        let text = if total > 0.0 { format!("{} of {} GB", gb(done), gb(total)) } else { String::new() };
-        let frac = if total > 0.0 { (done / total) as f32 } else { 0.0 };
+        let (fi, fc, fsize, fdone) = (n("file_index") as u32, n("file_count") as u32, n("file_size"), n("file_done"));
+        let size = |b: f64| if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else { format!("{:.0} MB", b / 1e6) };
+        let frac = if state == "verifying" && fsize > 0.0 { (fdone / fsize) as f32 } else if total > 0.0 { (done / total) as f32 } else { 0.0 };
+        let pct = (frac * 100.0).floor();
+        let steps = fc + 2;
+        let step = match state.as_str() {
+            "checking" => 1,
+            "finishing" | "done" => steps,
+            _ => 1 + fi,
+        };
         let file = p["file"].as_str().unwrap_or("").to_string();
+        let title = match state.as_str() {
+            "checking" => format!("Step 1 of {steps}: getting ready"),
+            "downloading" => format!("Step {step} of {steps}: downloading {file}"),
+            "verifying" => format!("Step {step} of {steps}: checking {file} wasn't damaged"),
+            "finishing" => format!("Step {steps} of {steps}: setting it up"),
+            _ => String::new(),
+        };
+        let speed = n("speed");
+        let eta = n("eta_secs") as u64;
+        let left = match eta {
+            0 => String::new(),
+            1..=59 => "under a minute left".to_string(),
+            60..=5399 => format!("about {} min left", eta.div_ceil(60)),
+            _ => format!("about {:.1} h left", eta as f64 / 3600.0),
+        };
+        let text = match state.as_str() {
+            "downloading" if total > 0.0 => {
+                let rate = if speed > 0.0 { format!("{:.1} MB/s", speed / 1e6) } else { "measuring speed…".to_string() };
+                let mut t = format!("{} of {} ({pct}%) · {rate}", size(done), size(total));
+                if !left.is_empty() {
+                    t += &format!(" · {left}");
+                }
+                if fc > 1 {
+                    t += &format!("\nThis file: {} of {}", size(fdone), size(fsize));
+                }
+                t
+            }
+            "verifying" => format!("{pct}% checked. Needed once per file; a damaged download would be thrown away."),
+            _ => String::new(),
+        };
         let message = p["message"].as_str().unwrap_or("").to_string();
         let id = p["id"].as_str().unwrap_or("").to_string();
         let rows: Vec<ShopRow> = v["recipes"]
@@ -809,7 +847,7 @@ impl Worker {
             w.set_shop(model(rows));
             w.set_shop_state(state.into());
             w.set_shop_id(id.into());
-            w.set_shop_file(file.into());
+            w.set_shop_title(title.into());
             w.set_shop_frac(frac);
             w.set_shop_text(text.into());
             w.set_shop_message(message.into());
