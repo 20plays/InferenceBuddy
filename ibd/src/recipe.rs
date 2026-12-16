@@ -70,12 +70,19 @@ pub struct Engine {
 #[serde(deny_unknown_fields)]
 pub struct File {
     pub url: String,
+    /// Where the file goes in the recipe's folder, when two repositories have files with the
+    /// same name. Defaults to the part of the URL after `/resolve/<revision>/`.
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 impl File {
     /// Where the file goes inside the recipe's folder: the part of the URL after
     /// `/resolve/<branch>/`.
     pub fn dest(&self) -> &str {
+        if let Some(t) = &self.to {
+            return t;
+        }
         self.url.split_once("/resolve/").and_then(|(_, r)| r.split_once('/')).map(|(_, p)| p).unwrap_or("")
     }
 }
@@ -154,6 +161,15 @@ impl Recipe {
                 None => None,
             };
             if value.is_some_and(|v| !v.starts_with("127.0.0.1:")) {
+                bail!("the runtime must listen on 127.0.0.1 only");
+            }
+            // The same for engines that take a host and a port separately.
+            let host = match a.strip_prefix("--host=") {
+                Some(v) => Some(v),
+                None if a == "--host" => self.run.args.get(i + 1).map(|s| s.as_str()),
+                None => None,
+            };
+            if host.is_some_and(|v| v != "127.0.0.1") {
                 bail!("the runtime must listen on 127.0.0.1 only");
             }
         }
@@ -274,6 +290,10 @@ mod tests {
     use super::*;
     use crate::specs::Gpu;
 
+    fn by_id(id: &str) -> Recipe {
+        all().into_iter().find(|r| r.id == id).unwrap()
+    }
+
     fn machine(vram: f64, ram: f64) -> Specs {
         Specs { os: "Arch Linux".into(), cpu: "x".into(), threads: 24, ram_gib: ram, gpus: vec![Gpu { name: "g".into(), vram_gib: Some(vram) }] }
     }
@@ -288,7 +308,7 @@ mod tests {
 
     #[test]
     fn fits_by_memory() {
-        let r = all().remove(0);
+        let r = by_id("qwen4-35b-a3b-vulkan-16g");
         assert!(r.fits(&machine(15.9, 31.3)).is_ok());
         assert!(r.fits(&machine(8.0, 16.0)).is_err());
         assert!(r.fits(&machine(16.0, 16.0)).unwrap_err().contains("RAM"));
@@ -296,7 +316,7 @@ mod tests {
 
     #[test]
     fn profile_fills_placeholders_and_is_sandboxed() {
-        let r = all().remove(0);
+        let r = by_id("qwen4-35b-a3b-vulkan-16g");
         let p = r.profile(Path::new("/r/x"), 18080, 12, "AMD Ryzen 9 9900X");
         assert_eq!(&p.start[..3], ["nice", "-n", "10"]);
         assert!(p.start.contains(&"9".to_string()), "{:?}", p.start);
@@ -310,8 +330,19 @@ mod tests {
     }
 
     #[test]
+    fn mac_recipe_fits_a_32gb_mac_only() {
+        let r = by_id("qwen4-35b-a3b-tessera-metal-32g");
+        let mac = |ram: f64| Specs { os: "macOS 15.2".into(), cpu: "Apple M4".into(), threads: 10, ram_gib: ram, gpus: vec![Gpu { name: "g".into(), vram_gib: Some(ram * 2.0 / 3.0) }] };
+        assert!(r.fits(&mac(32.0)).is_ok());
+        assert!(r.fits(&mac(16.0)).is_err());
+        assert!(r.fits(&machine(16.0, 32.0)).is_err());
+        let p = r.profile(Path::new("/r/x"), 18080, 10, "Apple M4");
+        assert!(p.start.iter().any(|a| a == "18080") && !p.start.iter().any(|a| a.contains('{')));
+    }
+
+    #[test]
     fn refuses_bad_recipes() {
-        let good = EMBEDDED[0].1;
+        let good = EMBEDDED.iter().find(|(n, _)| n.contains("16g")).unwrap().1;
         for (from, to) in [
             ("https://github.com/RustingStudio", "https://evil.example/RustingStudio"),
             ("id = \"qwen4-35b-a3b-vulkan-16g\"", "id = \"../x\""),
