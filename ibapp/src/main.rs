@@ -5,6 +5,7 @@
 mod api;
 mod editor;
 mod service;
+mod tray;
 mod view;
 
 use std::{
@@ -198,6 +199,8 @@ enum Cmd {
     RefreshLog,
     FinishWelcome(String, String, String),
     RenameMachine(String, String),
+    /// Stop ibd, then close the app (from the tray menu).
+    StopAndQuit,
 }
 
 thread_local! {
@@ -821,7 +824,32 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         snapshots(&ui, dir.into(), tx.clone());
     }
-    ui.run()
+    // The tray icon (where there is one): closing the window then only hides it, and the
+    // tray's Quit ends the app.
+    let tray_on = {
+        let (w, tx) = (ui.as_weak(), std::sync::Mutex::new(tx.clone()));
+        tray::start(move |a| match a {
+            tray::Action::Open => {
+                let _ = w.upgrade_in_event_loop(|ui| {
+                    let _ = ui.show();
+                });
+            }
+            tray::Action::Quit => {
+                let _ = slint::quit_event_loop();
+            }
+            tray::Action::StopAndQuit => {
+                if tx.lock().unwrap().send(Cmd::StopAndQuit).is_err() {
+                    let _ = slint::quit_event_loop();
+                }
+            }
+        })
+    };
+    if tray_on {
+        ui.show()?;
+        slint::run_event_loop_until_quit()
+    } else {
+        ui.run()
+    }
 }
 
 struct Worker {
@@ -1579,6 +1607,10 @@ impl Worker {
                     Ok(Err(e)) => self.toast(format!("Couldn't restart the app: {e}"), 4),
                     Err(e) => self.toast(format!("Couldn't restart the app: {e}"), 4),
                 }
+            }
+            Cmd::StopAndQuit => {
+                let _ = self.svc.stop();
+                let _ = slint::quit_event_loop();
             }
             Cmd::Stop => match self.svc.stop() {
                 Ok(()) => {

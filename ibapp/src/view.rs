@@ -313,6 +313,23 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
         _ => ("Ready to share".into(), explain(status)),
     };
     let detail = if state == 1 && share_now { format!("{detail} Shared now, until you turn it off.") } else { detail };
+    // The tray icon: loaded, idle, paused or a problem.
+    let loaded = info["loaded"].as_bool() == Some(true);
+    crate::tray::set(crate::tray::State {
+        kind: match (state, loaded) {
+            (2, _) => crate::tray::Kind::Paused,
+            (4, _) => crate::tray::Kind::Problem,
+            (_, true) => crate::tray::Kind::Loaded,
+            _ => crate::tray::Kind::Idle,
+        },
+        text: if state == 2 {
+            "Sharing is paused".into()
+        } else if loaded {
+            format!("{runtime} is loaded")
+        } else {
+            "No model loaded".into()
+        },
+    });
     w.set_status_title(title.into());
     w.set_status_detail(detail.into());
 
@@ -637,15 +654,19 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     };
     w.set_served(model(s.usage["served"].as_array().into_iter().flatten().map(|r| urow(r, true)).collect()));
     w.set_used(model(s.usage["used"].as_array().into_iter().flatten().map(|r| urow(r, false)).collect()));
+    let me_name = set["name"].as_str().unwrap_or("").to_string();
     let call_row = |r: &Value| {
         let dir = r["direction"].as_str().unwrap_or("");
         let name = r["name"].as_str().unwrap_or("?");
         let device = r["device"].as_str().unwrap_or("");
+        // `name` is the other person: who we sent it to, or who sent it to us.
         let who = match dir {
-            "local" => "This machine".to_string(),
+            "local" | "served" => "This machine".to_string(),
             _ if !device.is_empty() => format!("{} · {}", name, device),
             _ => name.to_string(),
         };
+        let mine = dir != "served";
+        let (asked, asked_key) = if mine { ("You".to_string(), me_key) } else { (name.to_string(), r["person"].as_str().unwrap_or(name)) };
         let prompt = r["prompt_tokens"].as_u64().unwrap_or(0);
         let completion = r["completion_tokens"].as_u64().unwrap_or(0);
         let est = if r["estimated"] == true { " ~" } else { "" };
@@ -666,18 +687,36 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
         let model_name = r["model"].as_str().unwrap_or("");
         CallRow {
             time: r["at"].as_i64().map(ago).unwrap_or_default().into(),
-            kind: match dir { "served" => "Served", "local" => "Local", _ => "Sent" }.into(),
+            kind: match dir { "served" => "Friend's", "local" => "Yours", _ => "Yours, sent" }.into(),
             model: if model_name.is_empty() { "auto".into() } else { model_name.into() },
             who: who.into(),
-            initials: initials(name).into(),
-            hue: hue(r["person"].as_str().unwrap_or(name)),
+            initials: if dir == "used" { initials(name) } else { "ME".to_string() }.into(),
+            hue: if dir == "used" { hue(r["person"].as_str().unwrap_or(name)) } else { hue(me_key) },
+            asked: asked.into(),
+            asked_initials: if mine { initials(if me_name.is_empty() { "You" } else { &me_name }) } else { initials(name) }.into(),
+            asked_hue: hue(asked_key),
+            mine,
             tokens: format!("{}{est}", short(prompt + completion)).into(),
             speed: r["tok_s"].as_f64().map_or("–".into(), |t| format!("{t:.0} tok/s")).into(),
             result: result.into(),
             ok,
         }
     };
-    w.set_calls(model(s.usage["calls"].as_array().into_iter().flatten().map(call_row).collect()));
+    // Debug builds can show made-up calls in screenshots (IBAPP_SNAPSHOT_FAKE_CALLS=1).
+    let fake: Vec<Value> = if cfg!(debug_assertions) && std::env::var_os("IBAPP_SNAPSHOT_FAKE_CALLS").is_some() {
+        let now = crate::view::unix_now();
+        vec![
+            serde_json::json!({"at": now - 30, "direction": "served", "name": "Maya", "person": "m1", "device": "Laptop", "model": "qwen4-35b-a3b", "prompt_tokens": 800, "completion_tokens": 400, "outcome": "done", "tok_s": 84.0}),
+            serde_json::json!({"at": now - 120, "direction": "local", "name": "you", "model": "qwen4-35b-a3b", "prompt_tokens": 90, "completion_tokens": 300, "outcome": "done", "tok_s": 86.0}),
+            serde_json::json!({"at": now - 400, "direction": "used", "name": "Sam", "person": "s1", "device": "Desktop", "model": "llama-8b", "prompt_tokens": 50, "completion_tokens": 700, "outcome": "done", "tok_s": 140.0}),
+        ]
+    } else {
+        Vec::new()
+    };
+    let all_calls: Vec<&Value> = fake.iter().chain(s.usage["calls"].as_array().into_iter().flatten()).collect();
+    let mine_n = all_calls.iter().filter(|c| c["direction"] != "served").count();
+    w.set_calls_counts(format!("{mine_n} yours · {} friends'", all_calls.len() - mine_n).into());
+    w.set_calls(model(all_calls.into_iter().map(call_row).collect()));
     let days: Vec<Value> = s.usage["days"].as_array().cloned().unwrap_or_default();
     let maxd = days.iter().map(|d| d["wh"].as_f64().unwrap_or(0.0)).fold(0.0, f64::max).max(1e-9);
     let n = days.len();
@@ -860,4 +899,8 @@ fn chrono_label(date: &str, today: bool) -> String {
     }
     let dow = (y + y / 4 - y / 100 + y / 400 + t[(m - 1) as usize] + d).rem_euclid(7);
     ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][dow as usize].into()
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
