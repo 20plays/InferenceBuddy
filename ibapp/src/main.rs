@@ -2,6 +2,9 @@
 //! then shows and controls it through ibd's local /ib/ routes. ibd does the work and keeps
 //! running when the window closes. Headless machines run ibd alone.
 
+// A GUI program on Windows: without this, Windows opens a console window beside the app.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod api;
 mod editor;
 mod service;
