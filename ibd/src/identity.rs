@@ -65,6 +65,30 @@ pub struct Device {
     pub name: String,
 }
 
+/// Older installs named machines "this machine" or "new machine". Give such a machine its
+/// real name (only the person's first machine can re-sign the list).
+fn rename_generic(home: &Path, r: Roster, device: &SecretKey) -> Roster {
+    let me = device.public().to_string();
+    let generic = |n: &str| matches!(n.trim().to_lowercase().as_str(), "this machine" | "new machine" | "");
+    let Some(key) = person_key(home) else { return r };
+    if !r.devices.iter().any(|d| d.id == me && generic(&d.name)) {
+        return r;
+    }
+    let mut devices = r.devices.clone();
+    for i in 0..devices.len() {
+        if generic(&devices[i].name) {
+            let base = if devices[i].id == me { hostname() } else { format!("machine-{}", &devices[i].id[..4.min(devices[i].id.len())]) };
+            let others: Vec<Device> = devices.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, d)| d.clone()).collect();
+            devices[i].name = unique_device_name(&others, &base);
+        }
+    }
+    let new = Roster::sign(&key, r.version + 1, devices);
+    match save_roster(home, &new) {
+        Ok(()) => new,
+        Err(_) => r,
+    }
+}
+
 /// A person's machines, signed by their person key. The highest valid version wins.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Roster {
@@ -116,7 +140,7 @@ pub fn save_roster(home: &Path, r: &Roster) -> Result<()> {
 pub fn ensure_person(home: &Path, device: &SecretKey) -> Result<Roster> {
     if let Some(r) = load_roster(home) {
         if r.has(&device.public()) {
-            return Ok(r);
+            return Ok(rename_generic(home, r, device));
         }
         bail!("roster.json doesn't list this machine; it was removed from its person's machines");
     }
@@ -141,6 +165,8 @@ pub fn adopt_roster(home: &Path, r: &Roster) -> Result<()> {
     Ok(())
 }
 
+/// The name of this computer. Never a generic placeholder: when the system won't say, a
+/// name is made from the user name and a short tag that stays the same on this install.
 pub fn hostname() -> String {
     // IBD_MACHINE_NAME names this machine instead (several test daemons on one PC).
     if let Ok(n) = std::env::var("IBD_MACHINE_NAME")
@@ -148,16 +174,75 @@ pub fn hostname() -> String {
     {
         return n.trim().to_string();
     }
-    fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "this machine".into())
+    system_name().unwrap_or_else(fallback_name)
+}
+
+fn clean(s: &str) -> Option<String> {
+    let s = s.trim().trim_end_matches(".local").trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn system_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Ok(o) = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output()
+        && let Some(n) = clean(&String::from_utf8_lossy(&o.stdout))
+    {
+        return Some(n);
+    }
+    #[cfg(windows)]
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Some(n) = std::env::var(var).ok().and_then(|n| clean(&n)) {
+            return Some(n);
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(n) = nix::unistd::gethostname()
+        && let Some(n) = clean(&n.to_string_lossy())
+    {
+        return Some(n);
+    }
+    for f in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+        if let Some(n) = fs::read_to_string(f).ok().and_then(|s| clean(&s)) {
+            return Some(n);
+        }
+    }
+    std::env::var("HOSTNAME").ok().and_then(|n| clean(&n))
+}
+
+/// "alex-pc-3f9a": the user and a tag from the user's home folder, so two computers
+/// that can't be named still get different names.
+fn fallback_name() -> String {
+    let user = ["USER", "USERNAME", "LOGNAME"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().and_then(|n| clean(&n)))
+        .unwrap_or_else(|| "my".into());
+    let seed = format!("{user}{:?}", dirs::home_dir());
+    let tag = &blake3::hash(seed.as_bytes()).to_hex()[..4];
+    format!("{user}-pc-{tag}")
+}
+
+/// A device name no other device of this person has: "Mac", then "Mac 2", "Mac 3".
+pub fn unique_device_name(devices: &[Device], name: &str) -> String {
+    let taken = |n: &str| devices.iter().any(|d| d.name.eq_ignore_ascii_case(n));
+    if !taken(name) {
+        return name.to_string();
+    }
+    (2..).map(|i| format!("{name} {i}")).find(|n| !taken(n)).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_names_are_never_generic() {
+        let n = hostname();
+        assert!(!n.is_empty() && !n.eq_ignore_ascii_case("this machine"));
+        assert!(!fallback_name().is_empty());
+        let d = |n: &str| Device { id: n.into(), name: n.into() };
+        assert_eq!(unique_device_name(&[d("Mac")], "mac"), "mac 2");
+        assert_eq!(unique_device_name(&[d("Mac"), d("Mac 2")], "Mac"), "Mac 3");
+    }
 
     #[test]
     fn roster_signature() {

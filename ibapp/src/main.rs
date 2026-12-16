@@ -66,14 +66,14 @@ enum Cmd {
     ShareNow(bool),
     Invite,
     Join(String),
-    JoinOwn(String),
+    JoinOwn(String, String),
     RemoveFriend(String),
     SetNickname(String, String),
     OpenPerson(String),
     Configure(String, String),
     ConfigureLocal,
     WizardCode,
-    SetCap(String, String, String),
+    SetCap(String, String, String, String),
     CreateGroup(String),
     GroupNewCode(String),
     GroupLeave(String),
@@ -98,7 +98,8 @@ enum Cmd {
     Stop,
     Retry,
     RefreshLog,
-    FinishWelcome(String, bool),
+    FinishWelcome(String, String, String),
+    RenameMachine(String, String),
 }
 
 thread_local! {
@@ -436,7 +437,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_set_share_now, |on| Cmd::ShareNow(on));
     on!(on_invite, | | Cmd::Invite);
     on!(on_join, |c| Cmd::Join(c.into()));
-    on!(on_join_own, |c| Cmd::JoinOwn(c.into()));
+    on!(on_join_own, |c, n| Cmd::JoinOwn(c.into(), n.into()));
     on!(on_set_nickname, |k, n| Cmd::SetNickname(k.into(), n.into()));
     on!(on_configure, |i, n| Cmd::Configure(i.into(), n.into()));
     on!(on_configure_local, | | Cmd::ConfigureLocal);
@@ -466,7 +467,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     on!(on_remove_friend, |n| Cmd::RemoveFriend(n.into()));
-    on!(on_set_cap, |n, k, t| Cmd::SetCap(n.into(), k.into(), t.into()));
+    on!(on_set_cap, |n, k, t, c| Cmd::SetCap(n.into(), k.into(), t.into(), c.into()));
     on!(on_create_group, |n| Cmd::CreateGroup(n.into()));
     on!(on_group_new_code, |i| Cmd::GroupNewCode(i.into()));
     on!(on_group_leave, |i| Cmd::GroupLeave(i.into()));
@@ -488,7 +489,8 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_stop_ibd, | | Cmd::Stop);
     on!(on_retry_start, | | Cmd::Retry);
     on!(on_refresh_log, | | Cmd::RefreshLog);
-    on!(on_finish_welcome, |n, share| Cmd::FinishWelcome(n.into(), share));
+    on!(on_finish_welcome, |n, m, mode| Cmd::FinishWelcome(n.into(), m.into(), mode.into()));
+    on!(on_rename_machine, |id, n| Cmd::RenameMachine(id.into(), n.into()));
     {
         let (s, w, base, sched2, hours2) = (send.clone(), ui.as_weak(), base.clone(), sched.clone(), hours.clone());
         let save = move || {
@@ -1157,12 +1159,13 @@ impl Worker {
                 let r = self.api.post("/ib/join", json!({"code": code.trim()}));
                 self.result(r, |v| v["message"].as_str().unwrap_or("Done.").to_string());
             }
-            Cmd::JoinOwn(code) => {
+            Cmd::JoinOwn(code, machine) => {
                 if !code.trim().starts_with("ibd1-") {
                     return self.toast("That isn't a machine code. Make one on your other computer under Your machines → Add a machine.", 4);
                 }
                 self.toast("Connecting to your other machine…", 1);
-                match self.api.post("/ib/join", json!({"code": code.trim()})) {
+                let name = Some(machine.trim()).filter(|n| !n.is_empty());
+                match self.api.post("/ib/join", json!({"code": code.trim(), "name": name})) {
                     Ok(v) => {
                         self.toast(capitalize(v["message"].as_str().unwrap_or("Done.")), 2);
                         self.load_settings();
@@ -1222,7 +1225,7 @@ impl Worker {
                 }
                 Err(e) => self.toast(capitalize(&e), 4),
             },
-            Cmd::SetCap(key, kwh, tokens) => {
+            Cmd::SetCap(key, kwh, tokens, at_once) => {
                 let Ok(cur) = self.api.get("/ib/settings") else { return };
                 let name = self.api.get(&format!("/ib/person/{key}")).ok().and_then(|p| p["name"].as_str().map(String::from)).unwrap_or_default();
                 let mut s = cur["settings"].clone();
@@ -1230,11 +1233,12 @@ impl Worker {
                 // Older entries were by name.
                 caps.retain(|c| c["person"] != key.as_str() && !(c["person"].is_null() && c["name"] == name.as_str()));
                 let (k, t) = (num(&kwh), num(&tokens).map(|t| t.round() as u64));
-                if (!kwh.trim().is_empty() && k.is_none()) || (!tokens.trim().is_empty() && t.is_none()) {
+                let c = num(&at_once).map(|c| c.round() as u64).filter(|c| *c > 0);
+                if (!kwh.trim().is_empty() && k.is_none()) || (!tokens.trim().is_empty() && t.is_none()) || (!at_once.trim().is_empty() && c.is_none()) {
                     return self.toast("The limit must be a number (leave it empty for the default).", 4);
                 }
-                if k.is_some() || t.is_some() {
-                    caps.push(json!({"name": name, "person": key, "daily_kwh": k, "daily_tokens": t}));
+                if k.is_some() || t.is_some() || c.is_some() {
+                    caps.push(json!({"name": name, "person": key, "daily_kwh": k, "daily_tokens": t, "max_concurrent": c}));
                 }
                 s["friend_caps"] = json!(caps);
                 let r = self.api.post("/ib/settings", s);
@@ -1430,20 +1434,35 @@ impl Worker {
                 let l = self.svc.log(120);
                 self.ui(move |w| w.set_log_text(l.into()));
             }
-            Cmd::FinishWelcome(name, share) => {
+            Cmd::RenameMachine(id, name) => {
+                let r = self.api.post("/ib/device/rename", json!({"id": id, "name": name.trim()}));
+                self.result(r, |v| capitalize(v["message"].as_str().unwrap_or("Renamed.")));
+            }
+            Cmd::FinishWelcome(name, machine, mode) => {
+                let share = mode != "none";
+                // The first machine signs its own name; a failure here shouldn't block the rest.
+                if let Err(e) = self.api.post("/ib/device/rename", json!({"name": machine.trim()})) {
+                    self.toast(capitalize(&e), 4);
+                }
                 let Ok(cur) = self.api.get("/ib/settings") else { return };
                 let mut s = cur["settings"].clone();
                 s["name"] = json!(name.trim());
                 match self.api.post("/ib/settings", s) {
                     Ok(v) => {
                         let _ = self.settings_tx.send(v);
-                        self.page = if share { 5 } else { 2 };
+                        self.page = match mode.as_str() {
+                            "shop" => 11,
+                            "manual" => 5,
+                            _ => 2,
+                        };
                         let p = self.page;
-                        if share {
+                        if mode == "shop" {
+                            self.load_shop();
+                        } else if share {
                             self.load_runtimes();
                         }
                         self.ui(move |w| w.set_page(p));
-                        if share && self.profiles["profiles"].as_object().is_none_or(|m| m.is_empty()) {
+                        if mode == "manual" && self.profiles["profiles"].as_object().is_none_or(|m| m.is_empty()) {
                             self.open_editor(None);
                         }
                     }

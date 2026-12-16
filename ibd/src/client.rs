@@ -76,6 +76,7 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/join", axum::routing::post(join))
         .route("/ib/device/remove", axum::routing::post(device_remove))
         .route("/ib/device/link", axum::routing::post(device_link))
+        .route("/ib/device/rename", axum::routing::post(device_rename))
         .route("/ib/invite", axum::routing::post(invite))
         .route("/ib/friend/remove", axum::routing::post(friend_remove))
         .route("/ib/friend/nickname", axum::routing::post(friend_nickname))
@@ -694,6 +695,7 @@ async fn person_view(State(s): State<ClientState>, axum::extract::Path(key): axu
         "stats": stats,
         "cap_kwh": caps.and_then(|c| c.0),
         "cap_tokens": caps.and_then(|c| c.1),
+        "cap_concurrent": entry.as_ref().and_then(|f| e.friend_entry(&key, &f.display())).and_then(|c| c.max_concurrent),
         "snoop": s.presence.snoops().about_person_detail(&key).into_iter()
             .map(|(at, via)| serde_json::json!({"at": at, "via": via}))
             .collect::<Vec<_>>(),
@@ -1041,6 +1043,46 @@ async fn join(State(s): State<ClientState>, Json(b): Json<JoinBody>) -> Response
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RenameBody {
+    /// The machine's id; empty means this machine.
+    #[serde(default)]
+    id: String,
+    name: String,
+}
+
+/// POST /ib/device/rename {id, name}: name one of our machines (first machine only: it signs
+/// the list). Names stay distinct among our machines.
+async fn device_rename(State(s): State<ClientState>, Json(b): Json<RenameBody>) -> Response {
+    let r = (|| -> Result<String> {
+        let key = crate::identity::person_key(&s.home).ok_or_else(|| anyhow!("rename machines on your first machine"))?;
+        let name = b.name.trim();
+        if name.is_empty() || name.chars().count() > 40 || name.chars().any(|c| c.is_control()) {
+            bail!("a machine name is 1 to 40 characters");
+        }
+        let me = s.friends.me();
+        let id = if b.id.is_empty() { s.endpoint.id().to_string() } else { b.id.clone() };
+        let Some(i) = me.devices.iter().position(|d| d.id == id) else { bail!("no such machine") };
+        if me.devices[i].name == name {
+            return Ok(format!("it is already called {name}"));
+        }
+        let others: Vec<_> = me.devices.iter().filter(|d| d.id != id).cloned().collect();
+        if others.iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
+            bail!("another of your machines is already called {name}");
+        }
+        let mut devices = me.devices.clone();
+        devices[i].name = name.to_string();
+        let r = crate::identity::Roster::sign(&key, me.version + 1, devices);
+        crate::identity::save_roster(&s.home, &r)?;
+        s.friends.set_me(r);
+        Ok(format!("renamed to {name}"))
+    })();
+    match r {
+        Ok(msg) => Json(serde_json::json!({"message": msg})).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
 /// POST /ib/device/remove: take one of our machines off our list (first machine only).
 async fn device_remove(State(s): State<ClientState>, Json(b): Json<NameBody>) -> Response {
     let r = (|| -> Result<String> {
@@ -1158,12 +1200,17 @@ fn skipped_code(skipped: &[Skipped]) -> &'static str {
 fn candidates(
     s: &ClientState,
     needs: &crate::model::Needs,
+    only: Option<&str>,
+    sub: crate::config::Substitution,
 ) -> (Vec<crate::router::Candidate>, Vec<Skipped>) {
     use crate::model::How;
     use crate::router::Candidate;
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     for (peer, id, seen) in all_info(s) {
+        if only.is_some_and(|k| k != peer.key) {
+            continue;
+        }
         let label = if peer.device.is_empty() {
             peer.name.clone()
         } else {
@@ -1223,7 +1270,7 @@ fn candidates(
             continue;
         }
         let (model, how) =
-            match crate::model::pick(&route.models, needs, s.started.allow_substitution) {
+            match crate::model::pick(&route.models, needs, sub) {
                 Some(x) => x,
                 // A machine that never loaded its model yet can't advertise ids: let the owner
                 // decide, and retry elsewhere if it turns out not to have it.
@@ -1536,12 +1583,50 @@ async fn models(State(s): State<ClientState>) -> Response {
         }
     }
     let needs = crate::model::Needs::default();
-    for c in candidates(&s, &needs).0 {
+    let hs = handles(&s);
+    let me = s.friends.me().person;
+    let local = local_ready(&s);
+    let mut each: Vec<(String, String, Vec<crate::proto::ModelCard>, String)> = Vec::new();
+    if local {
+        each.push(("me".into(), me.clone(), s.owner.model_cards(), "you (this machine)".into()));
+    }
+    for c in candidates(&s, &needs, None, s.started.allow_substitution).0 {
         for card in &c.route.models {
             push(&card.id, c.label(), card.context);
         }
+        if c.person != me {
+            let h = hs.iter().find(|(_, k)| *k == c.person).map(|(h, _)| h.clone()).unwrap_or_default();
+            each.push((h, c.person.clone(), c.route.models.clone(), c.label()));
+        }
+    }
+    // Per person: "sam/qwen4-35b-a3b" (whichever variant they run) and the exact ids.
+    for (h, _, cards, label) in &each {
+        for card in cards {
+            if h.is_empty() {
+                continue;
+            }
+            push(&format!("{h}/{}", crate::model::group(&card.id)), label.clone(), card.context);
+            push(&format!("{h}/{}", card.id), label.clone(), card.context);
+        }
     }
     Json(serde_json::json!({"object": "list", "data": data})).into_response()
+}
+
+/// Each person's prefix for model names, with the person's key ("me" is you).
+fn handles(s: &ClientState) -> Vec<(String, String)> {
+    let people: Vec<(String, String)> = s.friends.snapshot().into_iter().map(|(p, _)| (p.key, p.name)).collect();
+    crate::model::handles(&s.friends.me().person, &people)
+}
+
+/// The request body with the "person/" prefix taken off its model name.
+fn without_prefix(body: &[u8], rest: &str) -> Vec<u8> {
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(body) else { return body.to_vec() };
+    if rest.is_empty() {
+        v.as_object_mut().map(|o| o.remove("model"));
+    } else {
+        v["model"] = rest.into();
+    }
+    serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec())
 }
 
 /// GET /ib/friends: raw info per friend, for `ibd friends`.
@@ -1662,13 +1747,27 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
     if !proto::path_allowed(&path) {
         return err(StatusCode::NOT_FOUND, "not an allowed /v1 path");
     }
-    let body = scrub(body);
+    let mut body = scrub(body);
+    // "sam/qwen4-35b" sends the request to Sam's machines only.
+    let mut only: Option<(String, String)> = None;
+    if method == Method::POST
+        && let Some(m) = crate::model::requested(&body)
+        && let Some((key, rest)) = crate::model::split_handle(&m, &handles(&s))
+    {
+        body = without_prefix(&body, &rest).into();
+        only = Some((key, m.split('/').next().unwrap_or_default().to_string()));
+    }
+    let only_key = only.as_ref().map(|(k, _)| k.as_str());
     let needs = if method == Method::POST {
         crate::model::needs(&body)
     } else {
         Default::default()
     };
-    let sub = s.started.allow_substitution;
+    // Naming a person ("sam/qwen4-35b-a3b") also accepts that person's variants of it.
+    let sub = match (only_key, s.started.allow_substitution) {
+        (Some(_), crate::config::Substitution::Off) => crate::config::Substitution::Family,
+        (_, sub) => sub,
+    };
     let sticky_key = if s.started.sticky_sessions {
         session_key(&headers, &body)
     } else {
@@ -1704,6 +1803,7 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
 
     // This machine's own model, when it's loaded (or would load for us) and fits.
     if local_ready(&s)
+        && only_key.is_none_or(|k| k == s.friends.me().person)
         && let Some(h) = s.local.clone()
     {
         let cards = s.owner.model_cards();
@@ -1786,8 +1886,11 @@ async fn forward(State(s): State<ClientState>, req: Request) -> Response {
         return err(StatusCode::SERVICE_UNAVAILABLE, &msg);
     }
 
-    let (mut cands, skipped) = candidates(&s, &needs);
+    let (mut cands, skipped) = candidates(&s, &needs, only_key, sub);
     if cands.is_empty() {
+        if let Some((_, h)) = &only {
+            return no_person_machine(h, &needs, &skipped);
+        }
         return no_machine(&needs, &skipped, &[]);
     }
     let debt = debts(&s);
@@ -2019,6 +2122,16 @@ fn no_machine(needs: &crate::model::Needs, skipped: &[Skipped], capped: &[String
     } else {
         format!("{head} ({detail})")
     };
+    err_code(StatusCode::SERVICE_UNAVAILABLE, &msg, skipped_code(skipped))
+}
+
+/// A request that named one person ("sam/...") and that person can't take it. It is never
+/// sent to anyone else.
+fn no_person_machine(handle: &str, needs: &crate::model::Needs, skipped: &[Skipped]) -> Response {
+    let detail = skipped.iter().take(4).map(Skipped::sentence).collect::<Vec<_>>().join("; ");
+    let what = needs.model.as_deref().map_or(String::new(), |m| format!(" model \"{m}\""));
+    let head = format!("none of {handle}'s computers can serve{what} right now");
+    let msg = if detail.is_empty() { head } else { format!("{head} ({detail})") };
     err_code(StatusCode::SERVICE_UNAVAILABLE, &msg, skipped_code(skipped))
 }
 

@@ -397,6 +397,7 @@ export component AppWindow inherits Window {
     in property <string> pd-schedule;
     in property <string> pd-cap-kwh;
     in property <string> pd-cap-tokens;
+    in property <string> pd-cap-concurrent;
     in property <string> pd-warning;
 
     // ---- machines
@@ -518,14 +519,14 @@ export component AppWindow inherits Window {
     callback invite();
     callback join(string);
     callback remove-friend(string);
-    callback set-cap(string, string, string);
+    callback set-cap(string, string, string, string);
     callback set-nickname(string, string);
     callback open-group(string);
     callback open-person(string);
     callback configure(string, string); // machine id, name
     callback configure-local();
     callback wizard-code();
-    callback join-own(string);
+    callback join-own(string, string);
     callback create-group(string);
     callback group-new-code(string);
     callback group-leave(string);
@@ -554,7 +555,11 @@ export component AppWindow inherits Window {
     callback stop-ibd();
     callback retry-start();
     callback refresh-log();
-    callback finish-welcome(string, bool);
+    callback finish-welcome(string, string, string);
+    callback rename-machine(string, string);
+    in-out property <string> renaming;
+    in-out property <string> rename-text;
+    in-out property <string> w-machine;
     callback chat-send();
     callback chat-new();
     // Bumped by the app when the chat changes: scroll to the bottom.
@@ -720,10 +725,18 @@ export component AppWindow inherits Window {
                             Field { text <=> w-name; placeholder: "Your name"; }
                         }
                         VerticalLayout {
+                            spacing: 6px;
+                            Label { text: "What should this computer be called?"; font-weight: 500; }
+                            Field { text <=> w-machine; placeholder: "For example Living room PC"; }
+                            Faint { text: "Friends see it next to your name, and you tell your machines apart by it."; wrap: word-wrap; }
+                        }
+                        VerticalLayout {
                             spacing: 8px;
-                            Button { text: "Share this machine too"; kind: 1; enabled: w-name != ""; has-icon: true; icon: @image-url("assets/icons/zap.svg"); clicked => { finish-welcome(w-name, true); } }
-                            Button { text: "Only use friends' machines for now"; enabled: w-name != ""; clicked => { finish-welcome(w-name, false); } }
-                            Faint { text: "You can change this any time under Model & schedule."; horizontal-alignment: center; }
+                            Label { text: "Share this machine too?"; font-weight: 500; }
+                            Button { text: "Pick a ready-made setup (Model shop)"; kind: 1; enabled: w-name != "" && w-machine != ""; has-icon: true; icon: @image-url("assets/icons/download.svg"); clicked => { finish-welcome(w-name, w-machine, "shop"); } }
+                            Button { text: "Set it up myself (model file or script)"; enabled: w-name != "" && w-machine != ""; has-icon: true; icon: @image-url("assets/icons/sliders-horizontal.svg"); clicked => { finish-welcome(w-name, w-machine, "manual"); } }
+                            Button { text: "Only use friends' machines for now"; enabled: w-name != "" && w-machine != ""; clicked => { finish-welcome(w-name, w-machine, "none"); } }
+                            Faint { text: "You can change this any time under Model shop or Model & schedule."; horizontal-alignment: center; }
                         }
                         Divider { }
                         VerticalLayout {
@@ -733,7 +746,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 8px;
                                 oc := Field { placeholder: "Paste the machine code"; mono: true; }
-                                Button { text: "Join"; enabled: oc.text != ""; clicked => { join-own(oc.text); } }
+                                Button { text: "Join"; enabled: oc.text != ""; clicked => { join-own(oc.text, w-machine); } }
                             }
                         }
                     }
@@ -1295,7 +1308,15 @@ export component AppWindow inherits Window {
                                     control-width: 360px;
                                     ck := Field { width: 110px; text: pd-cap-kwh; placeholder: "default"; suffix: "kWh"; input-type: decimal; }
                                     ct := Field { width: 130px; text: pd-cap-tokens; placeholder: "default"; suffix: "tokens"; input-type: number; }
-                                    Button { text: "Save"; small: true; clicked => { set-cap(pd-key, ck.text, ct.text); } }
+                                    Button { text: "Save"; small: true; clicked => { set-cap(pd-key, ck.text, ct.text, cc.text); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Requests at once";
+                                    help: "The most requests this friend can have running on your machine together. Empty uses your default (Settings).";
+                                    control-width: 360px;
+                                    cc := Field { width: 110px; text: pd-cap-concurrent; placeholder: "default"; input-type: number; }
+                                    Button { text: "Save"; small: true; clicked => { set-cap(pd-key, ck.text, ct.text, cc.text); } }
                                 }
                                 Divider { }
                                 FormRow {
@@ -1350,8 +1371,12 @@ export component AppWindow inherits Window {
                                         spacing: 2px;
                                         HorizontalLayout {
                                             spacing: 8px;
-                                            Label { text: m.name; font-weight: 500; horizontal-stretch: 0; }
-                                            if m.this-machine: VerticalLayout { alignment: center; Badge { text: "This machine"; tone: 0; } }
+                                            if renaming != m.id: Label { text: m.name; font-weight: 500; horizontal-stretch: 0; }
+                                            if renaming == m.id: Field { text <=> rename-text; width: 200px; accepted => { rename-machine(m.id, rename-text); renaming = ""; } }
+                                            if renaming == m.id: Button { text: "Save"; small: true; kind: 1; enabled: rename-text != ""; clicked => { rename-machine(m.id, rename-text); renaming = ""; } }
+                                            if renaming == m.id: Button { text: "Cancel"; small: true; clicked => { renaming = ""; } }
+                                            if renaming != m.id && first-machine: Button { text: "Rename"; small: true; has-icon: true; icon: @image-url("assets/icons/pencil.svg"); clicked => { rename-text = m.name; renaming = m.id; } }
+                                            if m.this-machine && renaming != m.id: VerticalLayout { alignment: center; Badge { text: "This machine"; tone: 0; } }
                                             Rectangle { }
                                         }
                                         Faint { text: (m.version != "" ? "InferenceBuddy " + m.version + (m.specs != "" ? " · " : "") : "") + m.specs; wrap: word-wrap; }
@@ -1961,7 +1986,7 @@ export component AppWindow inherits Window {
                         Panel {
                             VerticalLayout {
                                 padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
-                                FormRow { label: "Parallel sessions"; help: "The most requests this machine runs at the same time, however many the model could take. Lower it to keep your computer responsive. Leave empty to follow the model's own parallel slots."; Field { text <=> s-max-concurrent; input-type: number; placeholder: "automatic"; } }
+                                FormRow { label: "Parallel sessions"; help: "The most requests all your friends together can have running on this machine. Lower it to keep your computer responsive. Empty follows the model's own parallel slots (one if it doesn't say)."; Field { text <=> s-max-concurrent; input-type: number; placeholder: "automatic"; } }
                                 Divider { }
                                 FormRow { label: "Queue length"; help: "Requests that can wait for a slot. When the queue is full, friends are asked to try again shortly."; Field { text <=> s-max-queue; input-type: number; suffix: "requests"; } }
                                 Divider { }
@@ -1991,7 +2016,7 @@ export component AppWindow inherits Window {
                                 Divider { }
                                 FormRow { label: "Allow a similar model"; help: "If the exact model isn't free, use another name from the same family on a machine that is."; Toggle { checked <=> s-substitution; } }
                                 Divider { }
-                                FormRow { label: "Forward at once"; help: "Requests this machine sends out together; the rest wait here."; Field { text <=> s-client-max; input-type: number; suffix: "requests"; } }
+                                FormRow { label: "Forward at once"; help: "How many requests your tools can have out at once across friends' machines; the rest wait here. This is the limit on what you send, not on what friends send you."; Field { text <=> s-client-max; input-type: number; suffix: "requests"; } }
                                 Divider { }
                                 FormRow { label: "Wait for a cold model"; help: "How long to give a machine that has to load its model first."; Field { text <=> s-client-wait; input-type: number; suffix: "seconds"; } }
                                 Divider { }
