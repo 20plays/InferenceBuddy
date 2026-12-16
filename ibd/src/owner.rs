@@ -77,6 +77,8 @@ pub struct OwnerShared {
     pub person_name: Mutex<String>,
     /// How many requests run at once and who gets the next slot.
     pub capacity: Arc<Capacity>,
+    /// Keeping the computer awake (settings: [awake]).
+    pub awake: Arc<crate::awake::Awake>,
     /// Recent calls, for the app's usage history.
     pub calls: Arc<CallLog>,
     /// Context length and parallel slots reported by the runtime, when it says.
@@ -136,6 +138,7 @@ impl OwnerShared {
             stay_off: AtomicBool::new(false),
             person_name: Mutex::new(String::new()),
             capacity,
+            awake: crate::awake::Awake::new(),
             calls,
             probe: Mutex::new(None),
             last_load_secs: Mutex::new(None),
@@ -184,6 +187,7 @@ impl OwnerShared {
         }
         *self.energy.write().unwrap() = cfg.energy.clone();
         self.paused.store(cfg.owner.paused, Ordering::SeqCst);
+        self.awake.set(&cfg.awake);
         *self.person_name.lock().unwrap() = cfg.profile.name.clone();
         *self.unload_after.lock().unwrap() = Duration::from_secs(cfg.owner.unload_after_s);
         self.session_max_s

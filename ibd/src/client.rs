@@ -969,6 +969,7 @@ fn settings_reply(s: &ClientState, cfg: &crate::config::Config, applying: bool) 
         "running_mode": s.owner.mode(),
         "sharing": cfg.owner.enabled && cfg.owner.runtime.is_some(),
         "first_machine": crate::identity::person_key(&s.home).is_some(),
+        "awake": s.owner.awake.status(),
     })
 }
 

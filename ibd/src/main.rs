@@ -1,5 +1,6 @@
 mod fs_private;
 mod admin;
+mod awake;
 #[cfg(windows)]
 mod platform_win;
 #[cfg(any(target_os = "macos", test))]
@@ -443,6 +444,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     });
     let shared = owner::OwnerShared::new(history.clone(), sched, ledger, meter.clone(), cfg.energy.clone(), privacy::DebuggerLog::load(home), snoops.clone(), friends.clone(), calls.clone(), capacity)?;
     shared.apply_settings(&cfg);
+    tokio::spawn(shared.awake.clone().run(shared.capacity.clone()));
     {
         // Sample GPU power while the model is loaded.
         let shared = shared.clone();
