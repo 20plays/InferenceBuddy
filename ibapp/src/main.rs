@@ -2,8 +2,13 @@
 //! then shows and controls it through ibd's local /ib/ routes. ibd does the work and keeps
 //! running when the window closes. Headless machines run ibd alone.
 
+// A GUI program on Windows: without this, Windows opens a console window beside the app.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod api;
+mod attach;
 mod editor;
+mod harness;
 mod service;
 mod tray;
 mod view;
@@ -29,6 +34,11 @@ use view::model;
 /// A chat message. Replies are shown as markdown (with tables drawn as grids); what you
 /// typed and errors stay plain.
 fn chat_msg(role: i32, text: &str, meta: &str) -> ChatMsg {
+    chat_msg_img(role, text, meta, None)
+}
+
+/// A chat message, with the picture that went with it (its thumbnail and the data URL sent).
+fn chat_msg_img(role: i32, text: &str, meta: &str, img: Option<(slint::Image, String)>) -> ChatMsg {
     let md = |t: &str| slint::StyledText::from_markdown(t).unwrap_or_else(|_| slint::StyledText::from_plain_text(t));
     let blocks: Vec<Block> = if role == 1 {
         split_tables(text)
@@ -50,7 +60,29 @@ fn chat_msg(role: i32, text: &str, meta: &str) -> ChatMsg {
     } else {
         Vec::new()
     };
-    ChatMsg { role, text: text.into(), meta: meta.into(), blocks: model(blocks) }
+    let (image, img_url) = img.unwrap_or_default();
+    ChatMsg { role, text: text.into(), meta: meta.into(), blocks: model(blocks), has_image: !img_url.is_empty(), image, img_url: img_url.into() }
+}
+
+/// A chat message's content for the API: plain text, or text plus a picture.
+fn chat_content(text: &str, img_url: &str) -> Value {
+    if img_url.is_empty() {
+        return json!(text);
+    }
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(json!({"type": "text", "text": text}));
+    }
+    parts.push(json!({"type": "image_url", "image_url": {"url": img_url}}));
+    json!(parts)
+}
+
+fn offer_seen(f: &std::path::Path) -> bool {
+    f.exists()
+}
+
+fn mark_offer_seen(f: &std::path::Path) {
+    let _ = std::fs::write(f, "");
 }
 
 enum Part {
@@ -161,8 +193,8 @@ enum Cmd {
     ShopDeploy(String),
     ShopCancel,
     ShopRemove(String),
-    TogglePause,
-    ShareNow(bool),
+    /// Load (true) or unload (false) the model on this computer.
+    ModelPower(bool),
     Invite,
     Join(String),
     JoinOwn(String, String),
@@ -197,6 +229,7 @@ enum Cmd {
     Stop,
     Retry,
     RefreshLog,
+    RefreshSetupLog,
     FinishWelcome(String, String, String),
     RenameMachine(String, String),
     /// Stop ibd, then close the app (from the tray menu).
@@ -206,6 +239,8 @@ enum Cmd {
 thread_local! {
     /// The chat's messages (UI thread only; the streaming thread updates it through the event loop).
     static CHAT: Rc<VecModel<ChatMsg>> = Rc::new(VecModel::default());
+    /// The picture waiting to go with the next message: its thumbnail and data URL.
+    static ATTACH: RefCell<Option<(slint::Image, String)>> = const { RefCell::new(None) };
 }
 
 const DAYS: [&str; 3] = ["daily", "weekdays", "weekends"];
@@ -542,8 +577,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_shop_deploy, |id| Cmd::ShopDeploy(id.into()));
     on!(on_shop_cancel, | | Cmd::ShopCancel);
     on!(on_shop_remove, |id| Cmd::ShopRemove(id.into()));
-    on!(on_toggle_pause, | | Cmd::TogglePause);
-    on!(on_set_share_now, |on| Cmd::ShareNow(on));
+    on!(on_model_power, |on| Cmd::ModelPower(on));
     on!(on_invite, | | Cmd::Invite);
     on!(on_join, |c| Cmd::Join(c.into()));
     on!(on_join_own, |c, n| Cmd::JoinOwn(c.into(), n.into()));
@@ -598,6 +632,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_stop_ibd, | | Cmd::Stop);
     on!(on_retry_start, | | Cmd::Retry);
     on!(on_refresh_log, | | Cmd::RefreshLog);
+    on!(on_refresh_setup_log, | | Cmd::RefreshSetupLog);
     on!(on_finish_welcome, |n, m, mode| Cmd::FinishWelcome(n.into(), m.into(), mode.into()));
     on!(on_rename_machine, |id, n| Cmd::RenameMachine(id.into(), n.into()));
     {
@@ -680,6 +715,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // Chat: streamed in a thread; the conversation lives only in this window's memory.
     {
         let (w, chat, base_api) = (ui.as_weak(), chat.clone(), Api::new(home.clone()));
+        let offer_file = home.join("harness-offer-seen");
         let stop: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
         {
             let (w, stop) = (w.clone(), stop.clone());
@@ -704,15 +740,24 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = w.upgrade() else { return };
             let text = ui.get_chat_input().trim().to_string();
             let Some(m) = ui.get_chat_models().row_data(ui.get_chat_model().max(0) as usize) else { return };
-            if text.is_empty() || ui.get_chat_busy() {
+            let img = ATTACH.with(|a| a.borrow().clone());
+            if (text.is_empty() && img.is_none()) || ui.get_chat_busy() {
                 return;
             }
             ui.set_chat_input("".into());
-            chat.push(chat_msg(0, &text, ""));
+            ATTACH.with(|a| a.borrow_mut().take());
+            ui.set_chat_has_attach(false);
+            chat.push(chat_msg_img(0, &text, "", img));
+            // The first time someone chats, say a real coding agent is one click away.
+            if !offer_seen(&offer_file) {
+                mark_offer_seen(&offer_file);
+                ui.set_harness_open(true);
+                ui.invoke_harness_opened();
+            }
             let history: Vec<Value> = chat
                 .iter()
                 .filter(|c| c.role != 2)
-                .map(|c| json!({"role": if c.role == 0 { "user" } else { "assistant" }, "content": c.text.as_str()}))
+                .map(|c| json!({"role": if c.role == 0 { "user" } else { "assistant" }, "content": chat_content(c.text.as_str(), c.img_url.as_str())}))
                 .collect();
             chat.push(chat_msg(1, "…", ""));
             ui.set_chat_busy(true);
@@ -811,6 +856,109 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    // Pictures for Chat: from a file, or from the clipboard.
+    {
+        let show = |w: &slint::Weak<AppWindow>, r: Result<attach::Prepared, String>| {
+            let _ = w.upgrade_in_event_loop(move |ui| match r {
+                Ok(p) => {
+                    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&p.rgba, p.width, p.height);
+                    let img = slint::Image::from_rgba8(buf);
+                    ui.set_chat_attach(img.clone());
+                    ATTACH.with(|a| *a.borrow_mut() = Some((img, p.data_url)));
+                    ui.set_chat_has_attach(true);
+                }
+                Err(e) => {
+                    ui.set_toast(e.into());
+                    ui.set_toast_tone(4);
+                }
+            });
+        };
+        let w = ui.as_weak();
+        ui.on_chat_attach_pick(move || {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let Some(f) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() else { return };
+                show(&w, attach::from_file(&f));
+            });
+        });
+        let (w, clip2) = (ui.as_weak(), Rc::new(RefCell::new(arboard::Clipboard::new().ok())));
+        ui.on_chat_attach_paste(move || {
+            // The clipboard is read here (it must be on this thread), the picture prepared elsewhere.
+            let got = clip2.borrow_mut().as_mut().and_then(|c| c.get_image().ok());
+            match got {
+                Some(img) => {
+                    let (w, (iw, ih), bytes) = (w.clone(), (img.width as u32, img.height as u32), img.bytes.into_owned());
+                    std::thread::spawn(move || show(&w, attach::from_rgba(iw, ih, bytes)));
+                }
+                None => {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_toast("There's no picture on the clipboard.".into());
+                        ui.set_toast_tone(4);
+                    }
+                }
+            }
+        });
+        let w = ui.as_weak();
+        ui.on_chat_attach_clear(move || {
+            ATTACH.with(|a| a.borrow_mut().take());
+            if let Some(ui) = w.upgrade() {
+                ui.set_chat_has_attach(false);
+            }
+        });
+    }
+    // The coding agent offer: find OpenCode, add this pool to its settings.
+    {
+        let (w, api, home2) = (ui.as_weak(), Api::new(home.clone()), home.clone());
+        {
+            let w = w.clone();
+            ui.on_harness_opened(move || {
+                let Some(ui) = w.upgrade() else { return };
+                ui.set_harness_installed(harness::find_opencode().is_some());
+                ui.set_harness_config_path(harness::config_dir().map(|d| harness::config_file(&d).display().to_string()).unwrap_or_default().into());
+            });
+        }
+        {
+            let (w, home2) = (w.clone(), home2.clone());
+            ui.on_harness_install(move || {
+                let Some(ui) = w.upgrade() else { return };
+                match harness::install(&home2.join("harness")) {
+                    Ok(()) => ui.set_toast("OpenCode's installer is open in a terminal.".into()),
+                    Err(e) => {
+                        ui.set_toast(e.into());
+                        ui.set_toast_tone(4);
+                    }
+                }
+            });
+        }
+        {
+            let w = w.clone();
+            ui.on_harness_apply(move || {
+                let mut api = api.clone();
+                api.refresh();
+                let w = w.clone();
+                std::thread::spawn(move || {
+                    // The models the pool offers right now go into OpenCode's settings.
+                    let r = api.get("/v1/models").and_then(|v| harness::setup(&api.host(), &harness::model_choices(&v)));
+                    let _ = w.upgrade_in_event_loop(move |ui| match r {
+                        Ok((_, n)) => ui.set_harness_result(format!("Done: {n} models added. In OpenCode, pick one with /models.").into()),
+                        Err(e) => {
+                            ui.set_toast(e.into());
+                            ui.set_toast_tone(4);
+                        }
+                    });
+                });
+            });
+        }
+        let offer_file = home.join("harness-offer-seen");
+        ui.on_harness_close(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_harness_open(false);
+                ui.set_harness_result("".into());
+            }
+            // The offer pops up on its own only once; the Coding agent button stays.
+            mark_offer_seen(&offer_file);
+        });
+    }
     // Toasts go away after a few seconds.
     {
         let w = ui.as_weak();
@@ -868,6 +1016,12 @@ struct Worker {
     page: i32,
     connected: bool,
     started_at: Option<std::time::Instant>,
+    /// Polls in a row that got no answer (one slow answer isn't a crash).
+    fails: u32,
+    /// When we last tried to start the service, so a crashed one is brought back every so often.
+    last_start: Option<std::time::Instant>,
+    /// The person stopped the service: don't bring it back on our own.
+    stopped: bool,
     profiles: Value,
     editing: Value,
     extra_args: Vec<String>,
@@ -1160,6 +1314,11 @@ impl Worker {
         let status = match self.api.get("/ib/status") {
             Ok(s) => s,
             Err(e) => {
+                // A busy service can miss a poll; only a few misses in a row mean it's gone.
+                self.fails += 1;
+                if self.connected && self.fails < 3 {
+                    return;
+                }
                 if self.connected {
                     self.connected = false;
                     self.started_at = None;
@@ -1168,6 +1327,8 @@ impl Worker {
                 return;
             }
         };
+        self.fails = 0;
+        self.stopped = false;
         if !self.connected {
             self.connected = true;
             self.load_settings();
@@ -1204,6 +1365,10 @@ impl Worker {
         }
         let update = if self.page == 6 { self.tget("/ib/update").unwrap_or(Value::Null) } else { status["update"].clone() };
         let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person, update, app_replaced: app_replaced() };
+        // Windows hosting needs one administrator step. Ask for it ourselves, once, as soon as
+        // it's known to be missing; the button stays for anyone who refused.
+        let needs_setup = cfg!(windows)
+            && snap.status["owner"]["privacy"].as_str().is_some_and(|p| p.contains("sandboxed"));
         let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
         let test = if self.page == 5 && self.test_mine { self.tget("/ib/runtime/test").ok() } else { None };
         // A finished test fills in the model id the server reported, once, if it's empty.
@@ -1256,6 +1421,20 @@ impl Worker {
                 }
             }
         });
+        if needs_setup {
+            self.ask_setup_once();
+        }
+    }
+
+    /// Open the administrator prompt on its own the first time hosting setup is missing.
+    fn ask_setup_once(&self) {
+        if self.svc.first_setup_ask() {
+            self.toast("Sharing needs one permission from Windows. Approve the prompt that opens.", 1);
+            match self.svc.setup_hosting() {
+                Ok(m) => self.toast(format!("{m} Sharing starts on its own within half a minute."), 2),
+                Err(e) => self.toast(e, 4),
+            }
+        }
     }
 
     /// ibd didn't answer: start it (once), wait for it, then say what's wrong.
@@ -1263,6 +1442,15 @@ impl Worker {
         let refused = err.contains("token") || err.contains("only programs");
         let first = self.started_at.is_none();
         let started = *self.started_at.get_or_insert_with(std::time::Instant::now);
+        // Still down after a while (it crashed, or died while starting): bring it back,
+        // every 15 seconds, instead of waiting for someone to press Retry.
+        if !first && !refused && !self.stopped && self.last_start.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+            self.last_start = Some(std::time::Instant::now());
+            let _ = self.svc.start();
+        }
+        if first {
+            self.last_start = Some(std::time::Instant::now());
+        }
         if first && !refused
             && let Err(e) = self.svc.start() {
                 let log = self.svc.log(40);
@@ -1283,7 +1471,7 @@ impl Worker {
             return;
         }
         let log = self.svc.log(40);
-        let detail = if refused { format!("The service refused this app: {err}") } else { "It didn't come up. Here's what it logged:".into() };
+        let detail = if refused { format!("The service refused this app: {err}") } else { "It stopped or didn't come up. The app keeps trying to start it again. Here's what it logged:".into() };
         self.ui(move |w| {
             w.set_conn(2);
             w.set_conn_detail(detail.into());
@@ -1335,20 +1523,20 @@ impl Worker {
                 self.result(r, |_| "Deleted.".into());
                 self.load_shop();
             }
-            Cmd::TogglePause => {
-                if let Ok(cur) = self.api.get("/ib/settings") {
-                    let mut s = cur["settings"].clone();
-                    let now = !s["paused"].as_bool().unwrap_or(false);
-                    s["paused"] = json!(now);
-                    let r = self.api.post("/ib/settings", s);
-                    self.result(r, |_| if now { "Paused. Friends can't use this machine until you resume.".into() } else { "Sharing again.".into() });
-                }
-            }
-            Cmd::ShareNow(on) => {
-                let r = self.api.post("/ib/share-now", json!({"on": on}));
-                self.result(r, |_| {
-                    if on { "Sharing now. The model loads, then friends can use it until you turn this off.".into() } else { "Back to sharing while you're away.".into() }
+            Cmd::ModelPower(on) => {
+                // One control: off unloads the model and keeps it off (your own machines
+                // included) until it is turned on; on loads it, even if you're still here.
+                let idle_mode = self.api.get("/ib/settings").ok().and_then(|v| v["running_mode"].as_str().map(|m| m == "idle")).unwrap_or(false);
+                let r = self.api.get("/ib/settings").and_then(|cur| {
+                    let mut st = cur["settings"].clone();
+                    st["paused"] = json!(!on);
+                    self.api.post("/ib/settings", st)
                 });
+                let r = r.and_then(|v| {
+                    // "Load it now" also overrides waiting for you to step away.
+                    self.api.post("/ib/share-now", json!({"on": on && idle_mode})).map(|_| v)
+                });
+                self.result(r, |_| if on { "Loading the model. It'll be ready in a moment.".into() } else { "Unloading the model. It stays off until you turn it on.".into() });
             }
             Cmd::Invite => match self.api.post("/ib/invite", json!({})) {
                 Ok(v) => {
@@ -1624,6 +1812,7 @@ impl Worker {
                 Ok(()) => {
                     self.connected = false;
                     // Don't start it again on our own: say it's stopped.
+                    self.stopped = true;
                     self.started_at = Some(std::time::Instant::now() - Duration::from_secs(3600));
                     self.ui(|w| {
                         w.set_conn(2);
@@ -1634,8 +1823,13 @@ impl Worker {
                 Err(e) => self.toast(e, 4),
             },
             Cmd::Retry => {
+                self.stopped = false;
                 self.started_at = None;
                 self.ui(|w| w.set_conn(0));
+            }
+            Cmd::RefreshSetupLog => {
+                let l = self.svc.setup_log(200);
+                self.ui(move |w| w.set_setup_log_text(l.into()));
             }
             Cmd::RefreshLog => {
                 let l = self.svc.log(120);
@@ -1689,6 +1883,9 @@ fn worker(api: Api, svc: service::Service, rx: mpsc::Receiver<Cmd>, ui: slint::W
         page: 0,
         connected: false,
         started_at: None,
+        fails: 0,
+        last_start: None,
+        stopped: false,
         profiles: Value::Null,
         editing: Value::Null,
         extra_args: Vec::new(),
@@ -1822,7 +2019,7 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                     }
                 }
                 if *p == 6 && std::env::var_os("IBAPP_SNAPSHOT_PAUSE_SAVE").is_some() {
-                    ui.invoke_toggle_pause();
+                    ui.invoke_model_power(false);
                     ui.invoke_save_settings();
                 }
                 if *p == 7
@@ -1861,6 +2058,10 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                 {
                     ui.set_chat_input(text.into());
                     ui.invoke_chat_send();
+                }
+                if *p == 1 && std::env::var("IBAPP_SNAPSHOT_HARNESS").is_ok() {
+                    ui.set_harness_open(true);
+                    ui.invoke_harness_opened();
                 }
                 if *p == 1
                     && let Ok(text) = std::env::var("IBAPP_SNAPSHOT_REPLY")

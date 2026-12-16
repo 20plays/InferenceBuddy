@@ -32,6 +32,7 @@ mod privacy;
 mod router;
 mod runtime;
 mod sandbox;
+mod setup_log;
 mod shop;
 #[cfg(windows)]
 mod sandbox_win;
@@ -125,6 +126,9 @@ enum Cmd {
         /// Write the result here as well (the app reads it; ShellExecute can't capture stdout).
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Print what earlier setup runs did (setup.log) and exit.
+        #[arg(long)]
+        show_log: bool,
     },
 }
 
@@ -228,22 +232,26 @@ async fn async_main() -> Result<()> {
             .await??
         }
         Cmd::Run { force_idle } => run(&home, force_idle).await?,
-        Cmd::SandboxSetup { report } => {
+        Cmd::SandboxSetup { show_log: true, .. } => println!("{}", setup_log::tail(&home, 200)),
+        Cmd::SandboxSetup { report, .. } => {
+            setup_log::line(&home, &format!("sandbox setup starting (ibd {})", env!("CARGO_PKG_VERSION")));
             #[cfg(windows)]
             {
-                let result = sandbox_win::setup();
+                let result = sandbox_win::setup(&|m| setup_log::line(&home, m));
+                let text = match &result {
+                    Ok(m) => m.clone(),
+                    Err(e) => format!("{e:#}"),
+                };
+                setup_log::line(&home, &if result.is_ok() { format!("sandbox setup succeeded: {text}") } else { format!("sandbox setup FAILED: {text}") });
                 if let Some(path) = &report {
-                    let text = match &result {
-                        Ok(m) => m.clone(),
-                        Err(e) => format!("{e:#}"),
-                    };
-                    let _ = std::fs::write(path, text);
+                    let _ = std::fs::write(path, &text);
                 }
                 println!("{}", result?);
             }
             #[cfg(not(windows))]
             {
                 let _ = report;
+                setup_log::line(&home, "nothing to set up on this system");
                 println!("Nothing to set up: the Linux sandbox needs no one-time setup.");
             }
         }

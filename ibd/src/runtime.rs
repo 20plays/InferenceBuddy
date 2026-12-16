@@ -367,6 +367,14 @@ impl Runtime {
                 && let Some(status) = child.try_wait()?
             {
                 self.child = None;
+                // Read why the sandbox failed before cleanup deletes the folder that holds it.
+                let reason = status_file
+                    .as_ref()
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "full")
+                    .map(|s| format!("\n{s}"))
+                    .unwrap_or_default();
                 self.cleanup();
                 // Shells exit 126 when they may not run a program and 127 when it isn't there;
                 // in the sandbox, 126 nearly always means a program outside the allowed folders.
@@ -383,15 +391,6 @@ impl Runtime {
                 };
                 #[cfg(not(target_os = "linux"))]
                 let hint = "";
-                // The sandbox helper records why it couldn't apply the sandbox; that reason
-                // is the useful part of the message.
-                let reason = status_file
-                    .as_ref()
-                    .and_then(|f| std::fs::read_to_string(f).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty() && s != "full")
-                    .map(|s| format!("\n{s}"))
-                    .unwrap_or_default();
                 bail!("runtime exited during startup: {status}{hint}{reason}");
             }
             if self.probe().await {

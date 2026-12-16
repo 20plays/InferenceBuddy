@@ -72,9 +72,17 @@ Filename: "{app}\inferencebuddy.exe"; Parameters: "--autostart off"; Flags: runh
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Receipt: string;
+  ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
+    // Required permissions: the one-time administrator step that lets the model run in
+    // its sandbox. Always done, with one Windows prompt. If it is refused, install still
+    // finishes and the app offers it again on the sharing card; what happened is in setup.log.
+    WizardForm.StatusLabel.Caption := 'Allowing required permissions...';
+    if not ShellExec('runas', ExpandConstant('{app}\ibd.exe'), 'sandbox-setup', '',
+                     SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Log('sandbox-setup was not allowed to run');
     Receipt := '{"files":["inferencebuddy.exe","ibd.exe"],"version":"{#MyAppVersion}"}';
     SaveStringToFile(ExpandConstant('{app}\install.json'), Receipt, False);
   end;

@@ -779,11 +779,13 @@ mod wfp {
 }
 
 /// One-time, elevated setup: create the profile and allow loopback for it.
-pub fn setup() -> Result<String> {
+pub fn setup(log: &dyn Fn(&str)) -> Result<String> {
+    log("step 1/3: creating the model's AppContainer");
     let sid = ensure_container()?;
     let name = sid_string(sid)?;
     let mut count = 0u32;
     let mut list: *mut SID_AND_ATTRIBUTES = null_mut();
+    log("step 2/3: allowing the AppContainer to use loopback");
     let r = firewall::get(&mut count, &mut list);
     if r != 0 {
         return Err(anyhow::anyhow!("reading the loopback exemption list failed ({r})"));
@@ -804,6 +806,8 @@ pub fn setup() -> Result<String> {
         }
     }
     // Experiments only (acceptance test): leave the connect filter out.
+    log(if already { "loopback was already allowed" } else { "loopback allowed" });
+    log("step 3/3: blocking the model's outbound connections");
     let filtered = if debug_flag("IBD_SANDBOX_NO_FILTERS") { Ok(()) } else { wfp::install(sid) };
     unsafe {
         let _ = LocalFree(Some(HLOCAL(list.cast())));
