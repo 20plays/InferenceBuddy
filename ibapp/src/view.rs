@@ -825,6 +825,7 @@ fn show_person(w: &AppWindow, p: &Value, money: &Money) {
     w.set_pd_machines(model(machines));
     if first {
         w.set_pd_cap_kwh(p["cap_kwh"].as_f64().map_or(String::new(), |x| x.to_string()).into());
+        w.set_pd_cap_concurrent(p["cap_concurrent"].as_u64().map_or(String::new(), |x| x.to_string()).into());
         w.set_pd_cap_tokens(p["cap_tokens"].as_u64().map_or(String::new(), |x| x.to_string()).into());
     }
     w.set_pd_warning(if p["snoop"].as_array().is_some_and(|a| !a.is_empty()) {

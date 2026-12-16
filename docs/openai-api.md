@@ -21,6 +21,23 @@ Ask for one of these instead of a real model id:
 
 `auto`, `any` and an empty model name mean the same as `pool/auto`.
 
+## Choosing a person
+
+Put a person's prefix in front of any model name to send the request to that person's machines only:
+
+| Model | Goes to |
+|---|---|
+| `sam/qwen4-35b-a3b` | Sam's machines, any variant or recipe of that model |
+| `sam/Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS` | Sam's machines, that exact variant |
+| `sam/pool/fast` | Sam's machines, whichever model is fastest |
+| `me/qwen4-35b-a3b` | Your own machines |
+
+The prefix is the name you see for that person in the app (your nickname for them if you set one), in lower case with dashes. Two people with the same name get `-2`, `-3`. `GET /v1/models` lists every prefix that exists right now, so a tool can show a picker.
+
+A named person's request is never sent to anyone else: if they are offline, busy or don't serve it, you get an error that says so. Leave the prefix off to let the pool choose.
+
+Recipes and fine-tunes of one model share a name up to its size (`qwen4-35b-a3b`), so `person/qwen4-35b-a3b` picks whichever one that person runs.
+
 ## Responses and errors
 
 A forwarded reply carries `x-inferencebuddy-friend`, `x-inferencebuddy-device` and `x-inferencebuddy-model`, saying which machine and model answered. The app's Chat uses them in its footer.

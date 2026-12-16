@@ -397,6 +397,7 @@ export component AppWindow inherits Window {
     in property <string> pd-schedule;
     in property <string> pd-cap-kwh;
     in property <string> pd-cap-tokens;
+    in property <string> pd-cap-concurrent;
     in property <string> pd-warning;
 
     // ---- machines
@@ -518,7 +519,7 @@ export component AppWindow inherits Window {
     callback invite();
     callback join(string);
     callback remove-friend(string);
-    callback set-cap(string, string, string);
+    callback set-cap(string, string, string, string);
     callback set-nickname(string, string);
     callback open-group(string);
     callback open-person(string);
@@ -1295,7 +1296,15 @@ export component AppWindow inherits Window {
                                     control-width: 360px;
                                     ck := Field { width: 110px; text: pd-cap-kwh; placeholder: "default"; suffix: "kWh"; input-type: decimal; }
                                     ct := Field { width: 130px; text: pd-cap-tokens; placeholder: "default"; suffix: "tokens"; input-type: number; }
-                                    Button { text: "Save"; small: true; clicked => { set-cap(pd-key, ck.text, ct.text); } }
+                                    Button { text: "Save"; small: true; clicked => { set-cap(pd-key, ck.text, ct.text, cc.text); } }
+                                }
+                                Divider { }
+                                FormRow {
+                                    label: "Requests at once";
+                                    help: "The most requests this friend can have running on your machine together. Empty uses your default (Settings).";
+                                    control-width: 360px;
+                                    cc := Field { width: 110px; text: pd-cap-concurrent; placeholder: "default"; input-type: number; }
+                                    Button { text: "Save"; small: true; clicked => { set-cap(pd-key, ck.text, ct.text, cc.text); } }
                                 }
                                 Divider { }
                                 FormRow {
@@ -1961,7 +1970,7 @@ export component AppWindow inherits Window {
                         Panel {
                             VerticalLayout {
                                 padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
-                                FormRow { label: "Parallel sessions"; help: "The most requests this machine runs at the same time, however many the model could take. Lower it to keep your computer responsive. Leave empty to follow the model's own parallel slots."; Field { text <=> s-max-concurrent; input-type: number; placeholder: "automatic"; } }
+                                FormRow { label: "Parallel sessions"; help: "The most requests all your friends together can have running on this machine. Lower it to keep your computer responsive. Empty follows the model's own parallel slots (one if it doesn't say)."; Field { text <=> s-max-concurrent; input-type: number; placeholder: "automatic"; } }
                                 Divider { }
                                 FormRow { label: "Queue length"; help: "Requests that can wait for a slot. When the queue is full, friends are asked to try again shortly."; Field { text <=> s-max-queue; input-type: number; suffix: "requests"; } }
                                 Divider { }
@@ -1991,7 +2000,7 @@ export component AppWindow inherits Window {
                                 Divider { }
                                 FormRow { label: "Allow a similar model"; help: "If the exact model isn't free, use another name from the same family on a machine that is."; Toggle { checked <=> s-substitution; } }
                                 Divider { }
-                                FormRow { label: "Forward at once"; help: "Requests this machine sends out together; the rest wait here."; Field { text <=> s-client-max; input-type: number; suffix: "requests"; } }
+                                FormRow { label: "Forward at once"; help: "How many requests your tools can have out at once across friends' machines; the rest wait here. This is the limit on what you send, not on what friends send you."; Field { text <=> s-client-max; input-type: number; suffix: "requests"; } }
                                 Divider { }
                                 FormRow { label: "Wait for a cold model"; help: "How long to give a machine that has to load its model first."; Field { text <=> s-client-wait; input-type: number; suffix: "seconds"; } }
                                 Divider { }

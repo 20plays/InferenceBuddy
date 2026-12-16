@@ -73,7 +73,7 @@ enum Cmd {
     Configure(String, String),
     ConfigureLocal,
     WizardCode,
-    SetCap(String, String, String),
+    SetCap(String, String, String, String),
     CreateGroup(String),
     GroupNewCode(String),
     GroupLeave(String),
@@ -466,7 +466,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     on!(on_remove_friend, |n| Cmd::RemoveFriend(n.into()));
-    on!(on_set_cap, |n, k, t| Cmd::SetCap(n.into(), k.into(), t.into()));
+    on!(on_set_cap, |n, k, t, c| Cmd::SetCap(n.into(), k.into(), t.into(), c.into()));
     on!(on_create_group, |n| Cmd::CreateGroup(n.into()));
     on!(on_group_new_code, |i| Cmd::GroupNewCode(i.into()));
     on!(on_group_leave, |i| Cmd::GroupLeave(i.into()));
@@ -1222,7 +1222,7 @@ impl Worker {
                 }
                 Err(e) => self.toast(capitalize(&e), 4),
             },
-            Cmd::SetCap(key, kwh, tokens) => {
+            Cmd::SetCap(key, kwh, tokens, at_once) => {
                 let Ok(cur) = self.api.get("/ib/settings") else { return };
                 let name = self.api.get(&format!("/ib/person/{key}")).ok().and_then(|p| p["name"].as_str().map(String::from)).unwrap_or_default();
                 let mut s = cur["settings"].clone();
@@ -1230,11 +1230,12 @@ impl Worker {
                 // Older entries were by name.
                 caps.retain(|c| c["person"] != key.as_str() && !(c["person"].is_null() && c["name"] == name.as_str()));
                 let (k, t) = (num(&kwh), num(&tokens).map(|t| t.round() as u64));
-                if (!kwh.trim().is_empty() && k.is_none()) || (!tokens.trim().is_empty() && t.is_none()) {
+                let c = num(&at_once).map(|c| c.round() as u64).filter(|c| *c > 0);
+                if (!kwh.trim().is_empty() && k.is_none()) || (!tokens.trim().is_empty() && t.is_none()) || (!at_once.trim().is_empty() && c.is_none()) {
                     return self.toast("The limit must be a number (leave it empty for the default).", 4);
                 }
-                if k.is_some() || t.is_some() {
-                    caps.push(json!({"name": name, "person": key, "daily_kwh": k, "daily_tokens": t}));
+                if k.is_some() || t.is_some() || c.is_some() {
+                    caps.push(json!({"name": name, "person": key, "daily_kwh": k, "daily_tokens": t, "max_concurrent": c}));
                 }
                 s["friend_caps"] = json!(caps);
                 let r = self.api.post("/ib/settings", s);
