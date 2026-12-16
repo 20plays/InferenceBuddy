@@ -294,7 +294,9 @@ export component AppWindow inherits Window {
     // The download: idle, checking, downloading, verifying, done or error.
     in property <string> shop-state: "idle";
     in property <string> shop-id;
-    in property <string> shop-file;
+    in property <string> shop-title;
+    in-out property <string> shop-open;
+    property <bool> shop-busy: shop-state == "downloading" || shop-state == "checking" || shop-state == "verifying" || shop-state == "finishing";
     in property <float> shop-frac;
     in property <string> shop-text;
     in property <string> shop-message;
@@ -1431,18 +1433,19 @@ export component AppWindow inherits Window {
                     spacing: 20px;
                     alignment: start;
                     Heading { title: "Model shop"; sub: "Ready-made setups, tested by people on real computers. Pick one that fits and it downloads, sets itself up and starts sharing."; }
-                    if shop-state == "downloading" || shop-state == "checking" || shop-state == "verifying": Panel {
+                    if shop-busy: Panel {
                         VerticalLayout {
                             padding: 16px;
                             spacing: 8px;
-                            SectionTitle { text: shop-state == "checking" ? "Getting ready…" : shop-state == "verifying" ? "Checking " + shop-file : "Downloading " + shop-file; }
+                            SectionTitle { text: shop-title; }
                             Rectangle {
                                 height: 8px; border-radius: 4px; background: Theme.sunken;
                                 Rectangle { x: 0; width: parent.width * clamp(shop-frac, 0, 1); height: parent.height; border-radius: 4px; background: Theme.accent; }
                             }
                             HorizontalLayout {
-                                Muted { text: shop-text; horizontal-stretch: 1; }
-                                Button { text: "Cancel"; small: true; clicked => { shop-cancel(); } }
+                                spacing: 12px;
+                                Muted { text: shop-text != "" ? shop-text : shop-message; horizontal-stretch: 1; wrap: word-wrap; }
+                                VerticalLayout { alignment: start; horizontal-stretch: 0; Button { text: "Cancel"; small: true; enabled: shop-state != "finishing"; clicked => { shop-cancel(); } } }
                             }
                             Faint { text: "You can keep using the app. If it stops, starting again carries on where it left off."; wrap: word-wrap; }
                         }
@@ -1465,21 +1468,28 @@ export component AppWindow inherits Window {
                                     alignment: start;
                                     horizontal-stretch: 0;
                                     if r.active: Text { text: "Sharing this"; color: Theme.good; font-weight: 600; }
-                                    if !r.active && r.installed && r.fits: Button { text: "Use it"; kind: 1; enabled: shop-state != "downloading" && shop-state != "checking" && shop-state != "verifying"; clicked => { shop-deploy(r.id); } }
-                                    if !r.installed && r.fits: Button { text: "Set it up"; kind: 1; has-icon: true; icon: @image-url("assets/icons/download.svg"); enabled: shop-state != "downloading" && shop-state != "checking" && shop-state != "verifying"; clicked => { shop-deploy(r.id); } }
+                                    if !r.active && r.installed && r.fits: Button { text: "Use it"; kind: 1; enabled: !shop-busy; clicked => { shop-deploy(r.id); } }
+                                    if !r.installed && r.fits: Button { text: "Set it up"; kind: 1; has-icon: true; icon: @image-url("assets/icons/download.svg"); enabled: !shop-busy; clicked => { shop-deploy(r.id); } }
                                 }
                             }
-                            Muted { text: r.summary; wrap: word-wrap; }
                             if !r.fits: Notice { tone: 3; text: "Not for this computer: " + r.why-not; }
-                            if r.fits && !r.installed: Faint { text: "Tested on: " + r.tested; wrap: word-wrap; }
-                            if r.notes != "": Faint { text: r.notes; wrap: word-wrap; }
-                            if r.installed: HorizontalLayout {
-                                alignment: end;
-                                Button { text: pending-remove == "shop:" + r.id ? "Really delete its files?" : "Delete files"; kind: 3; small: true; enabled: !r.active; clicked => { if (pending-remove == "shop:" + r.id) { pending-remove = ""; shop-remove(r.id); } else { pending-remove = "shop:" + r.id; } } }
+                            HorizontalLayout {
+                                alignment: start;
+                                Button { kind: 2; small: true; has-icon: true; icon: shop-open == r.id ? @image-url("assets/icons/chevron-down.svg") : @image-url("assets/icons/chevron-right.svg"); text: shop-open == r.id ? "Hide details" : "Details"; clicked => { shop-open = shop-open == r.id ? "" : r.id; } }
+                            }
+                            if shop-open == r.id: VerticalLayout {
+                                spacing: 10px;
+                                Muted { text: r.summary; wrap: word-wrap; }
+                                if r.tested != "": Faint { text: "Tested on: " + r.tested; wrap: word-wrap; }
+                                if r.notes != "": Faint { text: r.notes; wrap: word-wrap; }
+                                if r.installed: HorizontalLayout {
+                                    alignment: end;
+                                    Button { text: pending-remove == "shop:" + r.id ? "Really delete its files?" : "Delete files"; kind: 3; small: true; enabled: !r.active; clicked => { if (pending-remove == "shop:" + r.id) { pending-remove = ""; shop-remove(r.id); } else { pending-remove = "shop:" + r.id; } } }
+                                }
                             }
                         }
                     }
-                    Faint { text: "Anyone can add a setup: see the recipes folder in the project. Each one only lists downloads (checked against their hashes) and settings; the model always runs sandboxed."; wrap: word-wrap; }
+                        Faint { text: "Anyone can add a setup: see the recipes folder in the project. Each one only lists downloads (checked against their hashes) and settings; the model always runs sandboxed."; wrap: word-wrap; }
                 }
             }
             if conn == 1 && page == 10: ScrollView {

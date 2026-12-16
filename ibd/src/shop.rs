@@ -30,18 +30,63 @@ pub fn installed(home: &Path, id: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Progress {
     pub id: String,
-    /// "idle", "checking", "downloading", "verifying", "done" or "error".
+    /// "idle", "checking", "downloading", "verifying", "finishing", "done" or "error".
     pub state: String,
     pub file: String,
+    /// Bytes downloaded (or already there) of all the files together.
     pub done: u64,
     pub total: u64,
     pub message: String,
+    /// Which file is being fetched, of how many still to fetch (1-based; 0 before it starts).
+    pub file_index: u32,
+    pub file_count: u32,
+    /// Of the current file: bytes downloaded (or, while verifying, bytes checked) and its size.
+    pub file_done: u64,
+    pub file_size: u64,
+    /// Network speed in bytes per second over the last few seconds (0 until measured).
+    pub speed: u64,
+    /// Seconds left at that speed (0 when unknown).
+    pub eta_secs: u64,
 }
 
 struct Job {
     progress: Mutex<Progress>,
     cancel: AtomicBool,
     done: AtomicU64,
+    /// Bytes that really came over the network (resumed bytes don't count), for the speed.
+    net: AtomicU64,
+    /// `done` when the current file started, and bytes of it hashed so far.
+    base: AtomicU64,
+    hashed: Arc<AtomicU64>,
+    samples: Mutex<std::collections::VecDeque<(std::time::Instant, u64)>>,
+}
+
+impl Job {
+    fn new(progress: Progress) -> Job {
+        Job {
+            progress: Mutex::new(progress),
+            cancel: AtomicBool::new(false),
+            done: AtomicU64::new(0),
+            net: AtomicU64::new(0),
+            base: AtomicU64::new(0),
+            hashed: Arc::new(AtomicU64::new(0)),
+            samples: Mutex::new(Default::default()),
+        }
+    }
+
+    /// Bytes per second over the last ~15 seconds, from the samples taken at each look.
+    fn speed(&self) -> u64 {
+        let now = std::time::Instant::now();
+        let at = self.net.load(Ordering::Relaxed);
+        let mut q = self.samples.lock().unwrap();
+        q.push_back((now, at));
+        while q.len() > 2 && now.duration_since(q[0].0).as_secs() > 15 {
+            q.pop_front();
+        }
+        let (t0, b0) = q[0];
+        let dt = now.duration_since(t0).as_secs_f64();
+        if dt < 1.0 { 0 } else { ((at - b0) as f64 / dt) as u64 }
+    }
 }
 
 fn slot() -> &'static Mutex<Option<Arc<Job>>> {
@@ -53,8 +98,19 @@ pub fn progress() -> Progress {
     match slot().lock().unwrap().as_ref() {
         Some(j) => {
             let mut p = j.progress.lock().unwrap().clone();
-            if p.state == "downloading" {
+            if matches!(p.state.as_str(), "downloading" | "verifying") {
                 p.done = j.done.load(Ordering::Relaxed);
+            }
+            match p.state.as_str() {
+                "downloading" => {
+                    p.file_done = p.done.saturating_sub(j.base.load(Ordering::Relaxed)).min(p.file_size);
+                    p.speed = j.speed();
+                    if p.speed > 0 {
+                        p.eta_secs = p.total.saturating_sub(p.done) / p.speed;
+                    }
+                }
+                "verifying" => p.file_done = j.hashed.load(Ordering::Relaxed).min(p.file_size),
+                _ => {}
             }
             p
         }
@@ -143,7 +199,12 @@ async fn probe(url: &str) -> Result<(u64, Option<String>)> {
     Ok((total.ok_or_else(|| anyhow!("{url} doesn't say how big it is"))?, None))
 }
 
+#[cfg(test)]
 fn hash_file(path: &Path) -> Result<String> {
+    hash_file_counting(path, &AtomicU64::new(0))
+}
+
+fn hash_file_counting(path: &Path, counted: &AtomicU64) -> Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
@@ -154,6 +215,7 @@ fn hash_file(path: &Path) -> Result<String> {
             break;
         }
         h.update(&buf[..n]);
+        counted.fetch_add(n as u64, Ordering::Relaxed);
     }
     Ok(hex::encode(h.finalize()))
 }
@@ -183,6 +245,7 @@ async fn fetch(url: &str, dest: &Path, size: u64, job: &Job) -> Result<()> {
             let chunk = chunk?;
             file.write_all(&chunk).await?;
             job.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            job.net.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         }
         file.flush().await?;
     } else {
@@ -198,7 +261,7 @@ async fn fetch(url: &str, dest: &Path, size: u64, job: &Job) -> Result<()> {
 
 /// Download everything the recipe needs into its folder. Progress is read with [`progress`].
 async fn download(recipe: &Recipe, dir: &Path, job: &Job) -> Result<()> {
-    job.set("checking", "", "Checking what to download");
+    job.set("checking", "", "Asking the download servers how big each file is");
     std::fs::create_dir_all(dir.join("engine"))?;
     let mut items = vec![Item {
         url: recipe.engine.url.clone(),
@@ -225,7 +288,12 @@ async fn download(recipe: &Recipe, dir: &Path, job: &Job) -> Result<()> {
     {
         bail!("not enough disk space: needs {:.0} GB more, {:.0} GB free", still as f64 / 1e9, free as f64 / 1e9);
     }
-    job.progress.lock().unwrap().total = items.iter().map(|i| i.size).sum();
+    let todo = |it: &Item| !(it.dest.exists() && std::fs::metadata(&it.dest).map(|m| m.len()).unwrap_or(0) == it.size);
+    {
+        let mut p = job.progress.lock().unwrap();
+        p.total = items.iter().map(|i| i.size).sum();
+        p.file_count = items.iter().filter(|i| todo(i)).count() as u32;
+    }
     for it in &items {
         let name = it.dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if it.dest.exists() && std::fs::metadata(&it.dest).map(|m| m.len()).unwrap_or(0) == it.size {
@@ -235,12 +303,21 @@ async fn download(recipe: &Recipe, dir: &Path, job: &Job) -> Result<()> {
         if let Some(p) = it.dest.parent() {
             std::fs::create_dir_all(p)?;
         }
+        job.base.store(job.done.load(Ordering::Relaxed), Ordering::Relaxed);
+        job.hashed.store(0, Ordering::Relaxed);
+        {
+            let mut p = job.progress.lock().unwrap();
+            p.file_index += 1;
+            p.file_size = it.size;
+            p.file_done = 0;
+        }
         job.set("downloading", &name, "");
         fetch(&it.url, &it.dest, it.size, job).await?;
         if let Some(want) = &it.sha256 {
             job.set("verifying", &name, "");
             let dest = it.dest.clone();
-            let got = tokio::task::spawn_blocking(move || hash_file(&dest)).await??;
+            let hashed = job.hashed.clone();
+            let got = tokio::task::spawn_blocking(move || hash_file_counting(&dest, &hashed)).await??;
             if &got != want {
                 let _ = std::fs::remove_file(&it.dest);
                 bail!("{name} doesn't match its checksum, so it was deleted; try again");
@@ -268,20 +345,17 @@ where
 {
     let mut g = slot().lock().unwrap();
     if let Some(j) = g.as_ref()
-        && matches!(j.progress.lock().unwrap().state.as_str(), "checking" | "downloading" | "verifying")
+        && matches!(j.progress.lock().unwrap().state.as_str(), "checking" | "downloading" | "verifying" | "finishing")
     {
         bail!("another setup is still downloading");
     }
-    let job = Arc::new(Job {
-        progress: Mutex::new(Progress { id: recipe.id.clone(), state: "checking".into(), ..Default::default() }),
-        cancel: AtomicBool::new(false),
-        done: AtomicU64::new(0),
-    });
+    let job = Arc::new(Job::new(Progress { id: recipe.id.clone(), state: "checking".into(), ..Default::default() }));
     *g = Some(job.clone());
     drop(g);
     tokio::spawn(async move {
         let dir = recipe_dir(&home, &recipe.id);
         let r = download(&recipe, &dir, &job).await.and_then(|()| {
+            job.set("finishing", "", "Writing the settings and starting the model");
             std::fs::write(dir.join(".installed"), recipe.engine.version.as_bytes())?;
             finish(&recipe, &dir)
         });
@@ -330,7 +404,7 @@ mod tests {
     }
 
     fn job() -> Job {
-        Job { progress: Mutex::new(Progress::default()), cancel: AtomicBool::new(false), done: AtomicU64::new(0) }
+        Job::new(Progress::default())
     }
 
     #[tokio::test]
