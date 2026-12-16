@@ -71,6 +71,20 @@ cp contrib/inferencebuddy.desktop ~/.local/share/applications/
 
 On a server, `cargo install --path ibd` alone is enough. A plain `cargo build` builds only ibd, so servers never pull in the GUI toolkit. The [systemd unit](../contrib/systemd/ibd.service) shows how to run it. A source build doesn't update itself. Update it with `git pull` and the same commands.
 
+## With Nix
+
+The repo is a flake, for x86_64 and ARM64 Linux.
+
+```bash
+nix run github:20plays/InferenceBuddy                   # opens the app
+nix profile install github:20plays/InferenceBuddy       # installs `inferencebuddy` and `ibd`
+nix profile install github:20plays/InferenceBuddy#ibd   # on a server: ibd only, no GUI libraries
+```
+
+The app finds ibd beside it and starts it as a systemd user service, as usual. Like a source build, it doesn't update itself. Update it with `nix profile upgrade`, then run `systemctl --user stop ibd` and open the app: it points the service at the new ibd and starts it.
+
+`nix develop` gives a shell with everything `cargo build --workspace` needs.
+
 ## Without the app on a desktop
 
 Install with `--server`, or build ibd as above. Then follow the [command line guide](command-line.md).
