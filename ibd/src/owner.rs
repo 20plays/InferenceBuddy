@@ -45,7 +45,8 @@ pub struct OwnerShared {
     pub meter: Arc<crate::energy::Meter>,
     /// Energy rules; the app can change them while ibd runs.
     energy: std::sync::RwLock<crate::config::EnergyConfig>,
-    /// The owner paused sharing with friends (owner.paused; own machines still get in).
+    /// The owner turned the model off (owner.paused): it is unloaded and nothing loads it,
+    /// friends' requests and the owner's own machines' alike, until it is turned on again.
     pub paused: AtomicBool,
     /// When sharing is allowed (energy.hours); empty = any time.
     hours: std::sync::RwLock<crate::schedule::Schedule>,
@@ -147,7 +148,7 @@ impl OwnerShared {
     /// Why the owner's energy rules don't allow sharing right now, if they don't.
     pub fn policy_block(&self) -> Option<String> {
         if self.paused.load(Ordering::SeqCst) {
-            return Some("paused by you".into());
+            return Some("turned off by you".into());
         }
         let e = self.energy();
         let t = crate::history::now();
@@ -258,7 +259,7 @@ impl OwnerShared {
 
     /// Would a request from this requester get the model loaded, if it isn't?
     pub fn loads_on_request(&self, own: bool) -> bool {
-        if self.stay_off.load(Ordering::SeqCst) || !self.idle.load(Ordering::SeqCst) {
+        if self.paused.load(Ordering::SeqCst) || self.stay_off.load(Ordering::SeqCst) || !self.idle.load(Ordering::SeqCst) {
             return false;
         }
         if own {
@@ -545,9 +546,12 @@ impl Controller {
             self.shared.idle.store(is_idle, Ordering::SeqCst);
             let blocked = self.shared.policy_block();
             let own = self.shared.demand(true);
-            let wanted = probe
-                || own
-                || (blocked.is_none() && (mode != ShareMode::OnDemand || self.shared.demand(false)));
+            // Turned off by the owner: not even our own machines load it.
+            let off = self.shared.paused.load(Ordering::SeqCst);
+            let wanted = !off
+                && (probe
+                    || own
+                    || (blocked.is_none() && (mode != ShareMode::OnDemand || self.shared.demand(false))));
             if serving {
                 if !is_idle {
                     match self.wind_down(Some(&mut idle), self.keep_serving, self.finish_running).await {
@@ -984,7 +988,7 @@ impl Handler {
             return reply(&mut send, 409, "model_mismatch").await;
         }
         // Friends are kept out while a budget or sharing hours say so; our own machines aren't.
-        if !who.own && self.shared.policy_block().is_some() {
+        if (!who.own || self.shared.paused.load(Ordering::SeqCst)) && self.shared.policy_block().is_some() {
             return reply(&mut send, 503, "not_available").await;
         }
         // Wait for a running slot (or give up with a retry hint when the queue is full).
@@ -1000,7 +1004,7 @@ impl Handler {
         let _permit = permit;
         let _guard = InflightGuard::new(self.shared.clone(), who.key.clone());
         // Checked again after waiting: the owner may have paused while we queued.
-        if !who.own && self.shared.policy_block().is_some() {
+        if (!who.own || self.shared.paused.load(Ordering::SeqCst)) && self.shared.policy_block().is_some() {
             return reply(&mut send, 503, "not_available").await;
         }
         if self.shared.available() {

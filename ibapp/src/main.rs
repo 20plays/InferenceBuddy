@@ -164,8 +164,8 @@ enum Cmd {
     ShopDeploy(String),
     ShopCancel,
     ShopRemove(String),
-    TogglePause,
-    ShareNow(bool),
+    /// Load (true) or unload (false) the model on this computer.
+    ModelPower(bool),
     Invite,
     Join(String),
     JoinOwn(String, String),
@@ -538,8 +538,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_shop_deploy, |id| Cmd::ShopDeploy(id.into()));
     on!(on_shop_cancel, | | Cmd::ShopCancel);
     on!(on_shop_remove, |id| Cmd::ShopRemove(id.into()));
-    on!(on_toggle_pause, | | Cmd::TogglePause);
-    on!(on_set_share_now, |on| Cmd::ShareNow(on));
+    on!(on_model_power, |on| Cmd::ModelPower(on));
     on!(on_invite, | | Cmd::Invite);
     on!(on_join, |c| Cmd::Join(c.into()));
     on!(on_join_own, |c, n| Cmd::JoinOwn(c.into(), n.into()));
@@ -865,6 +864,12 @@ struct Worker {
     page: i32,
     connected: bool,
     started_at: Option<std::time::Instant>,
+    /// Polls in a row that got no answer (one slow answer isn't a crash).
+    fails: u32,
+    /// When we last tried to start the service, so a crashed one is brought back every so often.
+    last_start: Option<std::time::Instant>,
+    /// The person stopped the service: don't bring it back on our own.
+    stopped: bool,
     profiles: Value,
     editing: Value,
     extra_args: Vec<String>,
@@ -1157,6 +1162,11 @@ impl Worker {
         let status = match self.api.get("/ib/status") {
             Ok(s) => s,
             Err(e) => {
+                // A busy service can miss a poll; only a few misses in a row mean it's gone.
+                self.fails += 1;
+                if self.connected && self.fails < 3 {
+                    return;
+                }
                 if self.connected {
                     self.connected = false;
                     self.started_at = None;
@@ -1165,6 +1175,8 @@ impl Worker {
                 return;
             }
         };
+        self.fails = 0;
+        self.stopped = false;
         if !self.connected {
             self.connected = true;
             self.load_settings();
@@ -1278,6 +1290,15 @@ impl Worker {
         let refused = err.contains("token") || err.contains("only programs");
         let first = self.started_at.is_none();
         let started = *self.started_at.get_or_insert_with(std::time::Instant::now);
+        // Still down after a while (it crashed, or died while starting): bring it back,
+        // every 15 seconds, instead of waiting for someone to press Retry.
+        if !first && !refused && !self.stopped && self.last_start.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+            self.last_start = Some(std::time::Instant::now());
+            let _ = self.svc.start();
+        }
+        if first {
+            self.last_start = Some(std::time::Instant::now());
+        }
         if first && !refused
             && let Err(e) = self.svc.start() {
                 let log = self.svc.log(40);
@@ -1298,7 +1319,7 @@ impl Worker {
             return;
         }
         let log = self.svc.log(40);
-        let detail = if refused { format!("The service refused this app: {err}") } else { "It didn't come up. Here's what it logged:".into() };
+        let detail = if refused { format!("The service refused this app: {err}") } else { "It stopped or didn't come up. The app keeps trying to start it again. Here's what it logged:".into() };
         self.ui(move |w| {
             w.set_conn(2);
             w.set_conn_detail(detail.into());
@@ -1350,20 +1371,20 @@ impl Worker {
                 self.result(r, |_| "Deleted.".into());
                 self.load_shop();
             }
-            Cmd::TogglePause => {
-                if let Ok(cur) = self.api.get("/ib/settings") {
-                    let mut s = cur["settings"].clone();
-                    let now = !s["paused"].as_bool().unwrap_or(false);
-                    s["paused"] = json!(now);
-                    let r = self.api.post("/ib/settings", s);
-                    self.result(r, |_| if now { "Paused. Friends can't use this machine until you resume.".into() } else { "Sharing again.".into() });
-                }
-            }
-            Cmd::ShareNow(on) => {
-                let r = self.api.post("/ib/share-now", json!({"on": on}));
-                self.result(r, |_| {
-                    if on { "Sharing now. The model loads, then friends can use it until you turn this off.".into() } else { "Back to sharing while you're away.".into() }
+            Cmd::ModelPower(on) => {
+                // One control: off unloads the model and keeps it off (your own machines
+                // included) until it is turned on; on loads it, even if you're still here.
+                let idle_mode = self.api.get("/ib/settings").ok().and_then(|v| v["running_mode"].as_str().map(|m| m == "idle")).unwrap_or(false);
+                let r = self.api.get("/ib/settings").and_then(|cur| {
+                    let mut st = cur["settings"].clone();
+                    st["paused"] = json!(!on);
+                    self.api.post("/ib/settings", st)
                 });
+                let r = r.and_then(|v| {
+                    // "Load it now" also overrides waiting for you to step away.
+                    self.api.post("/ib/share-now", json!({"on": on && idle_mode})).map(|_| v)
+                });
+                self.result(r, |_| if on { "Loading the model. It'll be ready in a moment.".into() } else { "Unloading the model. It stays off until you turn it on.".into() });
             }
             Cmd::Invite => match self.api.post("/ib/invite", json!({})) {
                 Ok(v) => {
@@ -1639,6 +1660,7 @@ impl Worker {
                 Ok(()) => {
                     self.connected = false;
                     // Don't start it again on our own: say it's stopped.
+                    self.stopped = true;
                     self.started_at = Some(std::time::Instant::now() - Duration::from_secs(3600));
                     self.ui(|w| {
                         w.set_conn(2);
@@ -1649,6 +1671,7 @@ impl Worker {
                 Err(e) => self.toast(e, 4),
             },
             Cmd::Retry => {
+                self.stopped = false;
                 self.started_at = None;
                 self.ui(|w| w.set_conn(0));
             }
@@ -1708,6 +1731,9 @@ fn worker(api: Api, svc: service::Service, rx: mpsc::Receiver<Cmd>, ui: slint::W
         page: 0,
         connected: false,
         started_at: None,
+        fails: 0,
+        last_start: None,
+        stopped: false,
         profiles: Value::Null,
         editing: Value::Null,
         extra_args: Vec::new(),
@@ -1841,7 +1867,7 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                     }
                 }
                 if *p == 6 && std::env::var_os("IBAPP_SNAPSHOT_PAUSE_SAVE").is_some() {
-                    ui.invoke_toggle_pause();
+                    ui.invoke_model_power(false);
                     ui.invoke_save_settings();
                 }
                 if *p == 7
