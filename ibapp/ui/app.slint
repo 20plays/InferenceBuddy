@@ -362,7 +362,6 @@ export component AppWindow inherits Window {
     in property <string> privacy-text;
     // Windows: hosting needs the one-time AppContainer loopback setup (asks for admin once).
     in property <bool> hosting-setup-needed;
-    in property <string> hosting-setup-command;
 
     // ---- people
     in property <[FriendRow]> friends;
@@ -887,11 +886,7 @@ export component AppWindow inherits Window {
                         Muted { text: privacy-text; horizontal-stretch: 1; }
                         if hosting-setup-needed: Button { text: "Allow required permissions"; kind: 1; clicked => { setup-hosting(); } }
                     }
-                    if hosting-setup-needed: VerticalLayout {
-                        spacing: 8px;
-                        Muted { text: "Sharing needs one administrator step on this PC, once. The button asks Windows for permission. Or run this yourself: right-click Start, choose Terminal (Admin), paste it, press Enter. It is safe to run again."; wrap: word-wrap; }
-                        CodeBox { code: hosting-setup-command; copy(c) => { copy(c); } }
-                    }
+                    if hosting-setup-needed: Muted { text: "Sharing needs one permission from Windows, once. Press the button and approve the prompt; nothing to type."; wrap: word-wrap; }
                 }
             }
 
@@ -1612,9 +1607,8 @@ export component AppWindow inherits Window {
                         SectionTitle { text: wz-kind == 0 ? "Install InferenceBuddy on it" : "Install ibd on the server"; }
                         if !windows-os && wz-kind == 0: Muted { text: "On the new computer (not this one), run this in a terminal, then open InferenceBuddy from the app menu. When it asks for your name, choose \"This is another of my machines\" instead."; wrap: word-wrap; }
                         if !windows-os && wz-kind == 0: CodeBox { code: "curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh"; copy(c) => { copy(c); } }
-                        if !windows-os && wz-kind == 1: Muted { text: "On the server (not this computer), run these two commands. The first installs only ibd, with no screen needed, and starts it as a service. The second keeps it running after you log out."; wrap: word-wrap; }
+                        if !windows-os && wz-kind == 1: Muted { text: "On the server (not this computer), run this command. It installs only ibd, with no screen needed, starts it as a service and keeps it running after you log out."; wrap: word-wrap; }
                         if !windows-os && wz-kind == 1: CodeBox { code: "curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh -s -- --server"; copy(c) => { copy(c); } }
-                        if !windows-os && wz-kind == 1: CodeBox { code: "loginctl enable-linger"; copy(c) => { copy(c); } }
                         if windows-os && wz-kind == 0: Muted { text: "On the new computer, install InferenceBuddy from the same download, then open it. When it asks for your name, choose \"This is another of my machines\" instead."; wrap: word-wrap; }
                         if windows-os && wz-kind == 1: Muted { text: "On the server, install InferenceBuddy, open the app and turn on \"Start at login\" so ibd stays on after you log out."; wrap: word-wrap; }
                         HorizontalLayout {

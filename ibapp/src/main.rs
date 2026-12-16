@@ -1201,6 +1201,10 @@ impl Worker {
         }
         let update = if self.page == 6 { self.tget("/ib/update").unwrap_or(Value::Null) } else { status["update"].clone() };
         let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person, update, app_replaced: app_replaced() };
+        // Windows hosting needs one administrator step. Ask for it ourselves, once, as soon as
+        // it's known to be missing; the button stays for anyone who refused.
+        let needs_setup = cfg!(windows)
+            && snap.status["owner"]["privacy"].as_str().is_some_and(|p| p.contains("sandboxed"));
         let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
         let test = if self.page == 5 && self.test_mine { self.tget("/ib/runtime/test").ok() } else { None };
         // A finished test fills in the model id the server reported, once, if it's empty.
@@ -1253,6 +1257,20 @@ impl Worker {
                 }
             }
         });
+        if needs_setup {
+            self.ask_setup_once();
+        }
+    }
+
+    /// Open the administrator prompt on its own the first time hosting setup is missing.
+    fn ask_setup_once(&self) {
+        if self.svc.first_setup_ask() {
+            self.toast("Sharing needs one permission from Windows. Approve the prompt that opens.", 1);
+            match self.svc.setup_hosting() {
+                Ok(m) => self.toast(format!("{m} Sharing starts on its own within half a minute."), 2),
+                Err(e) => self.toast(e, 4),
+            }
+        }
     }
 
     /// ibd didn't answer: start it (once), wait for it, then say what's wrong.
