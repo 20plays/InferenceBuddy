@@ -41,7 +41,7 @@ Open decisions for the owner:
 - Narrow the sandbox's Mach and IOKit rules, and the two posture checks above.
 - Packaging: a `.app` bundle, ad-hoc signing at least; notarization needs an Apple developer
   account. The installer script and `release.yml` have no macOS branch.
-- Recipes: the shop's one recipe is Linux and Vulkan. A Mac needs an engine with a Metal build
-  and a recipe sized by unified memory (`fits()` currently adds the GPU and RAM check separately).
+- Recipes: `qwen4-35b-a3b-tessera-metal-32g` serves Qwen4 on a 32 GB Mac with Tessera's Metal build. It has
+  not been run on a Mac yet; `fits()` uses the Metal share of memory as the GPU size.
 - Power readings: `powermetrics` needs root, so energy figures count nothing on a Mac.
 - The CPU-power unlock card in the app is Linux only.
