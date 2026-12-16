@@ -556,9 +556,9 @@ fn groups_changed(s: &ClientState) {
 }
 
 /// One machine as the app shows it: what it is, what it runs, how fast, how much it served.
-fn machine_json(name: &str, this: bool, online: bool, last_seen: Option<i64>, info: Option<&Info>) -> serde_json::Value {
-    let served = info.and_then(|i| i.usage).map(|u| u.served).unwrap_or_default();
-    let used = info.and_then(|i| i.usage).map(|u| u.used).unwrap_or_default();
+fn machine_json(name: &str, this: bool, online: bool, last_seen: Option<i64>, info: Option<&Info>, usage: Option<crate::usage::Summary>) -> serde_json::Value {
+    let served = usage.map(|u| u.served).unwrap_or_default();
+    let used = usage.map(|u| u.used).unwrap_or_default();
     serde_json::json!({
         "name": name,
         "this": this,
@@ -589,14 +589,21 @@ fn machines_of(s: &ClientState, person: &str) -> (Vec<serde_json::Value>, Vec<In
     if person == me.person {
         let here = s.owner.info_for_own();
         let name = me.devices.iter().find(|d| d.id == s.endpoint.id().to_string()).map(|d| d.name.clone()).unwrap_or_else(crate::identity::hostname);
-        rows.push(machine_json(&name, true, true, Some(crate::history::now()), Some(&here)));
+        rows.push(machine_json(&name, true, true, Some(crate::history::now()), Some(&here), here.usage));
         infos.push(here);
     }
     for (p, id) in s.friends.snapshot().into_iter().filter(|(p, _)| p.key == person) {
         let seen = s.presence.get(&id);
-        rows.push(machine_json(&p.device, false, seen.as_ref().is_some_and(|x| x.fresh()), seen.as_ref().map(|x| x.unix), seen.as_ref().map(|x| &x.info)));
-        if let Some(x) = seen {
-            infos.push(x.info);
+        // Offline, or not heard from since we started: use the totals it last reported.
+        let usage = seen.as_ref().and_then(|x| x.info.usage).or_else(|| s.presence.usage_of(&id));
+        rows.push(machine_json(&p.device, false, seen.as_ref().is_some_and(|x| x.fresh()), seen.as_ref().map(|x| x.unix), seen.as_ref().map(|x| &x.info), usage));
+        match seen {
+            Some(mut x) => {
+                x.info.usage = usage;
+                infos.push(x.info);
+            }
+            None if usage.is_some() => infos.push(Info { usage, ..Default::default() }),
+            None => {}
         }
     }
     (rows, infos)
@@ -686,6 +693,9 @@ async fn person_view(State(s): State<ClientState>, axum::extract::Path(key): axu
         "machines": machines,
         "served": served,
         "used": used,
+        // False when no machine of theirs has ever told us: then 0 means "unknown".
+        "usage_known": infos.iter().any(|i| i.usage.is_some()),
+        "online": machines.iter().any(|x| x["online"] == true),
         // Between them and us (from our ledger; energy as each side measured it).
         "they_used_here": s.owner.ledger.served_to(&key),
         "we_used_there": s.owner.ledger.used().get(&key).copied(),
@@ -835,6 +845,7 @@ async fn groups_view(State(s): State<ClientState>) -> Response {
                         "online": machines.iter().any(|x| x["online"] == true),
                         "sharing": machines.iter().any(|x| x["available"] == true),
                         "served": served,
+                        "usage_known": infos.iter().any(|i| i.usage.is_some()),
                         "machines": machines,
                     })
                 })

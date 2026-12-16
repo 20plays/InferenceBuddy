@@ -469,7 +469,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let (share_now, _) = tokio::sync::watch::channel(share_now_file.exists());
     let share_now = Arc::new(share_now);
     let mut handler_runtime = None;
-    let presence = presence::PresenceBook::new(snoops, shared.ledger.clone());
+    let presence = presence::PresenceBook::new(snoops, shared.ledger.clone(), &home);
     let backoff: client::Backoff = Default::default();
 
     shared.paused.store(cfg.owner.paused, std::sync::atomic::Ordering::SeqCst);

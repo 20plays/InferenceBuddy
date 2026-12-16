@@ -563,7 +563,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
                     hue: hue(m["person"].as_str().unwrap_or("")),
                     you: m["you"] == true,
                     online: m["online"] == true,
-                    served: format!("Served {} tokens to friends · {}", short(tokens_of(served)), kwh(served["energy_wh"].as_f64().unwrap_or(0.0))).into(),
+                    served: if m["usage_known"] == false { "Haven't heard how much they served yet".to_string() } else { format!("Served {} tokens to friends · {}", short(tokens_of(served)), kwh(served["energy_wh"].as_f64().unwrap_or(0.0))) }.into(),
                     machines: model(m["machines"].as_array().into_iter().flatten().map(machine_stat).collect()),
                 }
             })
@@ -777,10 +777,15 @@ fn show_person(w: &AppWindow, p: &Value, money: &Money) {
     };
     let tok_line = |t: &Value| format!("{} tokens", short(tokens_of(t)));
     let replies = |t: &Value| { let r = t["requests"].as_u64().unwrap_or(0); format!("{} {}", short(r), if r == 1 { "reply" } else { "replies" }) };
-    w.set_pd_served(tok_line(&p["served"]).into());
-    w.set_pd_served_note(format!("{} · {}", energy(&p["served"]), replies(&p["served"])).into());
-    w.set_pd_used(tok_line(&p["used"]).into());
-    w.set_pd_used_note(format!("{} · {}", energy(&p["used"]), replies(&p["used"])).into());
+    // Nothing heard from any of their machines yet: say so, rather than showing 0.
+    let known = p["usage_known"] != false;
+    let stale = if p["online"] == false { " · as of when they were last online" } else { "" };
+    let line = |t: &Value| if known { tok_line(t) } else { "Unknown".to_string() };
+    let note = |t: &Value| if known { format!("{} · {}{stale}", energy(t), replies(t)) } else { "Not heard from them yet".to_string() };
+    w.set_pd_served(line(&p["served"]).into());
+    w.set_pd_served_note(note(&p["served"]).into());
+    w.set_pd_used(line(&p["used"]).into());
+    w.set_pd_used_note(note(&p["used"]).into());
     let st = &p["stats"];
     match st["available_7d"].as_f64() {
         Some(a) => {
