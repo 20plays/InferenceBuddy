@@ -588,8 +588,7 @@ export component AppWindow inherits Window {
     in-out property <bool> harness-open;
     in property <bool> harness-installed;
     in-out property <string> harness-dir;
-    in property <[string]> harness-models;
-    in-out property <int> harness-model: 0;
+    in property <string> harness-config-path;
     callback harness-opened();
     callback harness-pick-folder();
     callback harness-install();
@@ -2217,9 +2216,10 @@ export component AppWindow inherits Window {
                 alignment: start;
                 SectionTitle { text: "Want a real coding agent?"; }
                 Muted { text: "Chat is a quick chat: it has no tools and can't touch your files. OpenCode is an open-source coding agent that reads, edits and runs things in a folder you choose. We'll set it up to use your pool; nothing to configure."; wrap: word-wrap; }
-                if !harness-installed: Notice { tone: 1; text: "OpenCode isn't installed yet. Press Install: it runs OpenCode's own installer in a terminal window, and this page notices when it's done."; }
+                if !harness-installed: Notice { tone: 3; text: "OpenCode isn't on this computer yet. Only if you press Install, the app downloads it from opencode.ai and installs it (its installer puts it in ~/.opencode/bin and may add it to your shell profile). You'll see it run in a terminal window."; }
                 if harness-installed: VerticalLayout {
                     spacing: 10px;
+                    Notice { tone: 2; text: "OpenCode is already installed, so nothing is installed. When you open it from here, the app adds an \"InferenceBuddy pool\" provider to your OpenCode settings (" + harness-config-path + "), listing the models your pool has right now. The rest of your settings stay as they are, and a copy of the file is kept the first time."; }
                     Label { text: "Work in this folder"; }
                     HorizontalLayout {
                         spacing: 8px;
@@ -2229,9 +2229,7 @@ export component AppWindow inherits Window {
                         }
                         Button { text: "Choose…"; clicked => { harness-pick-folder(); } }
                     }
-                    Label { text: "Model"; }
-                    if harness-models.length > 0: Select { options: harness-models; current <=> harness-model; }
-                    Faint { text: "me/ means your own machines only. Anything else may be answered by a friend's machine, which then sees what the agent reads."; wrap: word-wrap; }
+                    Faint { text: "Models starting with me/ run on your own machines only. Any other model may be answered by a friend's machine, which then sees what the agent reads."; wrap: word-wrap; }
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -2239,7 +2237,7 @@ export component AppWindow inherits Window {
                     padding-top: 6px;
                     Button { text: "Not now"; kind: 2; clicked => { harness-close(); } }
                     if !harness-installed: Button { text: "Install OpenCode"; kind: 1; clicked => { harness-install(); } }
-                    if harness-installed: Button { text: "Open OpenCode"; kind: 1; enabled: harness-dir != "" && harness-models.length > 0; clicked => { harness-launch(); } }
+                    if harness-installed: Button { text: "Open OpenCode"; kind: 1; enabled: harness-dir != ""; clicked => { harness-launch(); } }
                 }
             }
         }

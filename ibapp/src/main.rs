@@ -899,25 +899,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let (w, api, home2) = (ui.as_weak(), Api::new(home.clone()), home.clone());
         let dir_file = home.join("harness-dir");
         {
-            let (w, dir_file, api) = (w.clone(), dir_file.clone(), api.clone());
+            let (w, dir_file) = (w.clone(), dir_file.clone());
             ui.on_harness_opened(move || {
                 let Some(ui) = w.upgrade() else { return };
                 ui.set_harness_installed(harness::find_opencode().is_some());
-                // The models to offer: asked of ibd, in a thread (it may be slow to answer).
-                let (w2, mut api) = (w.clone(), api.clone());
-                api.refresh();
-                std::thread::spawn(move || {
-                    let Ok(v) = api.get("/v1/models") else { return };
-                    let choices = harness::model_choices(&v);
-                    let _ = w2.upgrade_in_event_loop(move |ui| {
-                        let cur = ui.get_harness_models();
-                        let same = cur.row_count() == choices.len() && (0..cur.row_count()).all(|i| cur.row_data(i).as_deref() == choices.get(i).map(|c| c.as_str()));
-                        if !same {
-                            ui.set_harness_models(model(choices.iter().map(|c| SharedString::from(c.as_str())).collect()));
-                            ui.set_harness_model(0);
-                        }
-                    });
-                });
+                ui.set_harness_config_path(harness::config_dir().map(|d| harness::config_file(&d).display().to_string()).unwrap_or_default().into());
                 if ui.get_harness_dir().is_empty()
                     && let Ok(d) = std::fs::read_to_string(&dir_file)
                     && std::path::Path::new(d.trim()).is_dir()
@@ -953,14 +939,18 @@ fn main() -> Result<(), slint::PlatformError> {
             let w = w.clone();
             ui.on_harness_launch(move || {
                 let Some(ui) = w.upgrade() else { return };
-                let (Some(bin), Some(m)) = (harness::find_opencode(), ui.get_harness_models().row_data(ui.get_harness_model().max(0) as usize)) else { return };
+                let Some(bin) = harness::find_opencode() else { return };
                 let dir = ui.get_harness_dir().to_string();
                 let mut api = api.clone();
                 api.refresh();
                 // Off the window's thread: it asks OpenCode for its flags first.
-                let (w, host, model_id, scratch, dir_file) = (w.clone(), api.host(), m.to_string(), home2.join("harness"), dir_file.clone());
+                let (w, scratch, dir_file) = (w.clone(), home2.join("harness"), dir_file.clone());
                 std::thread::spawn(move || {
-                    let r = harness::launch(&bin, std::path::Path::new(&dir), &host, &model_id, &scratch);
+                    // The models the pool offers right now go into OpenCode's settings.
+                    let r = api.get("/v1/models").and_then(|v| {
+                        let models = harness::model_choices(&v);
+                        harness::launch(&bin, std::path::Path::new(&dir), &api.host(), &models, &scratch)
+                    });
                     if r.is_ok() {
                         let _ = std::fs::write(&dir_file, &dir);
                     }
