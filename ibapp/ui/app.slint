@@ -2214,11 +2214,9 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 alignment: start;
                 SectionTitle { text: "Want a real coding agent?"; }
-                Muted { text: "Chat is a quick chat: it has no tools and can't touch your files. OpenCode is an open-source coding agent that reads, edits and runs things in your project folders. We can add your pool to it, so it works with your models."; wrap: word-wrap; }
-                if !harness-installed: Notice { tone: 3; text: "OpenCode isn't on this computer yet. Only if you press Install, the app downloads it from opencode.ai and installs it (its installer puts it in ~/.opencode/bin and may add it to your shell profile). You'll see it run in a terminal window."; }
-                if harness-installed && harness-result == "": Notice { tone: 2; text: "OpenCode is already installed, so nothing is installed. The app adds an \"InferenceBuddy pool\" provider to your OpenCode settings (" + harness-config-path + "), listing the models your pool has right now. The rest of your settings stay as they are, and a copy of the file is kept the first time."; }
-                if harness-installed && harness-result != "": Notice { tone: 2; text: harness-result; }
-                if harness-installed: Faint { text: "Models starting with me/ run on your own machines only. Any other model may be answered by a friend's machine, which then sees what the agent reads. Press the button again whenever your pool's models change."; wrap: word-wrap; }
+                if !harness-installed: Muted { text: "Chat can't use tools or files. OpenCode can. It isn't installed: Install downloads it from opencode.ai."; wrap: word-wrap; }
+                if harness-installed && harness-result == "": Muted { text: "Chat can't use tools or files. OpenCode can, and it's already installed. Add your pool to its settings (a backup is kept)."; wrap: word-wrap; }
+                if harness-result != "": Muted { text: harness-result; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;

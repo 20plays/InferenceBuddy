@@ -928,7 +928,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     // The models the pool offers right now go into OpenCode's settings.
                     let r = api.get("/v1/models").and_then(|v| harness::setup(&api.host(), &harness::model_choices(&v)));
                     let _ = w.upgrade_in_event_loop(move |ui| match r {
-                        Ok((file, n)) => ui.set_harness_result(format!("Done: {n} models added to {}. Start OpenCode anywhere, and pick one with /models.", file.display()).into()),
+                        Ok((_, n)) => ui.set_harness_result(format!("Done: {n} models added. In OpenCode, pick one with /models.").into()),
                         Err(e) => {
                             ui.set_toast(e.into());
                             ui.set_toast_tone(4);
