@@ -1,4 +1,4 @@
-//! A real coding agent for people who want one.
+//! A real coding agent for people who want one: this adds the pool to OpenCode.
 //!
 //! Chat is a quick chat: no tools, no files. For real work the app offers OpenCode (MIT,
 //! open source). If it is already installed it is left alone; if not, the app says so and,
@@ -343,68 +343,10 @@ fn which(bin: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|f| f.is_file()))
 }
 
-/// Single-quote a value for sh.
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// The little script the terminal runs: it moves to the folder and starts OpenCode.
-/// It deletes itself first.
-pub fn script_text(opencode: &Path, dir: &Path, standalone: bool) -> String {
-    // Newer OpenCode shares one background service between windows, and one that is already
-    // running wouldn't know the models just added; --standalone gives this window its own.
-    let flag = if standalone { " --standalone" } else { "" };
-    format!(
-        "#!/bin/sh\nrm -f \"$0\"\ncd {} || exit 1\nexec {}{flag}\n",
-        sh_quote(&dir.to_string_lossy()),
-        sh_quote(&opencode.to_string_lossy())
-    )
-}
-
-/// Whether this OpenCode takes `--standalone` (versions with the shared background service).
-fn has_standalone(opencode: &Path) -> bool {
-    std::process::Command::new(opencode)
-        .arg("--help")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("--standalone"))
-        .unwrap_or(false)
-}
-
-/// Updates OpenCode's config with the pool's current models, then starts OpenCode in `dir`
-/// in a new terminal window.
-#[cfg(unix)]
-pub fn launch(opencode: &Path, dir: &Path, base: &str, models: &[(String, Option<u64>)], scratch: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    if !dir.is_dir() {
-        return Err("That folder doesn't exist.".into());
-    }
-    let cfg = config_dir().ok_or("Couldn't find where OpenCode keeps its settings.")?;
-    write_config(&cfg, base, models)?;
-    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
-    let ext = if cfg!(target_os = "macos") { "command" } else { "sh" };
-    let script = scratch.join(format!("opencode-{}.{ext}", std::process::id()));
-    std::fs::write(&script, script_text(opencode, dir, has_standalone(opencode))).map_err(|e| e.to_string())?;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-    terminal_command(&script)?.spawn().map_err(|e| format!("Couldn't open a terminal: {e}"))?;
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn launch(opencode: &Path, dir: &Path, base: &str, models: &[(String, Option<u64>)], _scratch: &Path) -> Result<(), String> {
-    use std::process::Command;
-    if !dir.is_dir() {
-        return Err("That folder doesn't exist.".into());
-    }
-    let cfg = config_dir().ok_or("Couldn't find where OpenCode keeps its settings.")?;
-    write_config(&cfg, base, models)?;
-    let mut c = Command::new("cmd");
-    c.args(["/C", "start", "OpenCode", "/D"]).arg(dir).arg(opencode);
-    if has_standalone(opencode) {
-        c.arg("--standalone");
-    }
-    c.spawn().map_err(|e| format!("Couldn't open a terminal: {e}"))?;
-    Ok(())
+/// Adds the pool's models to the user's OpenCode config. Returns the file and how many models.
+pub fn setup(base: &str, models: &[(String, Option<u64>)]) -> Result<(PathBuf, usize), String> {
+    let dir = config_dir().ok_or("Couldn't find where OpenCode keeps its settings.")?;
+    Ok((write_config(&dir, base, models)?, models.len()))
 }
 
 /// Runs OpenCode's own installer in a visible terminal, so the user sees what it does.
@@ -555,14 +497,6 @@ mod tests {
         assert_eq!(backup, "{\n  // hi\n  \"x\": 1\n}\n");
         assert!(write_config(&dir, "127.0.0.1:11500", &[]).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn script_quotes_everything() {
-        let s = script_text(Path::new("/opt/o c/opencode"), Path::new("/home/me/it's here"), true);
-        assert!(s.contains("cd '/home/me/it'\\''s here' || exit 1"));
-        assert!(s.contains("exec '/opt/o c/opencode' --standalone\n"));
-        assert!(s.starts_with("#!/bin/sh\nrm -f"));
     }
 
     /// Needs OpenCode installed: IB_TEST_OPENCODE_CONFIG=<a real opencode.jsonc> cargo test -p ibapp -- --ignored

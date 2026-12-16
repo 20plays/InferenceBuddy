@@ -894,32 +894,15 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    // The coding agent offer: find OpenCode, set it up for this pool, open it in a terminal.
+    // The coding agent offer: find OpenCode, add this pool to its settings.
     {
         let (w, api, home2) = (ui.as_weak(), Api::new(home.clone()), home.clone());
-        let dir_file = home.join("harness-dir");
         {
-            let (w, dir_file) = (w.clone(), dir_file.clone());
+            let w = w.clone();
             ui.on_harness_opened(move || {
                 let Some(ui) = w.upgrade() else { return };
                 ui.set_harness_installed(harness::find_opencode().is_some());
                 ui.set_harness_config_path(harness::config_dir().map(|d| harness::config_file(&d).display().to_string()).unwrap_or_default().into());
-                if ui.get_harness_dir().is_empty()
-                    && let Ok(d) = std::fs::read_to_string(&dir_file)
-                    && std::path::Path::new(d.trim()).is_dir()
-                {
-                    ui.set_harness_dir(d.trim().into());
-                }
-            });
-        }
-        {
-            let w = w.clone();
-            ui.on_harness_pick_folder(move || {
-                let w = w.clone();
-                std::thread::spawn(move || {
-                    let Some(d) = rfd::FileDialog::new().set_title("Folder for the coding agent to work in").pick_folder() else { return };
-                    let _ = w.upgrade_in_event_loop(move |ui| ui.set_harness_dir(d.to_string_lossy().to_string().into()));
-                });
             });
         }
         {
@@ -937,29 +920,15 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         {
             let w = w.clone();
-            ui.on_harness_launch(move || {
-                let Some(ui) = w.upgrade() else { return };
-                let Some(bin) = harness::find_opencode() else { return };
-                let dir = ui.get_harness_dir().to_string();
+            ui.on_harness_apply(move || {
                 let mut api = api.clone();
                 api.refresh();
-                // Off the window's thread: it asks OpenCode for its flags first.
-                let (w, scratch, dir_file) = (w.clone(), home2.join("harness"), dir_file.clone());
+                let w = w.clone();
                 std::thread::spawn(move || {
                     // The models the pool offers right now go into OpenCode's settings.
-                    let r = api.get("/v1/models").and_then(|v| {
-                        let models = harness::model_choices(&v);
-                        harness::launch(&bin, std::path::Path::new(&dir), &api.host(), &models, &scratch)
-                    });
-                    if r.is_ok() {
-                        let _ = std::fs::write(&dir_file, &dir);
-                    }
+                    let r = api.get("/v1/models").and_then(|v| harness::setup(&api.host(), &harness::model_choices(&v)));
                     let _ = w.upgrade_in_event_loop(move |ui| match r {
-                        Ok(()) => {
-                            ui.set_harness_open(false);
-                            ui.set_toast("OpenCode is opening in a terminal window.".into());
-                            ui.set_toast_tone(2);
-                        }
+                        Ok((file, n)) => ui.set_harness_result(format!("Done: {n} models added to {}. Start OpenCode anywhere, and pick one with /models.", file.display()).into()),
                         Err(e) => {
                             ui.set_toast(e.into());
                             ui.set_toast_tone(4);
@@ -972,6 +941,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_harness_close(move || {
             if let Some(ui) = w.upgrade() {
                 ui.set_harness_open(false);
+                ui.set_harness_result("".into());
             }
             // The offer pops up on its own only once; the Coding agent button stays.
             mark_offer_seen(&offer_file);

@@ -587,12 +587,11 @@ export component AppWindow inherits Window {
     // The offer to set up a real coding agent (OpenCode), and its steps.
     in-out property <bool> harness-open;
     in property <bool> harness-installed;
-    in-out property <string> harness-dir;
+    in-out property <string> harness-result;
     in property <string> harness-config-path;
     callback harness-opened();
-    callback harness-pick-folder();
     callback harness-install();
-    callback harness-launch();
+    callback harness-apply();
     callback harness-close();
     // Bumped by the app when the chat changes: scroll to the bottom.
     in property <int> chat-tick;
@@ -2215,29 +2214,18 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 alignment: start;
                 SectionTitle { text: "Want a real coding agent?"; }
-                Muted { text: "Chat is a quick chat: it has no tools and can't touch your files. OpenCode is an open-source coding agent that reads, edits and runs things in a folder you choose. We'll set it up to use your pool; nothing to configure."; wrap: word-wrap; }
+                Muted { text: "Chat is a quick chat: it has no tools and can't touch your files. OpenCode is an open-source coding agent that reads, edits and runs things in your project folders. We can add your pool to it, so it works with your models."; wrap: word-wrap; }
                 if !harness-installed: Notice { tone: 3; text: "OpenCode isn't on this computer yet. Only if you press Install, the app downloads it from opencode.ai and installs it (its installer puts it in ~/.opencode/bin and may add it to your shell profile). You'll see it run in a terminal window."; }
-                if harness-installed: VerticalLayout {
-                    spacing: 10px;
-                    Notice { tone: 2; text: "OpenCode is already installed, so nothing is installed. When you open it from here, the app adds an \"InferenceBuddy pool\" provider to your OpenCode settings (" + harness-config-path + "), listing the models your pool has right now. The rest of your settings stay as they are, and a copy of the file is kept the first time."; }
-                    Label { text: "Work in this folder"; }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Rectangle {
-                            horizontal-stretch: 1; height: Theme.control-h; border-radius: Theme.r-sm; background: Theme.sunken;
-                            Text { x: 10px; width: parent.width - 20px; text: harness-dir == "" ? "No folder chosen" : harness-dir; color: harness-dir == "" ? Theme.text-3 : Theme.text; overflow: elide; vertical-alignment: center; }
-                        }
-                        Button { text: "Choose…"; clicked => { harness-pick-folder(); } }
-                    }
-                    Faint { text: "Models starting with me/ run on your own machines only. Any other model may be answered by a friend's machine, which then sees what the agent reads."; wrap: word-wrap; }
-                }
+                if harness-installed && harness-result == "": Notice { tone: 2; text: "OpenCode is already installed, so nothing is installed. The app adds an \"InferenceBuddy pool\" provider to your OpenCode settings (" + harness-config-path + "), listing the models your pool has right now. The rest of your settings stay as they are, and a copy of the file is kept the first time."; }
+                if harness-installed && harness-result != "": Notice { tone: 2; text: harness-result; }
+                if harness-installed: Faint { text: "Models starting with me/ run on your own machines only. Any other model may be answered by a friend's machine, which then sees what the agent reads. Press the button again whenever your pool's models change."; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
                     padding-top: 6px;
-                    Button { text: "Not now"; kind: 2; clicked => { harness-close(); } }
+                    Button { text: harness-result != "" ? "Close" : "Not now"; kind: 2; clicked => { harness-close(); } }
                     if !harness-installed: Button { text: "Install OpenCode"; kind: 1; clicked => { harness-install(); } }
-                    if harness-installed: Button { text: "Open OpenCode"; kind: 1; enabled: harness-dir != ""; clicked => { harness-launch(); } }
+                    if harness-installed: Button { text: harness-result != "" ? "Update again" : "Add the pool to OpenCode"; kind: harness-result != "" ? 0 : 1; clicked => { harness-apply(); } }
                 }
             }
         }
