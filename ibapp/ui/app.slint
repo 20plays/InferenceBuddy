@@ -362,6 +362,7 @@ export component AppWindow inherits Window {
     in property <string> privacy-text;
     // Windows: hosting needs the one-time AppContainer loopback setup (asks for admin once).
     in property <bool> hosting-setup-needed;
+    in property <string> hosting-setup-command;
 
     // ---- people
     in property <[FriendRow]> friends;
@@ -884,7 +885,12 @@ export component AppWindow inherits Window {
                         spacing: 10px;
                         VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: privacy-ok ? @image-url("assets/icons/shield-check.svg") : @image-url("assets/icons/shield-x.svg"); tint: privacy-ok ? Theme.good : Theme.text-3; } }
                         Muted { text: privacy-text; horizontal-stretch: 1; }
-                        if hosting-setup-needed: Button { text: "Set up hosting"; kind: 1; clicked => { setup-hosting(); } }
+                        if hosting-setup-needed: Button { text: "Allow required permissions"; kind: 1; clicked => { setup-hosting(); } }
+                    }
+                    if hosting-setup-needed: VerticalLayout {
+                        spacing: 8px;
+                        Muted { text: "Sharing needs one administrator step on this PC, once. The button asks Windows for permission. Or run this yourself: right-click Start, choose Terminal (Admin), paste it, press Enter. It is safe to run again."; wrap: word-wrap; }
+                        CodeBox { code: hosting-setup-command; copy(c) => { copy(c); } }
                     }
                 }
             }

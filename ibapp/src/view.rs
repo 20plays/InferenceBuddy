@@ -398,6 +398,14 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     // On Windows, a missing sandboxed check usually means the one-time loopback setup
     // hasn't run (or was refused), and that is something the app can do for the owner.
     w.set_hosting_setup_needed(cfg!(windows) && privacy.contains("sandboxed"));
+    // The same step as a command to paste into an administrator terminal, for when the
+    // button can't be used (a remote or locked-down PC, or an administrator who isn't you).
+    let ibd = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("ibd.exe")))
+        .filter(|p| p.is_file())
+        .map_or_else(|| "ibd.exe".to_string(), |p| p.display().to_string());
+    w.set_hosting_setup_command(format!("& \"{ibd}\" sandbox-setup").into());
     w.set_privacy_text(if privacy.is_empty() {
         "Privacy checks run when this machine shares.".into()
     } else if privacy.contains("missing") {

@@ -609,10 +609,12 @@ impl Controller {
                                 #[cfg(windows)]
                                 {
                                     if missing.contains(&"sandboxed") {
-                                        hint.push_str(
-                                            " (run `ibd sandbox-setup` once as administrator, or use the app's \
-                                             Set up hosting button)",
-                                        );
+                                        let exe = std::env::current_exe()
+                                            .map_or_else(|_| "ibd.exe".to_string(), |p| p.display().to_string());
+                                        hint.push_str(&format!(
+                                            " (one-time step: in a Terminal (Admin) run `& \"{exe}\" sandbox-setup`, \
+                                             or press Allow required permissions in the app)"
+                                        ));
                                     }
                                     if missing.contains(&"managed") {
                                         hint.push_str(
