@@ -137,8 +137,11 @@ pub fn sh_quote(s: &str) -> String {
 
 /// The little script the terminal runs: it moves to the folder and starts OpenCode.
 /// It deletes itself first, since the config in it has no secrets but needn't linger.
-pub fn script_text(opencode: &Path, dir: &Path, base: &str, model: &str, standalone: bool) -> String {
+pub fn script_text(opencode: &Path, dir: &Path, base: &str, model: &str, standalone: bool, config_home: &Path) -> String {
     let mut s = String::from("#!/bin/sh\nrm -f \"$0\"\n");
+    // The user's own OpenCode settings (a title model in the cloud, plugins) must not
+    // reroute anything: this session gets an empty config folder and only our config.
+    s.push_str(&format!("export XDG_CONFIG_HOME={}\n", sh_quote(&config_home.to_string_lossy())));
     for (k, v) in env(base, model) {
         s.push_str(&format!("export {k}={}\n", sh_quote(&v)));
     }
@@ -167,10 +170,10 @@ pub fn launch(opencode: &Path, dir: &Path, base: &str, model: &str, scratch: &Pa
     if !dir.is_dir() {
         return Err("That folder doesn't exist.".into());
     }
-    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(scratch.join("config")).map_err(|e| e.to_string())?;
     let ext = if cfg!(target_os = "macos") { "command" } else { "sh" };
     let script = scratch.join(format!("opencode-{}.{ext}", std::process::id()));
-    std::fs::write(&script, script_text(opencode, dir, base, model, has_standalone(opencode))).map_err(|e| e.to_string())?;
+    std::fs::write(&script, script_text(opencode, dir, base, model, has_standalone(opencode), &scratch.join("config"))).map_err(|e| e.to_string())?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     terminal_command(&script)?.spawn().map_err(|e| format!("Couldn't open a terminal: {e}"))?;
     Ok(())
@@ -249,7 +252,8 @@ mod tests {
 
     #[test]
     fn script_quotes_everything() {
-        let s = script_text(Path::new("/opt/o c/opencode"), Path::new("/home/me/it's here"), "127.0.0.1:11500", "pool/auto", true);
+        let s = script_text(Path::new("/opt/o c/opencode"), Path::new("/home/me/it's here"), "127.0.0.1:11500", "pool/auto", true, Path::new("/x/config"));
+        assert!(s.contains("export XDG_CONFIG_HOME='/x/config'"));
         assert!(s.contains("--standalone\n"));
         assert!(s.contains("cd '/home/me/it'\\''s here' || exit 1"));
         assert!(s.contains("exec '/opt/o c/opencode'"));
@@ -269,7 +273,7 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\npwd > \"$OUT\"\necho \"$@\" >> \"$OUT\"\necho \"$OPENCODE_CONFIG_CONTENT\" >> \"$OUT\"\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = tmp.join("run.sh");
-        std::fs::write(&script, script_text(&fake, &work, "127.0.0.1:11500", "sam/qwen4-35b-a3b", true)).unwrap();
+        std::fs::write(&script, script_text(&fake, &work, "127.0.0.1:11500", "sam/qwen4-35b-a3b", true, &tmp.join("cfg"))).unwrap();
         let out = tmp.join("out.txt");
         let st = std::process::Command::new("sh").arg(&script).env("OUT", &out).status().unwrap();
         assert!(st.success());

@@ -957,18 +957,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 let dir = ui.get_harness_dir().to_string();
                 let mut api = api.clone();
                 api.refresh();
-                match harness::launch(&bin, std::path::Path::new(&dir), &api.host(), m.as_str(), &home2.join("harness")) {
-                    Ok(()) => {
+                // Off the window's thread: it asks OpenCode for its flags first.
+                let (w, host, model_id, scratch, dir_file) = (w.clone(), api.host(), m.to_string(), home2.join("harness"), dir_file.clone());
+                std::thread::spawn(move || {
+                    let r = harness::launch(&bin, std::path::Path::new(&dir), &host, &model_id, &scratch);
+                    if r.is_ok() {
                         let _ = std::fs::write(&dir_file, &dir);
-                        ui.set_harness_open(false);
-                        ui.set_toast("OpenCode is opening in a terminal window.".into());
-                        ui.set_toast_tone(2);
                     }
-                    Err(e) => {
-                        ui.set_toast(e.into());
-                        ui.set_toast_tone(4);
-                    }
-                }
+                    let _ = w.upgrade_in_event_loop(move |ui| match r {
+                        Ok(()) => {
+                            ui.set_harness_open(false);
+                            ui.set_toast("OpenCode is opening in a terminal window.".into());
+                            ui.set_toast_tone(2);
+                        }
+                        Err(e) => {
+                            ui.set_toast(e.into());
+                            ui.set_toast_tone(4);
+                        }
+                    });
+                });
             });
         }
         let offer_file = home.join("harness-offer-seen");
