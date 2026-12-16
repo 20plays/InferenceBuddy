@@ -45,15 +45,43 @@ pub struct PresenceBook {
     routes: Arc<Mutex<HashMap<EndpointId, (Route, Instant)>>>,
     snoops: Arc<crate::snoop::SnoopLog>,
     ledger: Arc<crate::usage::Ledger>,
+    /// The last totals each machine reported, kept on disk: a machine that is offline (or
+    /// that we haven't heard from since starting) still served what it served.
+    usage: Arc<Mutex<HashMap<EndpointId, crate::usage::Summary>>>,
+    usage_file: Option<std::path::PathBuf>,
 }
 
 impl PresenceBook {
-    pub fn new(snoops: Arc<crate::snoop::SnoopLog>, ledger: Arc<crate::usage::Ledger>) -> Self {
+    pub fn new(snoops: Arc<crate::snoop::SnoopLog>, ledger: Arc<crate::usage::Ledger>, home: &std::path::Path) -> Self {
+        let usage_file = home.join("last_usage.json");
+        let usage: HashMap<EndpointId, crate::usage::Summary> = std::fs::read(&usage_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<HashMap<String, crate::usage::Summary>>(&b).ok())
+            .map(|m| m.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect())
+            .unwrap_or_default();
         Self {
             seen: Default::default(),
             routes: Default::default(),
             snoops,
             ledger,
+            usage: Arc::new(Mutex::new(usage)),
+            usage_file: Some(usage_file),
+        }
+    }
+
+    /// What this machine last said it served and used, if we ever heard.
+    pub fn usage_of(&self, id: &EndpointId) -> Option<crate::usage::Summary> {
+        self.usage.lock().unwrap().get(id).copied()
+    }
+
+    fn remember_usage(&self, id: EndpointId, u: crate::usage::Summary) {
+        let mut m = self.usage.lock().unwrap();
+        m.insert(id, u);
+        if let Some(f) = &self.usage_file {
+            let doc: HashMap<String, &crate::usage::Summary> = m.iter().map(|(k, v)| (k.to_string(), v)).collect();
+            if let Ok(b) = serde_json::to_vec(&doc) {
+                let _ = std::fs::write(f, b);
+            }
         }
     }
 
@@ -103,6 +131,9 @@ impl PresenceBook {
         } else {
             Instant::now()
         };
+        if let Some(u) = info.usage {
+            self.remember_usage(id, u);
+        }
         let mut book = self.seen.lock().unwrap();
         // Only replies carry what we used there; keep the last one through plain pushes.
         if info.your_usage.is_none() {

@@ -22,7 +22,7 @@ export struct MachineRow { id: string, name: string, state: int, state-text: str
 export struct UsageRow { name: string, initials: string, hue: int, requests: string, tokens: string, speed: string, first: string, energy: string }
 export struct ServeBar { frac: float }
 export struct DayBar { label: string, frac: float, value: string, today: bool }
-export struct CallRow { time: string, kind: string, model: string, who: string, initials: string, hue: int, tokens: string, speed: string, result: string, ok: bool }
+export struct CallRow { time: string, kind: string, model: string, who: string, initials: string, hue: int, asked: string, asked-initials: string, asked-hue: int, mine: bool, tokens: string, speed: string, result: string, ok: bool }
 export struct WinRow { days: int, from: string, to: string }
 export struct ShopRow { id: string, name: string, summary: string, author: string, needs: string, tested: string, notes: string, fits: bool, why-not: string, installed: bool, active: bool }
 export struct ProfileRow { key: string, name: string, kind: string, summary: string, active: bool }
@@ -141,6 +141,8 @@ component UsageTable inherits VerticalLayout {
 // Newest first: which model answered, who/which machine, tokens, speed and result.
 component CallsTable inherits VerticalLayout {
     in property <[CallRow]> rows;
+    // 0 all, 1 mine, 2 friends'
+    in property <int> filter: 0;
     if rows.length > 0: Panel {
         VerticalLayout {
             padding-top: 4px;
@@ -152,14 +154,15 @@ component CallsTable inherits VerticalLayout {
                 spacing: 12px;
                 Faint { text: "When"; width: 84px; }
                 Faint { text: "Model"; horizontal-stretch: 1; }
-                Faint { text: "Served by"; width: 170px; }
+                Faint { text: "Asked by"; width: 130px; }
+                Faint { text: "Served by"; width: 150px; }
                 Faint { text: "Tokens"; width: 66px; horizontal-alignment: right; }
                 Faint { text: "Speed"; width: 74px; horizontal-alignment: right; }
                 Faint { text: "Result"; width: 80px; horizontal-alignment: right; }
             }
             for r in rows: VerticalLayout {
-                Divider { }
-                HorizontalLayout {
+                if filter == 0 || (filter == 1) == r.mine: Divider { }
+                if filter == 0 || (filter == 1) == r.mine: HorizontalLayout {
                     height: 42px;
                     padding-left: 16px;
                     padding-right: 16px;
@@ -173,7 +176,13 @@ component CallsTable inherits VerticalLayout {
                     }
                     Label { text: r.model; font-weight: 500; horizontal-stretch: 1; overflow: elide; }
                     HorizontalLayout {
-                        width: 170px;
+                        width: 130px;
+                        spacing: 8px;
+                        VerticalLayout { alignment: center; Avatar { initials: r.asked-initials; hue: r.asked-hue; size: 22px; } }
+                        Text { text: r.asked; color: r.mine ? Theme.text : Theme.text-2; font-weight: r.mine ? 600 : 400; font-size: Theme.t-sm; overflow: elide; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        width: 150px;
                         spacing: 8px;
                         VerticalLayout { alignment: center; Avatar { initials: r.initials; hue: r.hue; size: 22px; } }
                         Text { text: r.who; color: Theme.text-2; font-size: Theme.t-sm; overflow: elide; vertical-alignment: center; }
@@ -297,6 +306,9 @@ export component AppWindow inherits Window {
     in property <string> shop-id;
     in property <string> shop-title;
     in-out property <string> shop-open;
+    in-out property <int> calls-filter: 0;
+    in property <int> calls-n-mine;
+    in property <int> calls-n-friends;
     property <bool> shop-busy: shop-state == "downloading" || shop-state == "checking" || shop-state == "verifying" || shop-state == "finishing";
     in property <float> shop-frac;
     in property <string> shop-text;
@@ -1704,9 +1716,16 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         spacing: 10px;
                         SectionTitle { text: "Recent calls"; }
-                        Faint { text: "The last 500 requests: which model answered, who and which machine served it, and how it went."; }
+                        Faint { text: "The last 500 requests. Yours are the ones you asked for, on this machine or a friend's; a friend's are theirs, answered by this machine."; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Button { text: "All (" + (calls-n-mine + calls-n-friends) + ")"; kind: calls-filter == 0 ? 1 : 2; small: true; clicked => { calls-filter = 0; } }
+                            Button { text: "Mine (" + calls-n-mine + ")"; kind: calls-filter == 1 ? 1 : 2; small: true; clicked => { calls-filter = 1; } }
+                            Button { text: "Friends' (" + calls-n-friends + ")"; kind: calls-filter == 2 ? 1 : 2; small: true; clicked => { calls-filter = 2; } }
+                        }
                         if calls.length == 0: Faint { text: "No calls yet."; }
-                        CallsTable { rows: calls; }
+                        CallsTable { rows: calls; filter: calls-filter; }
                     }
                 }
             }
