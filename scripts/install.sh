@@ -185,7 +185,12 @@ EOF
     say ""
     say "ibd $version is installed${running:-}."
     if command -v loginctl >/dev/null 2>&1 && ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q yes; then
-        say "To keep it running when nobody is logged in, run once: loginctl enable-linger"
+        # So it keeps running when nobody is logged in.
+        if loginctl enable-linger "$(id -un)" 2>/dev/null; then
+            say "Turned on keep-running-after-logout for you."
+        else
+            say "Couldn't turn on keep-running-after-logout without a password; ask an administrator to run: loginctl enable-linger $(id -un)"
+        fi
     fi
     say "Make it one of your machines: in the app on your desktop, open Your machines → Add a machine,"
     say "then run here: $BIN/ibd join <code>"

@@ -307,7 +307,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
                 ),
             },
         ),
-        2 => ("Sharing is paused".into(), "Friends can't use this machine until you resume. Your own machines still can.".into()),
+        2 => ("The model is off".into(), "It's unloaded and nothing will load it, friends' requests or your own machines, until you turn it on.".into()),
         4 => ("Your machine needs attention".into(), if privacy.contains("missing") { format!("Privacy checks failing: {privacy}. Friends won't send prompts until it's fixed.") } else { capitalize(status) }),
         3 if share_now => ("Starting to share".into(), "Share now is on: the model is loading, then friends can use it until you turn this off.".into()),
         _ => ("Ready to share".into(), explain(status)),
@@ -323,7 +323,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             _ => crate::tray::Kind::Idle,
         },
         text: if state == 2 {
-            "Sharing is paused".into()
+            "Model is off".into()
         } else if loaded {
             format!("{runtime} is loaded")
         } else {

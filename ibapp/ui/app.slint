@@ -507,6 +507,8 @@ export component AppWindow inherits Window {
     in property <string> service-how;
     in property <string> log-text;
     in-out property <bool> show-log;
+    in property <string> setup-log-text;
+    in-out property <bool> show-setup-log;
 
     // ---- chat
     in property <[string]> chat-models;
@@ -523,8 +525,7 @@ export component AppWindow inherits Window {
     callback shop-cancel();
     callback shop-remove(string);
     callback setup-hosting();
-    callback toggle-pause();
-    callback set-share-now(bool);
+    callback model-power(bool);
     in property <bool> share-now;
     // Sharing waits for you to step away, so it can be turned on by hand.
     in property <bool> can-share-now;
@@ -570,6 +571,7 @@ export component AppWindow inherits Window {
     callback stop-ibd();
     callback retry-start();
     callback refresh-log();
+    callback refresh-setup-log();
     callback finish-welcome(string, string, string);
     callback rename-machine(string, string);
     in-out property <string> renaming;
@@ -614,7 +616,7 @@ export component AppWindow inherits Window {
                 NavItem { text: "Settings"; icon: @image-url("assets/icons/settings.svg"); active: page == 6; clicked => { navigate(6); } }
                 if target-name != "": Text { text: "Changing " + target-name; color: Theme.accent; font-size: Theme.t-xs; height: 20px; x: 10px; vertical-alignment: center; overflow: elide; }
                 Rectangle { vertical-stretch: 1; }
-                // Live sharing state, with pause.
+                // Live state of the model on this computer, with one button.
                 Panel {
                     VerticalLayout {
                         padding: 12px;
@@ -623,23 +625,18 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             VerticalLayout { alignment: center; horizontal-stretch: 0; Dot { state: conn != 1 ? 0 : sharing-state == 1 ? 3 : sharing-state == 4 ? 4 : sharing-state == 3 ? 1 : 0; } }
                             Text {
-                                text: conn != 1 ? "Starting…" : sharing-state == 1 ? "Sharing" : sharing-state == 2 ? "Paused" : sharing-state == 0 ? "Not sharing" : sharing-state == 4 ? "Needs attention" : "Ready";
+                                text: conn != 1 ? "Starting…" : sharing-state == 1 ? "Model loaded" : sharing-state == 2 ? "Model off" : sharing-state == 0 ? "Not sharing" : sharing-state == 4 ? "Needs attention" : "Ready";
                                 color: Theme.text; font-size: Theme.t-base; font-weight: 600; vertical-alignment: center;
                             }
-                            if conn == 1 && sharing-state != 0: VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
-                                Toggle { checked: sharing-state != 2; toggled => { toggle-pause(); } }
-                            }
                         }
-                        Faint { text: conn != 1 ? "Connecting to the service" : sharing-state == 0 ? "Using friends' machines only" : share-now ? "Shared now, until you stop it" : power-now + " for friends now"; overflow: elide; }
-                        if conn == 1 && can-share-now: Button {
+                        Faint { text: conn != 1 ? "Connecting to the service" : sharing-state == 0 ? "Using friends' machines only" : sharing-state == 2 ? "Unloaded. Nothing loads it until you turn it on." : sharing-state == 1 ? power-now + " for friends now" : "Loads when you step away"; overflow: elide; }
+                        if conn == 1 && sharing-state != 0 && sharing-state != 4: Button {
                             small: true;
-                            kind: share-now ? 0 : 1;
+                            kind: sharing-state == 2 ? 1 : 0;
                             has-icon: true;
-                            icon: share-now ? @image-url("assets/icons/pause.svg") : @image-url("assets/icons/zap.svg");
-                            text: share-now ? "Stop sharing now" : "Share now";
-                            clicked => { set-share-now(!share-now); }
+                            icon: sharing-state == 2 ? @image-url("assets/icons/play.svg") : @image-url("assets/icons/pause.svg");
+                            text: sharing-state == 2 ? "Load the model" : sharing-state == 1 ? "Unload the model" : "Load it now";
+                            clicked => { model-power(sharing-state == 2 || sharing-state == 3); }
                         }
                     }
                 }
@@ -668,11 +665,11 @@ export component AppWindow inherits Window {
                     padding-right: 24px;
                     spacing: 10px;
                     VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: @image-url("assets/icons/refresh-cw.svg"); tint: Theme.warn; } }
-                    Text { text: "Changes to " + restart-needed + " apply after a restart. Requests already running finish first."; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                    Text { text: "Applying your changes to " + restart-needed + ": the service restarts by itself once requests already running finish."; color: Theme.text; vertical-alignment: center; overflow: elide; }
                     VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Restart now"; small: true; clicked => { restart-ibd(); } } }
                 }
             }
-            if conn == 1 && up-banner != "" && up-dismissed != up-latest: Rectangle {
+            if conn == 1 && up-banner != "" && (up-action == 2 || up-dismissed != up-latest): Rectangle {
                 height: 44px;
                 background: up-action == 2 ? Theme.good-soft : Theme.accent-soft;
                 HorizontalLayout {
@@ -785,19 +782,19 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             height: Theme.control-h;
                             if sharing-state == 0: Button { text: "Set up sharing"; kind: 1; has-icon: true; icon: @image-url("assets/icons/zap.svg"); clicked => { navigate(5); } }
-                            if can-share-now: Button {
-                                text: share-now ? "Stop sharing now" : "Share now";
-                                kind: share-now ? 0 : 1;
+                            if sharing-state == 1 || sharing-state == 3 || sharing-state == 4: Button {
+                                text: sharing-state == 3 ? "Load it now" : "Unload the model";
+                                kind: sharing-state == 3 ? 1 : 0;
                                 has-icon: true;
-                                icon: share-now ? @image-url("assets/icons/pause.svg") : @image-url("assets/icons/zap.svg");
-                                clicked => { set-share-now(!share-now); }
+                                icon: sharing-state == 3 ? @image-url("assets/icons/play.svg") : @image-url("assets/icons/pause.svg");
+                                clicked => { model-power(sharing-state == 3); }
                             }
-                            if sharing-state != 0: Button {
-                                text: sharing-state == 2 ? "Resume sharing" : "Pause sharing";
-                                kind: sharing-state == 2 ? 1 : 0;
+                            if sharing-state == 2: Button {
+                                text: "Load the model";
+                                kind: 1;
                                 has-icon: true;
-                                icon: sharing-state == 2 ? @image-url("assets/icons/play.svg") : @image-url("assets/icons/pause.svg");
-                                clicked => { toggle-pause(); }
+                                icon: @image-url("assets/icons/play.svg");
+                                clicked => { model-power(true); }
                             }
                         }
                     }
@@ -881,8 +878,9 @@ export component AppWindow inherits Window {
                         spacing: 10px;
                         VerticalLayout { alignment: center; horizontal-stretch: 0; Icon { source: privacy-ok ? @image-url("assets/icons/shield-check.svg") : @image-url("assets/icons/shield-x.svg"); tint: privacy-ok ? Theme.good : Theme.text-3; } }
                         Muted { text: privacy-text; horizontal-stretch: 1; }
-                        if hosting-setup-needed: Button { text: "Set up hosting"; kind: 1; clicked => { setup-hosting(); } }
+                        if hosting-setup-needed: Button { text: "Allow required permissions"; kind: 1; clicked => { setup-hosting(); } }
                     }
+                    if hosting-setup-needed: Muted { text: "Sharing needs one permission from Windows, once. Press the button and approve the prompt; nothing to type."; wrap: word-wrap; }
                 }
             }
 
@@ -1603,9 +1601,8 @@ export component AppWindow inherits Window {
                         SectionTitle { text: wz-kind == 0 ? "Install InferenceBuddy on it" : "Install ibd on the server"; }
                         if !windows-os && wz-kind == 0: Muted { text: "On the new computer (not this one), run this in a terminal, then open InferenceBuddy from the app menu. When it asks for your name, choose \"This is another of my machines\" instead."; wrap: word-wrap; }
                         if !windows-os && wz-kind == 0: CodeBox { code: "curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh"; copy(c) => { copy(c); } }
-                        if !windows-os && wz-kind == 1: Muted { text: "On the server (not this computer), run these two commands. The first installs only ibd, with no screen needed, and starts it as a service. The second keeps it running after you log out."; wrap: word-wrap; }
+                        if !windows-os && wz-kind == 1: Muted { text: "On the server (not this computer), run this command. It installs only ibd, with no screen needed, starts it as a service and keeps it running after you log out."; wrap: word-wrap; }
                         if !windows-os && wz-kind == 1: CodeBox { code: "curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh -s -- --server"; copy(c) => { copy(c); } }
-                        if !windows-os && wz-kind == 1: CodeBox { code: "loginctl enable-linger"; copy(c) => { copy(c); } }
                         if windows-os && wz-kind == 0: Muted { text: "On the new computer, install InferenceBuddy from the same download, then open it. When it asks for your name, choose \"This is another of my machines\" instead."; wrap: word-wrap; }
                         if windows-os && wz-kind == 1: Muted { text: "On the server, install InferenceBuddy, open the app and turn on \"Start at login\" so ibd stays on after you log out."; wrap: word-wrap; }
                         HorizontalLayout {
@@ -2101,7 +2098,8 @@ export component AppWindow inherits Window {
                                     label: up-line;
                                     help: up-why != "" ? up-why : up-available ? "Friends' requests that are running finish first, then the service restarts into the new version." : "InferenceBuddy only installs releases signed with its release key.";
                                     control-width: 360px;
-                                    if up-available && up-can: Button { text: up-busy ? "Updating…" : "Update now"; small: true; kind: 1; enabled: !up-busy; has-icon: true; icon: @image-url("assets/icons/download.svg"); clicked => { update-now(); } }
+                                    if up-action == 2: Button { text: "Restart the app"; small: true; kind: 1; clicked => { restart-app(); } }
+                                    if up-action != 2 && up-available && up-can: Button { text: up-busy ? "Updating…" : "Update now"; small: true; kind: 1; enabled: !up-busy; has-icon: true; icon: @image-url("assets/icons/download.svg"); clicked => { update-now(); } }
                                     Button { text: "Check now"; small: true; enabled: !up-busy; has-icon: true; icon: @image-url("assets/icons/refresh-cw.svg"); clicked => { check-updates(); } }
                                 }
                                 Divider { }
@@ -2159,6 +2157,21 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 if show-log: Rectangle { height: 12px; }
+                                if target-name == "": Divider { }
+                                if target-name == "": FormRow {
+                                    label: "Setup log";
+                                    help: "Only the one-time setup steps, such as the administrator step for hosting. Handy when a setup fails.";
+                                    Button { text: show-setup-log ? "Hide" : "Show"; small: true; clicked => { show-setup-log = !show-setup-log; refresh-setup-log(); } }
+                                }
+                                if show-setup-log: Rectangle {
+                                    height: 160px;
+                                    border-radius: Theme.r-md;
+                                    background: Theme.sunken;
+                                    ScrollView {
+                                        Text { x: 12px; y: 10px; width: parent.width - 24px; text: setup-log-text; color: Theme.text-2; font-family: "monospace"; font-size: Theme.t-xs; wrap: word-wrap; }
+                                    }
+                                }
+                                if show-setup-log: Rectangle { height: 12px; }
                             }
                         }
                     }

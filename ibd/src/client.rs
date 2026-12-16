@@ -929,23 +929,28 @@ fn restart_needed(s: &ClientState, cfg: &crate::config::Config) -> Vec<&'static 
     v
 }
 
-/// After a change: if it needs a restart and nothing would be cut off (the model isn't
-/// loaded, no request or test is running), restart now so it just applies. Returns
-/// whether it will.
+/// After a change that needs a restart: apply it by itself. If nothing would be cut off
+/// (the model isn't loaded, nothing is running) restart now; otherwise let running requests
+/// and tests finish (for up to two minutes), then restart. Nobody has to restart anything.
+/// Returns whether a restart is coming.
 fn apply_soon(s: &ClientState, cfg: &crate::config::Config) -> bool {
-    use std::sync::atomic::Ordering;
-    if restart_needed(s, cfg).is_empty()
-        || s.owner.loaded.load(Ordering::SeqCst)
-        || s.owner.inflight() > 0
-        || s.model_test.lock().unwrap()["running"] == true
-    {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if restart_needed(s, cfg).is_empty() {
         return false;
     }
-    info!("applying changed settings: restarting");
-    let r = s.restart.clone();
+    if PENDING.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    info!("applying changed settings: restarting once running requests finish");
+    let (r, owner, test) = (s.restart.clone(), s.owner.clone(), s.model_test.clone());
     tokio::spawn(async move {
-        // Answer first.
+        // Answer first, then wait for whatever is running.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while (owner.inflight() > 0 || test.lock().unwrap()["running"] == true) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
         r.notify_one();
     });
     true

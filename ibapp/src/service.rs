@@ -51,6 +51,52 @@ impl Service {
     pub fn log(&self, lines: usize) -> String {
         strip_colors(&imp::log(self, lines))
     }
+
+    /// What the one-time setup steps did (setup.log, written by ibd and by this app).
+    /// Only setup, never the service's own log.
+    pub fn setup_log(&self, lines: usize) -> String {
+        match std::fs::read_to_string(self.home.join("setup.log")) {
+            Ok(t) if !t.trim().is_empty() => {
+                let v: Vec<&str> = t.lines().collect();
+                v[v.len().saturating_sub(lines)..].join("\n")
+            }
+            _ => "Setup hasn't been run on this machine yet.".into(),
+        }
+    }
+
+    /// True the first time it is asked on this machine, then never again. Used to open the
+    /// administrator prompt once on its own; after that the person has the button.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn first_setup_ask(&self) -> bool {
+        let marker = self.home.join("setup-asked");
+        if marker.exists() {
+            return false;
+        }
+        let _ = std::fs::create_dir_all(&self.home);
+        std::fs::write(marker, "").is_ok()
+    }
+
+    /// Add a line to setup.log (for things only the app sees, like a refused admin prompt).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn note_setup(&self, text: &str) {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        // Civil date from days since 1970 (UTC).
+        let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        let _ = std::fs::create_dir_all(&self.home);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.home.join("setup.log")) {
+            let _ = writeln!(f, "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z app: {text}", rem / 3600, rem / 60 % 60, rem % 60);
+        }
+    }
 }
 
 /// Drop terminal colour codes (ESC [ … m) from log text.
@@ -712,6 +758,7 @@ mod imp {
         let bin = ibd_binary().ok_or("couldn't find ibd.exe. Install it next to this app or on your PATH.")?;
         let report = std::env::temp_dir().join(format!("inferencebuddy-setup-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&report);
+        s.note_setup("asking for administrator rights to run ibd sandbox-setup");
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         let verb = wide("runas");
         let file = wide(&bin.to_string_lossy());
@@ -731,7 +778,9 @@ mod imp {
         };
         if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
             let _ = std::fs::remove_file(&report);
-            return Err(if unsafe { GetLastError() } == ERROR_CANCELLED {
+            let cancelled = unsafe { GetLastError() } == ERROR_CANCELLED;
+            s.note_setup(&if cancelled { "the administrator prompt was refused".to_string() } else { format!("couldn't start the setup: {e}") });
+            return Err(if cancelled {
                 "Setup wasn't allowed. Hosting needs this once: approve the administrator prompt."
                     .into()
             } else {
@@ -750,8 +799,10 @@ mod imp {
         let _ = std::fs::remove_file(&report);
         let text = text.trim();
         if wait != WAIT_OBJECT_0 {
+            s.note_setup("setup didn't finish within 2 minutes");
             return Err("setup didn't finish".into());
         }
+        s.note_setup(&format!("setup exited with code {code}"));
         if code == 0 {
             Ok(if text.is_empty() { "Hosting setup is done.".into() } else { text.to_string() })
         } else {
