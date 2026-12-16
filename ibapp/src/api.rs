@@ -94,7 +94,9 @@ impl Api {
 
     /// A streamed chat completion: calls `on_text` with each piece of text as it arrives.
     /// Returns (completion tokens, seconds from first to last token, time to first token).
-    pub fn chat(&self, model: &str, messages: Vec<Value>, mut on_text: impl FnMut(&str)) -> Result<(u64, f64, f64, String), String> {
+    /// Returns "stopped" as the error when `cancel` is set (the connection is dropped, which
+    /// stops the reply on the other side). The last item is the model that really answered.
+    pub fn chat(&self, model: &str, messages: Vec<Value>, cancel: &std::sync::atomic::AtomicBool, mut on_text: impl FnMut(&str)) -> Result<(u64, f64, f64, String, String), String> {
         use std::io::BufRead;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -131,9 +133,14 @@ impl Api {
                 (false, false) => format!("{name} · {device}"),
             }
         };
+        // The model that answered, which is what "auto" turned into.
+        let actual = r.headers().get("x-inferencebuddy-model").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let reader = std::io::BufReader::new(r.into_body().into_reader());
         let (mut first, mut last, mut count, mut usage) = (None, None, 0u64, None);
         for line in reader.lines() {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("stopped".into());
+            }
             let line = line.map_err(|e| e.to_string())?;
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
@@ -158,7 +165,7 @@ impl Api {
             (Some(f), Some(l)) => (l - f).as_secs_f64(),
             _ => 0.0,
         };
-        Ok((usage.unwrap_or(count), span, ttft, who))
+        Ok((usage.unwrap_or(count), span, ttft, who, actual))
     }
 }
 
@@ -171,7 +178,7 @@ mod tests {
         let api = super::Api::new(std::env::var("IB_TEST_HOME").unwrap().into());
         let t0 = std::time::Instant::now();
         let mut n = 0;
-        let r = api.chat("mock", vec![serde_json::json!({"role":"user","content":"hi"})], |p| {
+        let r = api.chat("mock", vec![serde_json::json!({"role":"user","content":"hi"})], &std::sync::atomic::AtomicBool::new(false), |p| {
             n += 1;
             if n < 4 {
                 eprintln!("{:?} {p}", t0.elapsed());
