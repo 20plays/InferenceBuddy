@@ -81,6 +81,8 @@ nix profile install github:20plays/InferenceBuddy       # installs `inferencebud
 nix profile install github:20plays/InferenceBuddy#ibd   # on a server: ibd only, no GUI libraries
 ```
 
+These install the programs from the release named in `flake.nix`, checked against its checksums, so there's nothing to compile. To build them from source instead, use `#source` (both programs) or `#ibd-source` (ibd only).
+
 The app finds ibd beside it and starts it as a systemd user service, as usual. Like a source build, it doesn't update itself. Update it with `nix profile upgrade`, then run `systemctl --user stop ibd` and open the app: it points the service at the new ibd and starts it.
 
 `nix develop` gives a shell with everything `cargo build --workspace` needs.
@@ -98,4 +100,5 @@ Install with `--server`, or build ibd as above. Then follow the [command line gu
 1. Bump `version` under `[workspace.package]` in `Cargo.toml` and commit.
 2. Run `git tag -a v0.2.0 -m "One line on what changed"` and `git push origin v0.2.0`.
 3. The [release workflow](../.github/workflows/release.yml) builds both programs for x86_64 and aarch64 on Ubuntu 22.04, so they run on older distributions. It signs `latest.json` with the `IBD_RELEASE_KEY` secret and publishes the release together with `install.sh`.
-4. The key's public half is `ibd/release-key.pub`. Keep the private key backed up: without it, installed copies can't be told about new releases.
+4. Update the `release` block in `flake.nix`: the new version, and the Linux lines of the release's `SHA256SUMS`. Until then, Nix keeps installing the previous release.
+5. The key's public half is `ibd/release-key.pub`. Keep the private key backed up: without it, installed copies can't be told about new releases.
