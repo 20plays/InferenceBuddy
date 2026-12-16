@@ -2,6 +2,10 @@
 
 The app is how you use InferenceBuddy on a desktop: everything ibd can do is in it. [Screenshots](screenshots.md).
 
+## First start
+
+The app asks what friends should call you and what this computer should be called (it suggests the computer's own name). Then you choose how to share it: **Model shop** (a ready-made setup that downloads and starts by itself), **set it up yourself** (a model file or your own script), or **only use friends' machines for now**. When you join your other machine instead, the name you typed is used for this computer.
+
 ## Pages
 
 - **Home**: whether your machine is sharing (pause and resume), friends' power draw, speed, energy today against your budget, who's using it now, and your pool of machines.
@@ -9,7 +13,7 @@ The app is how you use InferenceBuddy on a desktop: everything ibd can do is in 
 - **People**: invite a friend or paste a code you got; your groups and friends. Click a group or a person to open their page.
 - **Group page**: what the group served in total (tokens, energy and cost, replies), how many machines are sharing now, and every member with each of their machines: status, models, speed, time to first token, tokens served, GPU and memory. **Invite people** shows the group's code; you can also remove someone or leave.
 - **Person page** (a friend, or yourself): tokens and energy they served to friends and used on friends' machines, what they used on yours and you on theirs, how much of the last week they were available and how well they kept to their schedule, an hour-by-hour availability grid for the last 7 days with their expected free times outlined, and each machine's specs. For a friend you also set a nickname, a daily limit, or remove them.
-- **Your machines**: every machine of yours with its specs and status. **Set up** opens Model & schedule and Settings for that machine, **Add a machine** walks you through adding one, and you can remove one.
+- **Your machines**: every machine of yours with its specs and status. **Rename** (on your first machine) changes a machine's name, which friends see next to yours. **Set up** opens Model & schedule and Settings for that machine, **Add a machine** walks you through adding one, and you can remove one.
 - **Usage**: energy over the last week, who used how much on whose machine, and **Recent calls**: the last 500 requests with the model that answered, who and which machine served it (or that this machine did), tokens, speed and how it went. Only metadata is kept, never prompts or replies.
 - **Model & schedule**: set up the model this machine shares. Say how it starts:
   - **A model file**: pick a GGUF file, and llama.cpp's `llama-server` runs it.

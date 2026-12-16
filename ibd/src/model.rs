@@ -38,6 +38,49 @@ pub fn virtual_model(model: &str) -> Option<Virtual> {
         .map(|(_, v)| *v)
 }
 
+/// The prefix a person goes by in model names: "Sam K." becomes "sam-k".
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '.' || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Give each person a distinct prefix: `people` are (person key, display name); the first
+/// is reserved for yourself as "me". Two people with the same name get "-2", "-3" in a
+/// stable order (by key), so a prefix doesn't change when someone else joins.
+pub fn handles(me: &str, people: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = vec![("me".to_string(), me.to_string())];
+    let mut sorted: Vec<&(String, String)> = people.iter().filter(|(k, _)| k != me).collect();
+    sorted.sort();
+    sorted.dedup_by(|a, b| a.0 == b.0);
+    for (key, name) in sorted {
+        let base = match slug(name) {
+            b if b.is_empty() => "friend".to_string(),
+            b => b,
+        };
+        let h = std::iter::once(base.clone())
+            .chain((2..).map(|i| format!("{base}-{i}")))
+            .find(|h| !out.iter().any(|(o, _)| o == h))
+            .unwrap();
+        out.push((h, key.clone()));
+    }
+    out
+}
+
+/// "sam/qwen4-35b" with a known prefix: the person's key and the model name without it.
+/// A first part that isn't a known prefix (an id like "Qwen/Qwen3-35B") is left alone.
+pub fn split_handle(model: &str, handles: &[(String, String)]) -> Option<(String, String)> {
+    let (first, rest) = model.trim().split_once('/')?;
+    let (_, key) = handles.iter().find(|(h, _)| h.eq_ignore_ascii_case(first))?;
+    Some((key.clone(), rest.trim().to_string()))
+}
+
 /// What one request needs from a model.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Needs {
@@ -199,6 +242,23 @@ pub fn family(id: &str) -> String {
         .join("-")
 }
 
+/// The name that groups recipes and fine-tunes of one model: everything up to its size.
+/// "Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS" and "qwen4-35b-a3b-instruct-q4_k_m" are both
+/// "qwen4-35b-a3b". An id without a size is its plain family.
+pub fn group(id: &str) -> String {
+    let fam = family(id);
+    let parts: Vec<&str> = fam.split('-').collect();
+    let is_size = |p: &str| {
+        let t = p.strip_prefix('a').or_else(|| p.strip_prefix('e')).unwrap_or(p);
+        t.strip_suffix('b').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    };
+    match parts.iter().rposition(|p| is_size(p)) {
+        // The first part is the name: a size there ("7b-chat") isn't a group end.
+        Some(i) if i > 0 => parts[..=i].join("-"),
+        _ => fam,
+    }
+}
+
 fn is_quant(p: &str) -> bool {
     let p = p.trim();
     if p.is_empty() {
@@ -278,7 +338,8 @@ pub fn matches(card: &ModelCard, want: &str, sub: Substitution) -> Option<How> {
     if card.aliases.iter().any(|a| norm(a) == w) {
         return Some(How::Alias);
     }
-    if !card.family.is_empty() && card.family == family(want) {
+    // The same family, or the same group ("qwen4-35b-a3b" for any recipe of it).
+    if (!card.family.is_empty() && card.family == family(want)) || group(&card.id) == group(want) {
         return Some(match sub {
             Substitution::Off => return None,
             _ => How::Family,
@@ -411,6 +472,31 @@ pub fn route_of(info: &Info) -> Route {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handles_are_distinct_and_stable() {
+        let people = vec![
+            ("b".to_string(), "Sam K.".to_string()),
+            ("a".to_string(), "Sam K.".to_string()),
+            ("c".to_string(), "me".to_string()),
+        ];
+        let hs = super::handles("mine", &people);
+        let of = |k: &str| hs.iter().find(|(_, key)| key == k).unwrap().0.clone();
+        assert_eq!(of("mine"), "me");
+        assert_eq!(of("a"), "sam-k.");
+        assert_eq!(of("b"), "sam-k.-2");
+        assert_eq!(of("c"), "me-2");
+        assert_eq!(super::split_handle("Sam-K./qwen", &hs), Some(("a".into(), "qwen".into())));
+        assert_eq!(super::split_handle("Qwen/Qwen3-35B", &hs), None);
+    }
+
+    #[test]
+    fn recipes_of_one_model_share_a_group() {
+        assert_eq!(super::group("Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS"), "qwen4-35b-a3b");
+        assert_eq!(super::group("qwen4-35b-a3b-instruct-Q4_K_M"), "qwen4-35b-a3b");
+        assert_eq!(super::group("llama-3.1-8b-instruct"), "llama-3.1-8b");
+        assert_eq!(super::group("gemma"), "gemma");
+    }
+
     use super::*;
 
     #[test]

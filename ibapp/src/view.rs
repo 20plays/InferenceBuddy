@@ -586,6 +586,9 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
         let n = d["name"].as_str().unwrap_or("?");
         let id = d["id"].as_str().unwrap_or("");
         if id == me_id {
+            if w.get_w_machine().is_empty() {
+                w.set_w_machine(n.into());
+            }
             let txt = if !can_share { "Not shared".into() } else if state == 1 { "Sharing".into() } else if state == 2 { "Paused".into() } else { explain(status).trim_end_matches('.').to_string() };
             let can = behind_of(&my_version) && s.status["update"]["can_install"] == true && s.status["update"]["state"] == "idle";
             machines.insert(0, MachineRow { id: id.into(), name: n.into(), state: if state == 1 { 3 } else { 1 }, state_text: txt.into(), this_machine: true, specs: specs_line(&info["specs"]).into(), online: true, version: my_version.clone().into(), can_update: can });
@@ -825,6 +828,7 @@ fn show_person(w: &AppWindow, p: &Value, money: &Money) {
     w.set_pd_machines(model(machines));
     if first {
         w.set_pd_cap_kwh(p["cap_kwh"].as_f64().map_or(String::new(), |x| x.to_string()).into());
+        w.set_pd_cap_concurrent(p["cap_concurrent"].as_u64().map_or(String::new(), |x| x.to_string()).into());
         w.set_pd_cap_tokens(p["cap_tokens"].as_u64().map_or(String::new(), |x| x.to_string()).into());
     }
     w.set_pd_warning(if p["snoop"].as_array().is_some_and(|a| !a.is_empty()) {

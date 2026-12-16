@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -312,7 +312,7 @@ impl Runtime {
             .stdout(Stdio::null())
             .stderr(debug_stderr())
             .kill_on_drop(true);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(windows)]
         {
@@ -341,7 +341,7 @@ impl Runtime {
         }
         // No core dumps from the process that holds prompts. (PR_SET_DUMPABLE resets on
         // exec, but RLIMIT_CORE is inherited.) Windows uses the job object instead.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| {
                 nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)
@@ -451,9 +451,9 @@ impl Runtime {
     pub async fn stop(&mut self) {
         let Some(mut child) = self.child.take() else { return self.cleanup() };
         let Some(pid) = child.id() else { return self.cleanup() };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let pgid = Pid::from_raw(pid as i32);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let _ = killpg(pgid, Signal::SIGTERM);
         #[cfg(windows)]
         stop_tree(pid, false);
@@ -464,7 +464,7 @@ impl Runtime {
             Ok(_) => info!(runtime = %self.key, "runtime stopped"),
             Err(_) => {
                 warn!(runtime = %self.key, "runtime ignored the stop request, killing");
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 let _ = killpg(pgid, Signal::SIGKILL);
                 #[cfg(windows)]
                 stop_tree(pid, true);
@@ -472,7 +472,7 @@ impl Runtime {
             }
         }
         // Children that left the group or outlived the leader.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let _ = killpg(pgid, Signal::SIGKILL);
         #[cfg(windows)]
         stop_tree(pid, true);
@@ -540,6 +540,18 @@ fn process_running(name: &str) -> bool {
     dir.flatten().any(|e| {
         std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == name)
     })
+}
+
+/// Is a process with this name running? (`pgrep -x` matches the executable name.)
+#[cfg(target_os = "macos")]
+fn process_running(name: &str) -> bool {
+    crate::platform_mac::process_running(name)
+}
+
+/// macOS has no per-GPU memory counter an unprivileged program can read.
+#[cfg(target_os = "macos")]
+fn vram_free_mib() -> Option<u64> {
+    None
 }
 
 /// Is a process with this name (with or without `.exe`) running?

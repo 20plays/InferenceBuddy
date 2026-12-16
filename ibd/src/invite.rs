@@ -254,7 +254,8 @@ impl JoinHandler {
                 let me = self.friends.me();
                 let mut devices = me.devices.clone();
                 if !me.has(&peer) {
-                    let name = req.device_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "new machine".into());
+                    let name = req.device_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(crate::identity::hostname);
+                    let name = crate::identity::unique_device_name(&devices, name.trim());
                     devices.push(Device { id: peer.to_string(), name });
                 }
                 let r = Roster::sign(&key, me.version + 1, devices);

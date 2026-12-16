@@ -260,6 +260,239 @@ WantedBy=graphical-session.target\n",
     }
 }
 
+/// macOS: a launchd LaunchAgent (`~/Library/LaunchAgents`) is the "start at login" switch.
+/// Without one the app starts a detached `ibd run` itself, like Linux without systemd.
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+
+    const LABEL: &str = "app.inferencebuddy.ibd";
+    /// A plist this app wrote carries this comment (one without it was written by hand).
+    const MARK: &str = "<!-- Written by the InferenceBuddy app. -->";
+
+    fn run(cmd: &mut Command) -> Result<String, String> {
+        let out = cmd.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() {
+            Ok(text)
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() { text } else { err })
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "kill"]
+        fn libc_kill(pid: i32, sig: i32) -> i32;
+        #[link_name = "getuid"]
+        fn libc_getuid() -> u32;
+    }
+
+    fn domain() -> String {
+        // SAFETY: getuid never fails.
+        format!("gui/{}", unsafe { libc_getuid() })
+    }
+
+    fn launchctl(args: &[&str]) -> Result<String, String> {
+        run(Command::new("/bin/launchctl").args(args))
+    }
+
+    /// The ibd program: next to this app, then on PATH, then ~/.cargo/bin.
+    pub fn ibd_binary() -> Option<PathBuf> {
+        let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ibd")));
+        let on_path = std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).map(|d| d.join("ibd")).find(|f| f.is_file()));
+        let cargo = dirs::home_dir().map(|h| h.join(".cargo/bin/ibd"));
+        [beside, on_path, cargo].into_iter().flatten().find(|p| p.is_file())
+    }
+
+    fn plist_path() -> Option<PathBuf> {
+        dirs::home_dir().map(|h| h.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+    }
+
+    fn xml(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    }
+
+    fn plist_text(bin: &std::path::Path, home: &std::path::Path) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+{MARK}
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{}</string><string>run</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>NO_COLOR</key><string>1</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#,
+            xml(&bin.display().to_string()),
+            log = xml(&home.join("ibd.log").display().to_string()),
+        )
+    }
+
+    /// Is the agent's plist ours (so the app may rewrite it)?
+    fn ours(path: &std::path::Path) -> bool {
+        std::fs::read_to_string(path).is_ok_and(|t| t.contains(MARK))
+    }
+
+    /// The default data folder is the one the agent runs; another one is started by hand.
+    fn agent_usable(s: &Service) -> bool {
+        s.default_home
+    }
+
+    fn loaded() -> bool {
+        launchctl(&["print", &format!("{}/{LABEL}", domain())]).is_ok()
+    }
+
+    fn write_plist(s: &Service, bin: &std::path::Path) -> Result<PathBuf, String> {
+        let path = plist_path().ok_or("no home folder")?;
+        if path.exists() && !ours(&path) {
+            return Ok(path);
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&s.home).map_err(|e| e.to_string())?;
+        let text = plist_text(bin, &s.home);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        }
+        Ok(path)
+    }
+
+    fn pid_file(s: &Service) -> PathBuf {
+        s.home.join("ibd.pid")
+    }
+
+    fn own_pid(s: &Service) -> Option<i32> {
+        let pid: i32 = std::fs::read_to_string(pid_file(s)).ok()?.trim().parse().ok()?;
+        let name = run(Command::new("/bin/ps").args(["-p", &pid.to_string(), "-o", "comm="])).ok()?;
+        name.contains("ibd").then_some(pid)
+    }
+
+    fn spawn_detached(s: &Service, bin: &std::path::Path) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        std::fs::create_dir_all(&s.home).map_err(|e| e.to_string())?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(s.home.join("ibd.log"))
+            .map_err(|e| e.to_string())?;
+        let child = Command::new(bin)
+            .arg("--home")
+            .arg(&s.home)
+            .arg("run")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("couldn't start ibd: {e}"))?;
+        std::fs::write(pid_file(s), child.id().to_string()).map_err(|e| e.to_string())
+    }
+
+    pub fn start(s: &Service) -> Result<(), String> {
+        let bin = ibd_binary().ok_or("couldn't find the ibd program. Install it next to this app or on your PATH.")?;
+        if agent_usable(s) && plist_path().is_some_and(|p| p.exists()) {
+            if loaded() {
+                return launchctl(&["kickstart", &format!("{}/{LABEL}", domain())]).map(|_| ());
+            }
+            let path = write_plist(s, &bin)?;
+            return launchctl(&["bootstrap", &domain(), &path.display().to_string()]).map(|_| ());
+        }
+        if own_pid(s).is_some() {
+            return Ok(());
+        }
+        spawn_detached(s, &bin)
+    }
+
+    pub fn stop(s: &Service) -> Result<(), String> {
+        if agent_usable(s) && loaded() {
+            // Unloads the job (the plist stays, so it still starts at the next login).
+            return launchctl(&["bootout", &format!("{}/{LABEL}", domain())]).map(|_| ());
+        }
+        if let Some(pid) = own_pid(s) {
+            // SAFETY: plain kill(2) on a pid we started.
+            unsafe { libc_kill(pid, 15) };
+        }
+        let _ = std::fs::remove_file(pid_file(s));
+        Ok(())
+    }
+
+    pub fn restart(s: &Service) -> Result<(), String> {
+        stop(s)?;
+        for _ in 0..120 {
+            if own_pid(s).is_none() && !loaded() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        start(s)
+    }
+
+    pub fn autostart(s: &Service) -> Option<bool> {
+        if !agent_usable(s) {
+            return None;
+        }
+        Some(plist_path().is_some_and(|p| p.exists()))
+    }
+
+    pub fn set_autostart(s: &Service, on: bool) -> Result<(), String> {
+        if !agent_usable(s) {
+            return Err("starting at login is only for the default data folder".into());
+        }
+        let path = plist_path().ok_or("no home folder")?;
+        if on {
+            let bin = ibd_binary().ok_or("couldn't find the ibd program")?;
+            write_plist(s, &bin)?;
+        } else if ours(&path) {
+            // Leaves a running ibd alone; it just won't come back at the next login.
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn setup_hosting(_s: &Service) -> Result<String, String> {
+        Ok("Nothing to set up: there is no model sandbox on macOS yet.".into())
+    }
+
+    pub fn how(s: &Service) -> &'static str {
+        if agent_usable(s) && plist_path().is_some_and(|p| p.exists()) {
+            "as a background service (launchd)"
+        } else {
+            "by this app, in the background"
+        }
+    }
+
+    pub fn log(s: &Service, lines: usize) -> String {
+        let text = std::fs::read_to_string(s.home.join("ibd.log")).unwrap_or_default();
+        let v: Vec<&str> = text.lines().collect();
+        v[v.len().saturating_sub(lines)..].join("\n")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn plist_is_well_formed_and_ours() {
+            let t = plist_text(std::path::Path::new("/Applications/Inference & Buddy/ibd"), std::path::Path::new("/Users/a/Library/Application Support/inferencebuddy"));
+            assert!(t.contains(MARK));
+            assert!(t.contains("/Applications/Inference &amp; Buddy/ibd"));
+            assert!(t.contains("<string>run</string>"));
+            assert_eq!(t.matches("<dict>").count(), t.matches("</dict>").count());
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;

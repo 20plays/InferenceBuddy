@@ -2,6 +2,12 @@ mod fs_private;
 mod admin;
 #[cfg(windows)]
 mod platform_win;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod platform_mac;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod sandbox_mac;
 mod calls;
 mod capacity;
 mod client;
@@ -160,7 +166,7 @@ async fn async_main() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if !matches!(cli.cmd, Cmd::Run { .. }) {
         // Behave like a normal CLI when piped into head and friends.
         // SAFETY: setting a signal disposition to the default is always sound.
@@ -576,7 +582,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
 /// Wait for the OS's "stop" signals: SIGTERM on Linux; Ctrl-C / Ctrl-Break / close /
 /// shutdown on Windows. Ctrl-C is also handled on Linux.
 async fn shutdown_signal() -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate())?;

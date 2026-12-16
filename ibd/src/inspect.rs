@@ -52,7 +52,7 @@ pub fn strata_cache_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let base = dirs::cache_dir()?;
     Some(base.join("rusting_strata"))
 }
@@ -66,6 +66,8 @@ pub fn is_strata(engine: &str) -> bool {
 fn skip_dir(d: &Path, home: &Path) -> bool {
     #[cfg(target_os = "linux")]
     const SYSTEM: &[&str] = &["/usr", "/etc", "/opt", "/sys", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev"];
+    #[cfg(target_os = "macos")]
+    const SYSTEM: &[&str] = &["/System", "/usr", "/bin", "/sbin", "/Library", "/Applications", "/private", "/dev", "/etc"];
     #[cfg(windows)]
     const SYSTEM: &[&str] = &[
         r"C:\Windows",

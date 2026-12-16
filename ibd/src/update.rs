@@ -63,7 +63,9 @@ struct Receipt {
 pub fn target() -> String {
     #[cfg(windows)]
     let os = "windows";
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let os = "macos";
+    #[cfg(not(any(windows, target_os = "macos")))]
     let os = "linux";
     format!("{}-{os}", std::env::consts::ARCH)
 }
@@ -76,6 +78,7 @@ fn is_ibd(name: &str) -> bool {
 /// Windows updates move the running program aside as `<name>.previous`, because a running
 /// `.exe` can be renamed but not overwritten. Delete ibd's own old copy once the new one is
 /// running; the app keeps its `.previous` as the "restart to finish updating" signal.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn clean_previous() {
     #[cfg(windows)]
     if let Ok(exe) = crate::sandbox::own_exe()

@@ -93,6 +93,14 @@ pub fn ptrace_scope() -> u8 {
         .unwrap_or(0)
 }
 
+/// macOS has no Yama. Whether another program of the owner can read the model's memory
+/// (task_for_pid) hasn't been verified on a real Mac, so this reports 0: the check fails
+/// and the machine doesn't share, rather than claim a protection nobody has measured.
+#[cfg(target_os = "macos")]
+pub fn ptrace_scope() -> u8 {
+    0
+}
+
 /// Windows has no Yama. The equivalent is the per-process DACL set by the sandbox, so this
 /// reports 0 and `Posture::model_dacl` carries the result.
 #[cfg(windows)]
@@ -106,6 +114,13 @@ pub fn disk_swap() -> bool {
     std::fs::read_to_string("/proc/swaps")
         .map(|s| s.lines().skip(1).any(|l| !l.starts_with("/dev/zram")))
         .unwrap_or(false)
+}
+
+/// macOS always swaps (to an encrypted volume) and offers no way to turn that off for one
+/// process, so `no_swap` fails closed here.
+#[cfg(target_os = "macos")]
+pub fn disk_swap() -> bool {
+    true
 }
 
 /// Windows: conservative until the pagefile/hibernation check is wired in. A stock machine
@@ -142,6 +157,13 @@ pub fn traced_in_group(pgid: i32) -> Vec<(i32, i32)> {
         }
     }
     found
+}
+
+/// macOS: no way to list tracers without a debugger entitlement, so none are reported.
+/// `ptrace_restricted` fails closed on macOS anyway.
+#[cfg(target_os = "macos")]
+pub fn traced_in_group(_pgid: i32) -> Vec<(i32, i32)> {
+    Vec::new()
 }
 
 /// Windows: (model pid, debugger/handle holder pid) for the model process.

@@ -313,7 +313,92 @@ mod windows {
     }
 }
 
+/// macOS: a Seatbelt profile (see `sandbox_mac.rs`), applied by the same `__sandbox-exec`
+/// helper the other platforms use. macOS still can't promise the model stays out of swap or
+/// that another program of this user can't read its memory, so `no_swap` and
+/// `ptrace_restricted` keep failing and a Mac doesn't share until those are decided.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// Entry point of `ibd __sandbox-exec SPEC -- CMD...`. Runs before any async runtime.
+    pub fn exec_main() -> Result<()> {
+        let args: Vec<OsString> = std::env::args_os().collect();
+        let spec: Spec = serde_json::from_str(args.get(2).and_then(|a| a.to_str()).context("missing spec")?)?;
+        if args.get(3).is_none_or(|a| a != "--") || args.len() < 5 {
+            anyhow::bail!("usage: ibd {EXEC_ARG} SPEC -- COMMAND...");
+        }
+        nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)?;
+        match crate::sandbox_mac::apply(&spec) {
+            Ok(()) => std::fs::write(&spec.status_file, "full")?,
+            Err(e) => {
+                // The reason reaches the owner in the "runtime exited" message.
+                let _ = std::fs::write(&spec.status_file, format!("{e:#}"));
+                return Err(e);
+            }
+        }
+        let err = std::process::Command::new(&args[4]).args(&args[5..]).exec();
+        Err(err).with_context(|| format!("exec {:?}", args[4]))
+    }
+
+    /// The program and arguments that start `start` inside the sandbox: ibd itself, as the helper.
+    pub fn wrap(start: &[String], spec: &Spec, _no_swap: bool) -> Result<(PathBuf, Vec<OsString>)> {
+        let mut args: Vec<OsString> = vec![EXEC_ARG.into(), serde_json::to_string(spec)?.into(), "--".into()];
+        args.extend(start.iter().map(OsString::from));
+        Ok((own_exe()?, args))
+    }
+
+    /// A private folder in this user's temp folder (`$TMPDIR`, mode 0700, on disk and not in
+    /// RAM: macOS has no tmpfs). Deleted at unload.
+    pub fn private_dir(tag: &str) -> Result<PathBuf> {
+        let base = std::env::temp_dir().join("inferencebuddy");
+        crate::fs_private::create_dir_all(&base)?;
+        let dir = base.join(format!("{tag}-{}", random_hex(6)));
+        std::fs::create_dir(&dir)?;
+        crate::fs_private::set_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// macOS swaps whatever it likes and gives a process no way to opt out.
+    pub fn swap_off_for(_pid: u32) -> bool {
+        false
+    }
+
+    #[allow(dead_code)] // main.rs only re-runs itself inside a scope on Linux.
+    pub fn swap_scope_works() -> bool {
+        false
+    }
+
+    pub fn swap_hint() -> &'static str {
+        " (macOS always swaps, to an encrypted volume, and a program can't turn that off)"
+    }
+
+    pub fn own_exe() -> Result<PathBuf> {
+        std::env::current_exe().context("finding ibd's own binary")
+    }
+
+    pub fn restart_in_place() -> Result<()> {
+        let err = std::process::Command::new(own_exe()?).args(std::env::args_os().skip(1)).exec();
+        anyhow::bail!("could not restart: {err}");
+    }
+
+    /// No core dumps, and the debugger can't attach to ibd (PT_DENY_ATTACH).
+    pub fn disable_dumps() {
+        if let Err(e) = nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0) {
+            tracing::warn!("could not disable core dumps: {e}");
+        }
+        // SAFETY: PT_DENY_ATTACH takes no pointer and only affects this process.
+        let r = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+        if r != 0 {
+            tracing::warn!("could not stop debuggers attaching to ibd");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::*;
+#[cfg(target_os = "macos")]
+pub use macos::*;
 #[cfg(windows)]
 pub use windows::*;

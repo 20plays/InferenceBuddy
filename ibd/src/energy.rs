@@ -122,6 +122,11 @@ pub fn gpu_watts() -> Option<f64> {
     {
         crate::platform_win::gpu_watts()
     }
+    // macOS: powermetrics is the only source and needs root.
+    #[cfg(target_os = "macos")]
+    {
+        None
+    }
 }
 
 /// Average of a few samples before the model loads: (GPU watts, CPU watts).
