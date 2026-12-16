@@ -56,6 +56,14 @@ curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/in
 
 Open **InferenceBuddy** from your app menu, and it walks you through the rest. It runs on x86_64 and ARM64 Linux, needs no root, and updates itself. Running a headless server? Add `-s -- --server` ([details](docs/install.md#on-a-headless-server)). Prefer building it yourself? [From source →](docs/install.md#building-from-source)
 
+Using Nix? The repo is a flake ([details](docs/install.md#with-nix)):
+
+```bash
+nix run github:20plays/InferenceBuddy                   # opens the app
+nix profile install github:20plays/InferenceBuddy       # installs `inferencebuddy` and `ibd`
+nix profile install github:20plays/InferenceBuddy#ibd   # on a server: ibd only, no GUI libraries
+```
+
 ## Docs
 
 - [Installing](docs/install.md)
