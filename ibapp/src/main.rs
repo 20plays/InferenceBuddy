@@ -282,7 +282,7 @@ fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecMod
     w.set_gpu_max(s["gpu_busy_max"].as_u64().map_or(String::new(), |g| g.to_string()).into());
     w.set_light_gpu(s["light_gpu_max"].as_u64().unwrap_or(25).to_string().into());
     w.set_light_cpu(s["light_cpu_max"].as_u64().unwrap_or(50).to_string().into());
-    w.set_light_load_s(s["light_load_s"].as_u64().unwrap_or(30).to_string().into());
+    w.set_light_load_s(s["light_load_s"].as_u64().unwrap_or(60).to_string().into());
     w.set_light_unload_s(s["light_unload_s"].as_u64().unwrap_or(5).to_string().into());
     sched.set_vec(windows_from_json(&s["schedule"]));
     hours.set_vec(windows_from_json(&s["hours"]));
@@ -345,7 +345,7 @@ fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &Mode
     s["gpu_busy_max"] = json!(field("GPU busy", w.get_gpu_max())?.map(|g| g.min(100.0).round() as u64));
     s["light_gpu_max"] = json!(field("Light GPU", w.get_light_gpu())?.unwrap_or(25.0).clamp(1.0, 100.0).round() as u64);
     s["light_cpu_max"] = json!(field("Light CPU", w.get_light_cpu())?.unwrap_or(50.0).clamp(1.0, 100.0).round() as u64);
-    s["light_load_s"] = json!(field("Load after", w.get_light_load_s())?.unwrap_or(30.0).max(5.0).round() as u64);
+    s["light_load_s"] = json!(field("Load after", w.get_light_load_s())?.unwrap_or(60.0).max(60.0).round() as u64);
     s["light_unload_s"] = json!(field("Unload after", w.get_light_unload_s())?.unwrap_or(5.0).max(1.0).round() as u64);
     s["schedule"] = windows_to_json(sched);
     s["hours"] = windows_to_json(hours);

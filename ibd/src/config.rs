@@ -283,7 +283,7 @@ impl Default for OwnerConfig {
             gpu_busy_max: Some(30),
             light_gpu_max: 25,
             light_cpu_max: 50,
-            light_load_s: 30,
+            light_load_s: 60,
             light_unload_s: 5,
             schedule: Vec::new(),
             max_concurrent: None,
@@ -474,7 +474,7 @@ idle_after_s = 300     # desktop idle this long -> load the model (mode = "idle"
 session_max_s = 600    # one request may run at most this long
 # light_gpu_max = 25     # mode = "light": load while other programs use at most this much GPU (%)
 # light_cpu_max = 50     #   ... and CPU (%), for light_load_s seconds
-# light_load_s = 30
+# light_load_s = 60     # at least 60
 # light_unload_s = 5     # unload when they use over twice that (or memory runs short) this long
 gpu_busy_max = 30      # don't load the model while the GPU is busier than this (%)
 

@@ -494,7 +494,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
             let rules = light::Rules {
                 gpu_max: cfg.owner.light_gpu_max,
                 cpu_max: cfg.owner.light_cpu_max,
-                load_after: Duration::from_secs(cfg.owner.light_load_s),
+                load_after: Duration::from_secs(cfg.owner.light_load_s.max(60)),
                 unload_after: Duration::from_secs(cfg.owner.light_unload_s),
                 need_ram_mib: rt.profile.ram_needed_mib,
                 need_vram_mib: rt.profile.vram_needed_mib,
