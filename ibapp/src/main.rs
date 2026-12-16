@@ -7,7 +7,15 @@ mod editor;
 mod service;
 mod view;
 
-use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+        Arc, mpsc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -17,14 +25,104 @@ slint::include_modules!();
 use api::Api;
 use view::model;
 
-/// A chat message. Replies are shown as markdown; what you typed and errors stay plain.
+/// A chat message. Replies are shown as markdown (with tables drawn as grids); what you
+/// typed and errors stay plain.
 fn chat_msg(role: i32, text: &str, meta: &str) -> ChatMsg {
-    let rich = if role == 1 {
-        slint::StyledText::from_markdown(&markdown_for_slint(text)).unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
+    let md = |t: &str| slint::StyledText::from_markdown(t).unwrap_or_else(|_| slint::StyledText::from_plain_text(t));
+    let blocks: Vec<Block> = if role == 1 {
+        split_tables(text)
+            .into_iter()
+            .map(|part| match part {
+                Part::Text(t) => Block { rich: md(&markdown_for_slint(&t)), table: false, rows: model(Vec::new()) },
+                Part::Table(rows) => Block {
+                    rich: slint::StyledText::default(),
+                    table: true,
+                    rows: model(
+                        rows.iter()
+                            .enumerate()
+                            .map(|(i, r)| model(r.iter().map(|c| md(&if i == 0 && !c.is_empty() { format!("**{}**", c.replace("**", "")) } else { c.clone() })).collect()))
+                            .collect(),
+                    ),
+                },
+            })
+            .collect()
     } else {
-        slint::StyledText::from_plain_text(text)
+        Vec::new()
     };
-    ChatMsg { role, text: text.into(), meta: meta.into(), rich }
+    ChatMsg { role, text: text.into(), meta: meta.into(), blocks: model(blocks) }
+}
+
+enum Part {
+    Text(String),
+    /// Rows of cells; the first row is the header.
+    Table(Vec<Vec<String>>),
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').filter(|_| !t.ends_with("\\|")).unwrap_or(t);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cur.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cur).trim().to_string()),
+            _ => cur.push(c),
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn is_table_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('-') && t.contains('|') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && table_cells(t).iter().all(|c| c.len() >= 1 && c.trim_matches(':').chars().all(|x| x == '-') && c.contains('-'))
+}
+
+/// Cut a reply into plain markdown and GitHub-style tables (a header row, a `---|---` rule
+/// and body rows). Slint's markdown can't draw tables, so those become grids. Code blocks
+/// are left alone.
+fn split_tables(src: &str) -> Vec<Part> {
+    let lines: Vec<&str> = src.lines().collect();
+    let (mut parts, mut text) = (Vec::new(), Vec::<&str>::new());
+    let (mut i, mut fenced) = (0, false);
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        if !fenced && lines[i].contains('|') && i + 1 < lines.len() && is_table_rule(lines[i + 1]) {
+            let head = table_cells(lines[i]);
+            if head.len() == table_cells(lines[i + 1]).len() {
+                if !text.is_empty() {
+                    parts.push(Part::Text(text.join("\n")));
+                    text.clear();
+                }
+                let n = head.len();
+                let mut rows = vec![head];
+                i += 2;
+                while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                    let mut r = table_cells(lines[i]);
+                    r.resize(n, String::new());
+                    rows.push(r);
+                    i += 1;
+                }
+                parts.push(Part::Table(rows));
+                continue;
+            }
+        }
+        text.push(lines[i]);
+        i += 1;
+    }
+    if !text.is_empty() {
+        parts.push(Part::Text(text.join("\n")));
+    }
+    parts
 }
 
 /// Slint's markdown has no headings, quotes, rules or code blocks: show those in the
@@ -571,6 +669,26 @@ fn main() -> Result<(), slint::PlatformError> {
     // Chat: streamed in a thread; the conversation lives only in this window's memory.
     {
         let (w, chat, base_api) = (ui.as_weak(), chat.clone(), Api::new(home.clone()));
+        let stop: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        {
+            let (w, stop) = (w.clone(), stop.clone());
+            ui.on_chat_stop(move || {
+                let Some(ui) = w.upgrade() else { return };
+                if let Some(c) = stop.borrow_mut().take() {
+                    c.store(true, Ordering::SeqCst);
+                }
+                // Keep what has arrived so far, and say it was cut short.
+                CHAT.with(|vm| {
+                    let n = vm.row_count();
+                    if let Some(last) = vm.row_data(n.wrapping_sub(1)).filter(|l| l.role == 1) {
+                        let m = if last.text == "…" { chat_msg(2, "Stopped before any reply came.", "") } else { chat_msg(1, last.text.as_str(), "Stopped") };
+                        vm.set_row_data(n - 1, m);
+                    }
+                });
+                ui.set_chat_busy(false);
+                ui.set_chat_tick(ui.get_chat_tick() + 1);
+            });
+        }
         ui.on_chat_send(move || {
             let Some(ui) = w.upgrade() else { return };
             let text = ui.get_chat_input().trim().to_string();
@@ -592,9 +710,17 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut api = base_api.clone();
             api.refresh();
             let model_name = m.to_string();
+            let cancel = Arc::new(AtomicBool::new(false));
+            *stop.borrow_mut() = Some(cancel.clone());
             std::thread::spawn(move || {
-                let push = |w: &slint::Weak<AppWindow>, role: i32, text: String, meta: String, done: bool| {
+                let flag = cancel.clone();
+                let push = move |w: &slint::Weak<AppWindow>, role: i32, text: String, meta: String, done: bool| {
+                    let flag = flag.clone();
                     let _ = w.upgrade_in_event_loop(move |ui| {
+                        // Stopped by the user: the window already shows what it had.
+                        if flag.load(Ordering::SeqCst) {
+                            return;
+                        }
                         let msg = chat_msg(role, &text, &meta);
                         CHAT.with(|vm| {
                             let n = vm.row_count();
@@ -610,7 +736,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 };
                 let mut acc = String::new();
                 let mut last = std::time::Instant::now();
-                let r = api.chat(&model_name, history, |piece| {
+                let r = api.chat(&model_name, history, &cancel, |piece| {
                     acc.push_str(piece);
                     if last.elapsed() > Duration::from_millis(50) {
                         last = std::time::Instant::now();
@@ -618,10 +744,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 });
                 match r {
-                    Ok((toks, span, ttft, who)) => {
+                    Err(e) if e == "stopped" => {}
+                    Ok((toks, span, ttft, who, actual)) => {
+                        // "auto" and the like: say which model really answered.
+                        let shown = if actual.is_empty() { model_name.clone() } else if actual == model_name { actual } else { format!("{actual} (asked for {model_name})") };
                         let speed = if span > 0.0 && toks > 1 { format!(" · {:.0} tok/s", (toks - 1) as f64 / span) } else { String::new() };
                         let served = if who.is_empty() { String::new() } else { format!(" · served by {who}") };
-                        push(&w, 1, acc, format!("{model_name} · first token {ttft:.2} s{speed}{served}"), true);
+                        push(&w, 1, acc, format!("{shown} · first token {ttft:.2} s{speed}{served}"), true);
                     }
                     Err(e) => {
                         let (text, meta) = if acc.is_empty() { (capitalize(&e), String::new()) } else { (acc, format!("Stopped: {e}")) };
@@ -1693,6 +1822,11 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                     ui.set_chat_input(text.into());
                     ui.invoke_chat_send();
                 }
+                if *p == 1
+                    && let Ok(text) = std::env::var("IBAPP_SNAPSHOT_REPLY")
+                {
+                    CHAT.with(|vm| vm.push(chat_msg(1, &text, "qwen4-35b-a3b · first token 0.40 s · 80 tok/s · served by Sam · Desktop")));
+                }
                 if *p == 1 {
                     snapshot_type(&ui);
                 }
@@ -1702,4 +1836,26 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_cut_out_of_a_reply() {
+        let src = "Here you go:\n\n| Name | Size |\n|:--|--:|\n| a | 1 |\n| b \\| c | 2 |\n\nDone.";
+        let parts = split_tables(src);
+        assert_eq!(parts.len(), 3);
+        let Part::Table(rows) = &parts[1] else { panic!("not a table") };
+        assert_eq!(rows, &vec![vec!["Name", "Size"], vec!["a", "1"], vec!["b | c", "2"]]);
+        assert!(matches!(&parts[0], Part::Text(t) if t.starts_with("Here")));
+        assert!(matches!(&parts[2], Part::Text(t) if t.trim() == "Done."));
+        // Not a table: a pipe in prose, and a table inside a code block.
+        assert_eq!(split_tables("a | b\nc").len(), 1);
+        assert_eq!(split_tables("```\n| a | b |\n|---|---|\n| 1 | 2 |\n```").len(), 1);
+        // A table with no outer pipes, and short rows padded.
+        let Part::Table(rows) = &split_tables("a | b\n--|--\n1 |")[0] else { panic!() };
+        assert_eq!(rows[1], vec!["1", ""]);
+    }
 }

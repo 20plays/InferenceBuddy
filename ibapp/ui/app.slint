@@ -26,7 +26,8 @@ export struct CallRow { time: string, kind: string, model: string, who: string, 
 export struct WinRow { days: int, from: string, to: string }
 export struct ShopRow { id: string, name: string, summary: string, author: string, needs: string, tested: string, notes: string, fits: bool, why-not: string, installed: bool, active: bool }
 export struct ProfileRow { key: string, name: string, kind: string, summary: string, active: bool }
-export struct ChatMsg { role: int, text: string, meta: string, rich: styled-text }
+export struct Block { rich: styled-text, table: bool, rows: [[styled-text]] }
+export struct ChatMsg { role: int, text: string, meta: string, blocks: [Block] }
 
 // One entry in the sidebar.
 component NavItem inherits Rectangle {
@@ -564,6 +565,7 @@ export component AppWindow inherits Window {
     in-out property <string> w-machine;
     callback chat-send();
     callback chat-new();
+    callback chat-stop();
     // Bumped by the app when the chat changes: scroll to the bottom.
     in property <int> chat-tick;
 
@@ -917,7 +919,28 @@ export component AppWindow inherits Window {
                                     padding-left: m.role == 1 ? 0px : 14px;
                                     padding-right: m.role == 1 ? 0px : 14px;
                                     spacing: 6px;
-                                    if m.role == 1: StyledText { text: m.rich; default-color: Theme.text; default-font-size: Theme.t-md; }
+                                    if m.role == 1: VerticalLayout {
+                                        spacing: 8px;
+                                        for b in m.blocks: VerticalLayout {
+                                            if !b.table: StyledText { text: b.rich; default-color: Theme.text; default-font-size: Theme.t-md; }
+                                            if b.table: Rectangle {
+                                                border-width: 1px; border-color: Theme.border; border-radius: Theme.r-md;
+                                                clip: true;
+                                                VerticalLayout {
+                                                    for row[ri] in b.rows: Rectangle {
+                                                        background: ri == 0 ? Theme.sunken : transparent;
+                                                        VerticalLayout {
+                                                            if ri > 0: Rectangle { height: 1px; background: Theme.border; }
+                                                            HorizontalLayout {
+                                                                padding: 8px; padding-left: 10px; padding-right: 10px; spacing: 14px;
+                                                                for cell in row: StyledText { text: cell; default-color: Theme.text; default-font-size: Theme.t-sm; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if m.role != 1: Text { text: m.text; color: Theme.text; font-size: Theme.t-md; wrap: word-wrap; }
                                     if m.meta != "": Faint { text: m.meta; }
                                 }
@@ -933,7 +956,8 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: end;
                         horizontal-stretch: 0; width: 104px;
-                        Button { kind: 1; has-icon: true; icon: @image-url("assets/icons/send.svg"); text: chat-busy ? "Writing…" : "Send"; enabled: !chat-busy && chat-input != "" && chat-models.length > 0; clicked => { chat-send(); } }
+                        if chat-busy: Button { kind: 3; has-icon: true; icon: @image-url("assets/icons/x.svg"); text: "Stop"; clicked => { chat-stop(); } }
+                        if !chat-busy: Button { kind: 1; has-icon: true; icon: @image-url("assets/icons/send.svg"); text: "Send"; enabled: chat-input != "" && chat-models.length > 0; clicked => { chat-send(); } }
                     }
                 }
             }
