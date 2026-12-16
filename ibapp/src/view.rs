@@ -715,7 +715,8 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     };
     let all_calls: Vec<&Value> = fake.iter().chain(s.usage["calls"].as_array().into_iter().flatten()).collect();
     let mine_n = all_calls.iter().filter(|c| c["direction"] != "served").count();
-    w.set_calls_counts(format!("{mine_n} yours · {} friends'", all_calls.len() - mine_n).into());
+    w.set_calls_n_mine(mine_n as i32);
+    w.set_calls_n_friends((all_calls.len() - mine_n) as i32);
     w.set_calls(model(all_calls.into_iter().map(call_row).collect()));
     let days: Vec<Value> = s.usage["days"].as_array().cloned().unwrap_or_default();
     let maxd = days.iter().map(|d| d["wh"].as_f64().unwrap_or(0.0)).fold(0.0, f64::max).max(1e-9);

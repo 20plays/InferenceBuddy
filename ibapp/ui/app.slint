@@ -307,7 +307,8 @@ export component AppWindow inherits Window {
     in property <string> shop-title;
     in-out property <string> shop-open;
     in-out property <int> calls-filter: 0;
-    in property <string> calls-counts;
+    in property <int> calls-n-mine;
+    in property <int> calls-n-friends;
     property <bool> shop-busy: shop-state == "downloading" || shop-state == "checking" || shop-state == "verifying" || shop-state == "finishing";
     in property <float> shop-frac;
     in property <string> shop-text;
@@ -1719,10 +1720,9 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
-                            Button { text: "All"; kind: calls-filter == 0 ? 1 : 2; small: true; clicked => { calls-filter = 0; } }
-                            Button { text: "Mine"; kind: calls-filter == 1 ? 1 : 2; small: true; clicked => { calls-filter = 1; } }
-                            Button { text: "Friends'"; kind: calls-filter == 2 ? 1 : 2; small: true; clicked => { calls-filter = 2; } }
-                            Faint { text: calls-counts; vertical-alignment: center; }
+                            Button { text: "All (" + (calls-n-mine + calls-n-friends) + ")"; kind: calls-filter == 0 ? 1 : 2; small: true; clicked => { calls-filter = 0; } }
+                            Button { text: "Mine (" + calls-n-mine + ")"; kind: calls-filter == 1 ? 1 : 2; small: true; clicked => { calls-filter = 1; } }
+                            Button { text: "Friends' (" + calls-n-friends + ")"; kind: calls-filter == 2 ? 1 : 2; small: true; clicked => { calls-filter = 2; } }
                         }
                         if calls.length == 0: Faint { text: "No calls yet."; }
                         CallsTable { rows: calls; filter: calls-filter; }
