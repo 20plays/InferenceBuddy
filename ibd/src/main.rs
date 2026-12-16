@@ -21,6 +21,7 @@ mod usage;
 mod identity;
 mod idle;
 mod inspect;
+mod light;
 mod invite;
 mod model;
 mod owner;
@@ -487,11 +488,25 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         *shared.mode.lock().unwrap() = cfg.owner.mode;
         *shared.unload_after.lock().unwrap() = Duration::from_secs(cfg.owner.unload_after_s);
         // Servers (always, on_demand) don't watch a desktop: always "idle", no Wayland.
-        let (idle_rx, tx) = idle::spawn(if force_idle || cfg.owner.mode != config::ShareMode::Idle {
-            idle::IdleSource::Forced
+        let light = cfg.owner.mode == config::ShareMode::Light;
+        let (idle_rx, tx) = if light && !force_idle {
+            // Light mode: "idle" means the rest of the machine is lightly used.
+            let rules = light::Rules {
+                gpu_max: cfg.owner.light_gpu_max,
+                cpu_max: cfg.owner.light_cpu_max,
+                load_after: Duration::from_secs(cfg.owner.light_load_s),
+                unload_after: Duration::from_secs(cfg.owner.light_unload_s),
+                need_ram_mib: rt.profile.ram_needed_mib,
+                need_vram_mib: rt.profile.vram_needed_mib,
+            };
+            (light::spawn(shared.clone(), rules), None)
         } else {
-            idle::IdleSource::Native(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
-        })?;
+            idle::spawn(if force_idle || cfg.owner.mode != config::ShareMode::Idle {
+                idle::IdleSource::Forced
+            } else {
+                idle::IdleSource::Native(Duration::from_secs(cfg.owner.idle_after_s), cfg.owner.idle_mode)
+            })?
+        };
         idle_test_tx = tx;
         let idle_rx = idle::either(idle_rx, share_now.subscribe());
         let models_file = home.join(format!("models-{}.json", rt.key));
@@ -500,9 +515,15 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         } else if let Some(m) = std::fs::read(&models_file).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()) {
             *shared.models.lock().unwrap() = m;
         }
-        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, models_file, keep_serving: Duration::from_secs(cfg.owner.keep_serving_s),
-            finish_running: Duration::from_secs(cfg.owner.finish_running_s),
-            gpu_busy_max: if force_idle { None } else { cfg.owner.gpu_busy_max },
+        // Light mode hands the machine back at once: the heavy program is already running.
+        let (keep_serving, finish_running) = if light {
+            (Duration::ZERO, Duration::from_secs(cfg.owner.finish_running_s.min(3)))
+        } else {
+            (Duration::from_secs(cfg.owner.keep_serving_s), Duration::from_secs(cfg.owner.finish_running_s))
+        };
+        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, models_file, keep_serving, finish_running,
+            // Light mode measures the GPU itself, without the model's own use.
+            gpu_busy_max: if force_idle || light { None } else { cfg.owner.gpu_busy_max },
             owner_max: cfg.owner.max_concurrent,
         };
         controller_task = Some(tokio::spawn(ctl.run(idle_rx, shutdown.clone())));

@@ -550,7 +550,7 @@ fn process_running(name: &str) -> bool {
 
 /// macOS has no per-GPU memory counter an unprivileged program can read.
 #[cfg(target_os = "macos")]
-fn vram_free_mib() -> Option<u64> {
+pub(crate) fn vram_free_mib() -> Option<u64> {
     None
 }
 
@@ -589,7 +589,7 @@ fn process_running(name: &str) -> bool {
 
 /// Free VRAM on the card with the most free memory, if readable.
 #[cfg(target_os = "linux")]
-fn vram_free_mib() -> Option<u64> {
+pub(crate) fn vram_free_mib() -> Option<u64> {
     let mut best = None;
     for e in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
         let dev = e.path().join("device");
@@ -604,7 +604,7 @@ fn vram_free_mib() -> Option<u64> {
 
 /// Free VRAM via DXGI (implemented with the Windows hardware backend).
 #[cfg(windows)]
-fn vram_free_mib() -> Option<u64> {
+pub(crate) fn vram_free_mib() -> Option<u64> {
     crate::platform_win::vram_free_mib()
 }
 

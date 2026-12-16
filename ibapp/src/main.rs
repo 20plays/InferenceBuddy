@@ -209,7 +209,7 @@ thread_local! {
 }
 
 const DAYS: [&str; 3] = ["daily", "weekdays", "weekends"];
-const MODES: [&str; 3] = ["idle", "always", "on_demand"];
+const MODES: [&str; 4] = ["idle", "light", "always", "on_demand"];
 /// The routing preferences, in the order Settings shows them (RoutePrefer).
 const PREFERS: [&str; 6] = ["own", "loaded", "balanced", "speed", "cheap", "even"];
 
@@ -280,6 +280,10 @@ fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecMod
     w.set_finish_s(s["finish_running_s"].as_u64().unwrap_or(10).to_string().into());
     w.set_session_min(mins("session_max_s", 600.0).into());
     w.set_gpu_max(s["gpu_busy_max"].as_u64().map_or(String::new(), |g| g.to_string()).into());
+    w.set_light_gpu(s["light_gpu_max"].as_u64().unwrap_or(25).to_string().into());
+    w.set_light_cpu(s["light_cpu_max"].as_u64().unwrap_or(50).to_string().into());
+    w.set_light_load_s(s["light_load_s"].as_u64().unwrap_or(30).to_string().into());
+    w.set_light_unload_s(s["light_unload_s"].as_u64().unwrap_or(5).to_string().into());
     sched.set_vec(windows_from_json(&s["schedule"]));
     hours.set_vec(windows_from_json(&s["hours"]));
     w.set_s_name(s["name"].as_str().unwrap_or("").into());
@@ -331,7 +335,7 @@ fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &Mode
     };
     let secs = |name: &str, v: SharedString, default: f64| -> Result<u64, String> { Ok((field(name, v)?.unwrap_or(default) * 60.0).round() as u64) };
     s["enabled"] = json!(w.get_share_enabled());
-    s["mode"] = json!(MODES[w.get_mode_index().clamp(0, 2) as usize]);
+    s["mode"] = json!(MODES[w.get_mode_index().clamp(0, 3) as usize]);
     s["unload_after_s"] = json!(secs("Unload after", w.get_unload_min(), 10.0)?.max(60));
     s["idle_after_s"] = json!(secs("Away after", w.get_idle_min(), 5.0)?.max(30));
     s["idle_mode"] = json!(if w.get_strict_idle() { "strict" } else { "input" });
@@ -339,6 +343,10 @@ fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &Mode
     s["finish_running_s"] = json!(field("Finish running requests", w.get_finish_s())?.unwrap_or(10.0).round() as u64);
     s["session_max_s"] = json!(secs("Longest request", w.get_session_min(), 10.0)?.max(30));
     s["gpu_busy_max"] = json!(field("GPU busy", w.get_gpu_max())?.map(|g| g.min(100.0).round() as u64));
+    s["light_gpu_max"] = json!(field("Light GPU", w.get_light_gpu())?.unwrap_or(25.0).clamp(1.0, 100.0).round() as u64);
+    s["light_cpu_max"] = json!(field("Light CPU", w.get_light_cpu())?.unwrap_or(50.0).clamp(1.0, 100.0).round() as u64);
+    s["light_load_s"] = json!(field("Load after", w.get_light_load_s())?.unwrap_or(30.0).max(5.0).round() as u64);
+    s["light_unload_s"] = json!(field("Unload after", w.get_light_unload_s())?.unwrap_or(5.0).max(1.0).round() as u64);
     s["schedule"] = windows_to_json(sched);
     s["hours"] = windows_to_json(hours);
     s["name"] = json!(w.get_s_name().trim());
