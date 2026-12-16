@@ -75,6 +75,8 @@ class H(BaseHTTPRequestHandler):
             self.wfile.flush()
             if i < words - 1:
                 time.sleep(DELAY)
+        stop = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+        self.wfile.write(f"data: {json.dumps(stop)}\n\n".encode())
         if (req.get("stream_options") or {}).get("include_usage"):
             usage = {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": words}}
             self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())

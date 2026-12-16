@@ -58,6 +58,11 @@ impl Api {
         }
     }
 
+    /// ibd's local address as `host:port` (what a program's base URL is built from).
+    pub fn host(&self) -> String {
+        self.base.trim_start_matches("http://").to_string()
+    }
+
     /// The address may change when ibd writes its first config.
     pub fn refresh(&mut self) {
         self.base = format!("http://{}", address(&self.home));
