@@ -200,6 +200,7 @@ enum Cmd {
     Stop,
     Retry,
     RefreshLog,
+    RefreshSetupLog,
     FinishWelcome(String, String, String),
     RenameMachine(String, String),
     /// Stop ibd, then close the app (from the tray menu).
@@ -593,6 +594,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_stop_ibd, | | Cmd::Stop);
     on!(on_retry_start, | | Cmd::Retry);
     on!(on_refresh_log, | | Cmd::RefreshLog);
+    on!(on_refresh_setup_log, | | Cmd::RefreshSetupLog);
     on!(on_finish_welcome, |n, m, mode| Cmd::FinishWelcome(n.into(), m.into(), mode.into()));
     on!(on_rename_machine, |id, n| Cmd::RenameMachine(id.into(), n.into()));
     {
@@ -1631,6 +1633,10 @@ impl Worker {
             Cmd::Retry => {
                 self.started_at = None;
                 self.ui(|w| w.set_conn(0));
+            }
+            Cmd::RefreshSetupLog => {
+                let l = self.svc.setup_log(200);
+                self.ui(move |w| w.set_setup_log_text(l.into()));
             }
             Cmd::RefreshLog => {
                 let l = self.svc.log(120);

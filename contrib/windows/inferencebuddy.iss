@@ -47,6 +47,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Start InferenceBuddy when I log in, so friends can reach this machine"; GroupDescription: "Startup:"
+Name: "hosting"; Description: "Let this PC share models with friends (one-time administrator step)"; GroupDescription: "Sharing:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
@@ -62,6 +63,8 @@ Name: "{autodesktop}\InferenceBuddy"; Filename: "{app}\inferencebuddy.exe"; Task
 [Run]
 ; Hidden logon task (no console window, no admin). The app knows how to make it.
 Filename: "{app}\inferencebuddy.exe"; Parameters: "--autostart on"; Flags: runhidden; Tasks: autostart
+; The one-time elevated sandbox setup (shows a UAC prompt). What it did is in setup.log.
+Filename: "{app}\ibd.exe"; Parameters: "sandbox-setup"; Verb: "runas"; Flags: shellexec runhidden waituntilterminated; StatusMsg: "Setting up model sharing..."; Tasks: hosting
 Filename: "{app}\inferencebuddy.exe"; Description: "Open InferenceBuddy"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

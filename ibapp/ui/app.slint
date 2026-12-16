@@ -507,6 +507,8 @@ export component AppWindow inherits Window {
     in property <string> service-how;
     in property <string> log-text;
     in-out property <bool> show-log;
+    in property <string> setup-log-text;
+    in-out property <bool> show-setup-log;
 
     // ---- chat
     in property <[string]> chat-models;
@@ -570,6 +572,7 @@ export component AppWindow inherits Window {
     callback stop-ibd();
     callback retry-start();
     callback refresh-log();
+    callback refresh-setup-log();
     callback finish-welcome(string, string, string);
     callback rename-machine(string, string);
     in-out property <string> renaming;
@@ -2159,6 +2162,21 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 if show-log: Rectangle { height: 12px; }
+                                if target-name == "": Divider { }
+                                if target-name == "": FormRow {
+                                    label: "Setup log";
+                                    help: "Only the one-time setup steps, such as the administrator step for hosting. Handy when a setup fails.";
+                                    Button { text: show-setup-log ? "Hide" : "Show"; small: true; clicked => { show-setup-log = !show-setup-log; refresh-setup-log(); } }
+                                }
+                                if show-setup-log: Rectangle {
+                                    height: 160px;
+                                    border-radius: Theme.r-md;
+                                    background: Theme.sunken;
+                                    ScrollView {
+                                        Text { x: 12px; y: 10px; width: parent.width - 24px; text: setup-log-text; color: Theme.text-2; font-family: "monospace"; font-size: Theme.t-xs; wrap: word-wrap; }
+                                    }
+                                }
+                                if show-setup-log: Rectangle { height: 12px; }
                             }
                         }
                     }
