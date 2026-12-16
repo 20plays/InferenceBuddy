@@ -76,6 +76,7 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/join", axum::routing::post(join))
         .route("/ib/device/remove", axum::routing::post(device_remove))
         .route("/ib/device/link", axum::routing::post(device_link))
+        .route("/ib/device/rename", axum::routing::post(device_rename))
         .route("/ib/invite", axum::routing::post(invite))
         .route("/ib/friend/remove", axum::routing::post(friend_remove))
         .route("/ib/friend/nickname", axum::routing::post(friend_nickname))
@@ -1038,6 +1039,46 @@ async fn join(State(s): State<ClientState>, Json(b): Json<JoinBody>) -> Response
             }
             Json(serde_json::json!({"message": msg})).into_response()
         }
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RenameBody {
+    /// The machine's id; empty means this machine.
+    #[serde(default)]
+    id: String,
+    name: String,
+}
+
+/// POST /ib/device/rename {id, name}: name one of our machines (first machine only: it signs
+/// the list). Names stay distinct among our machines.
+async fn device_rename(State(s): State<ClientState>, Json(b): Json<RenameBody>) -> Response {
+    let r = (|| -> Result<String> {
+        let key = crate::identity::person_key(&s.home).ok_or_else(|| anyhow!("rename machines on your first machine"))?;
+        let name = b.name.trim();
+        if name.is_empty() || name.chars().count() > 40 || name.chars().any(|c| c.is_control()) {
+            bail!("a machine name is 1 to 40 characters");
+        }
+        let me = s.friends.me();
+        let id = if b.id.is_empty() { s.endpoint.id().to_string() } else { b.id.clone() };
+        let Some(i) = me.devices.iter().position(|d| d.id == id) else { bail!("no such machine") };
+        if me.devices[i].name == name {
+            return Ok(format!("it is already called {name}"));
+        }
+        let others: Vec<_> = me.devices.iter().filter(|d| d.id != id).cloned().collect();
+        if others.iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
+            bail!("another of your machines is already called {name}");
+        }
+        let mut devices = me.devices.clone();
+        devices[i].name = name.to_string();
+        let r = crate::identity::Roster::sign(&key, me.version + 1, devices);
+        crate::identity::save_roster(&s.home, &r)?;
+        s.friends.set_me(r);
+        Ok(format!("renamed to {name}"))
+    })();
+    match r {
+        Ok(msg) => Json(serde_json::json!({"message": msg})).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }
