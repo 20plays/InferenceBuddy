@@ -27,7 +27,7 @@ export struct WinRow { days: int, from: string, to: string }
 export struct ShopRow { id: string, name: string, summary: string, author: string, needs: string, tested: string, notes: string, fits: bool, why-not: string, installed: bool, active: bool }
 export struct ProfileRow { key: string, name: string, kind: string, summary: string, active: bool }
 export struct Block { rich: styled-text, table: bool, rows: [[styled-text]] }
-export struct ChatMsg { role: int, text: string, meta: string, blocks: [Block] }
+export struct ChatMsg { role: int, text: string, meta: string, blocks: [Block], image: image, has-image: bool, img-url: string }
 
 // One entry in the sidebar.
 component NavItem inherits Rectangle {
@@ -578,6 +578,23 @@ export component AppWindow inherits Window {
     callback chat-send();
     callback chat-new();
     callback chat-stop();
+    // A picture to send with the next message (a file, or what's on the clipboard).
+    in property <image> chat-attach;
+    in property <bool> chat-has-attach;
+    callback chat-attach-pick();
+    callback chat-attach-paste();
+    callback chat-attach-clear();
+    // The offer to set up a real coding agent (OpenCode), and its steps.
+    in-out property <bool> harness-open;
+    in property <bool> harness-installed;
+    in-out property <string> harness-dir;
+    in property <[string]> harness-models;
+    in-out property <int> harness-model: 0;
+    callback harness-opened();
+    callback harness-pick-folder();
+    callback harness-install();
+    callback harness-launch();
+    callback harness-close();
     // Bumped by the app when the chat changes: scroll to the bottom.
     in property <int> chat-tick;
 
@@ -896,11 +913,12 @@ export component AppWindow inherits Window {
                     PageTitle { text: "Chat"; vertical-alignment: center; }
                     Rectangle { }
                     if chat-models.length > 0: Select { width: 240px; options: chat-models; current <=> chat-model; }
+                    Button { text: "Coding agent"; has-icon: true; icon: @image-url("assets/icons/terminal.svg"); clicked => { harness-open = true; harness-opened(); } }
                     Button { text: "New chat"; has-icon: true; icon: @image-url("assets/icons/square-pen.svg"); clicked => { chat-new(); } }
                 }
                 HorizontalLayout {
                     padding-left: 32px; padding-right: 32px; padding-bottom: 12px;
-                    Faint { text: "For testing your pool only. It's not a coding agent or harness: it has no tools or files, and it keeps nothing."; wrap: word-wrap; }
+                    Faint { text: "A quick chat with your pool. Nothing is saved, and it can't read or change your files. For coding or work on files, use a coding agent."; wrap: word-wrap; }
                 }
                 Divider { }
                 Rectangle {
@@ -918,7 +936,8 @@ export component AppWindow inherits Window {
                             padding-top: 80px;
                             spacing: 6px;
                             Text { text: chat-models.length == 0 ? "No model is available right now" : "Ask your pool anything"; color: Theme.text; font-size: Theme.t-lg; font-weight: 600; horizontal-alignment: center; }
-                            Muted { text: chat-models.length == 0 ? "When a friend's machine (or one of yours) is sharing, its models appear here." : "A quick way to try your pool. Your message goes to a friend's machine, privately, and nothing is saved. This is a test window, not an agent: for real work, point your own tools at the address at the bottom of the sidebar."; horizontal-alignment: center; }
+                            Muted { text: chat-models.length == 0 ? "When a friend's machine (or one of yours) is sharing, its models appear here." : "Questions, pictures, quick answers. Your message goes to a machine in your pool, privately, and nothing is saved. To work on code or files, set up a coding agent."; horizontal-alignment: center; }
+                            HorizontalLayout { alignment: center; padding-top: 10px; if chat-models.length > 0: Button { text: "Set up a coding agent"; has-icon: true; icon: @image-url("assets/icons/terminal.svg"); clicked => { harness-open = true; harness-opened(); } } }
                         }
                         for m in chat-msgs: HorizontalLayout {
                             alignment: m.role == 0 ? end : start;
@@ -953,23 +972,32 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    if m.role != 1: Text { text: m.text; color: Theme.text; font-size: Theme.t-md; wrap: word-wrap; }
+                                    if m.has-image: Image { source: m.image; image-fit: contain; max-width: 260px; max-height: 220px; }
+                                    if m.role != 1 && m.text != "": Text { text: m.text; color: Theme.text; font-size: Theme.t-md; wrap: word-wrap; }
                                     if m.meta != "": Faint { text: m.meta; }
                                 }
                             }
                         }
                     }
                 }
+                if chat-has-attach: HorizontalLayout {
+                    padding-left: 24px; padding-right: 24px; padding-top: 10px; spacing: 10px;
+                    Rectangle { width: 56px; height: 56px; border-radius: Theme.r-md; clip: true; background: Theme.sunken; Image { source: chat-attach; image-fit: cover; width: 100%; height: 100%; } }
+                    VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Remove"; small: true; kind: 2; clicked => { chat-attach-clear(); } } }
+                    Rectangle { }
+                }
                 HorizontalLayout {
                     padding: 24px;
                     padding-top: 12px;
                     spacing: 10px;
+                    VerticalLayout { alignment: end; horizontal-stretch: 0; Button { has-icon: true; icon: @image-url("assets/icons/image.svg"); kind: 2; clicked => { chat-attach-pick(); } } }
+                    VerticalLayout { alignment: end; horizontal-stretch: 0; Button { text: "Paste picture"; kind: 2; clicked => { chat-attach-paste(); } } }
                     TextArea { horizontal-stretch: 1; text <=> chat-input; placeholder: "Message your pool  (Enter sends, Shift+Enter for a new line)"; submit => { chat-send(); } }
                     VerticalLayout {
                         alignment: end;
                         horizontal-stretch: 0; width: 104px;
                         if chat-busy: Button { kind: 3; has-icon: true; icon: @image-url("assets/icons/x.svg"); text: "Stop"; clicked => { chat-stop(); } }
-                        if !chat-busy: Button { kind: 1; has-icon: true; icon: @image-url("assets/icons/send.svg"); text: "Send"; enabled: chat-input != "" && chat-models.length > 0; clicked => { chat-send(); } }
+                        if !chat-busy: Button { kind: 1; has-icon: true; icon: @image-url("assets/icons/send.svg"); text: "Send"; enabled: (chat-input != "" || chat-has-attach) && chat-models.length > 0; clicked => { chat-send(); } }
                     }
                 }
             }
@@ -2162,6 +2190,56 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // ---- the offer of a coding agent
+    if harness-open: Rectangle {
+        x: 0; y: 0; width: parent.width; height: parent.height;
+        background: #00000066;
+        TouchArea { }
+        Rectangle {
+            width: min(520px, parent.width - 48px);
+            height: modal-col.preferred-height;
+            border-radius: Theme.r-lg;
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            drop-shadow-offset-y: 8px;
+            Timer { interval: 2s; running: harness-open && !harness-installed; triggered => { harness-opened(); } }
+            modal-col := VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                alignment: start;
+                SectionTitle { text: "Want a real coding agent?"; }
+                Muted { text: "Chat is a quick chat: it has no tools and can't touch your files. OpenCode is an open-source coding agent that reads, edits and runs things in a folder you choose. We'll set it up to use your pool; nothing to configure."; wrap: word-wrap; }
+                if !harness-installed: Notice { tone: 1; text: "OpenCode isn't installed yet. Press Install: it runs OpenCode's own installer in a terminal window, and this page notices when it's done."; }
+                if harness-installed: VerticalLayout {
+                    spacing: 10px;
+                    Label { text: "Work in this folder"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1; height: Theme.control-h; border-radius: Theme.r-sm; background: Theme.sunken;
+                            Text { x: 10px; width: parent.width - 20px; text: harness-dir == "" ? "No folder chosen" : harness-dir; color: harness-dir == "" ? Theme.text-3 : Theme.text; overflow: elide; vertical-alignment: center; }
+                        }
+                        Button { text: "Choose…"; clicked => { harness-pick-folder(); } }
+                    }
+                    Label { text: "Model"; }
+                    if harness-models.length > 0: Select { options: harness-models; current <=> harness-model; }
+                    Faint { text: "me/ means your own machines only. Anything else may be answered by a friend's machine, which then sees what the agent reads."; wrap: word-wrap; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    padding-top: 6px;
+                    Button { text: "Not now"; kind: 2; clicked => { harness-close(); } }
+                    if !harness-installed: Button { text: "Install OpenCode"; kind: 1; clicked => { harness-install(); } }
+                    if harness-installed: Button { text: "Open OpenCode"; kind: 1; enabled: harness-dir != "" && harness-models.length > 0; clicked => { harness-launch(); } }
                 }
             }
         }
