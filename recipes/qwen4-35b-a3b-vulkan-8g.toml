@@ -2,7 +2,7 @@
 # See recipes/README.md for what each field means and how to add yours.
 
 id = "qwen4-35b-a3b-vulkan-8g"
-name = "Qwen4 35B-A3B, vision, 128K context (8 GB GPU)"
+name = "Qwen4 35B-A3B uncensored, vision, 128K context (8 GB GPU)"
 summary = "A large mixture-of-experts model (uncensored fine-tune, IQ3_XXS) that runs on one 8 GB GPU with 32 GB of RAM via hybrid Vulkan and CPU offloading. About 44-57 tokens per second."
 author = "turndabassupblowdaspeaker"
 model = "Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS"

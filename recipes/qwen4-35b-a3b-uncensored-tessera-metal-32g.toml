@@ -1,0 +1,421 @@
+# A recipe: everything needed to serve one model on one kind of machine.
+# See recipes/README.md for what each field means and how to add yours.
+#
+# This follows Kindling's own Mac mini recipes (github.com/kindlingai/recipes,
+# qwen4-35b-a3b/mac-mini-m4 and mac-mini-m4-pro), which Kindling measured on a 24 GB M4
+# Mac mini. Here the routed experts are 3-bit (k3) instead of 2.75-bit, and the context
+# is 256K, because a 32 GB Mac has the room. This is the uncensored twin of
+# qwen4-35b-a3b-tessera-metal-32g: the same settings, with kethcode's abliterated build of
+# the model (base checkpoint OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) in place of the stock one.
+
+id = "qwen4-35b-a3b-uncensored-tessera-metal-32g"
+name = "Qwen4 35B-A3B uncensored, vision, 256K context (32 GB Apple silicon)"
+summary = "A large mixture-of-experts model (abliterated, EXLR8 3-bit) that runs on the GPU of a 32 GB Apple silicon Mac such as the M4 Mac mini, with Tessera's Metal backend and a DFlash2 draft model. Kindling measured 33 to 87 tokens per second on a 24 GB M4 Mac mini with the stock version of this model."
+author = "20plays"
+model = "Qwen4-35B-A3B-OBLITERATED"
+
+notes = [
+  "Speed depends on the text: on a 24 GB M4 Mac mini Kindling measured about 33 tokens per second on prose, 66 on code and 87 on structured output (JSON, counting), because the draft model guesses code and structure better. This 3-bit version has not been measured on a Mac yet.",
+  "Handles two requests at a time; more wait in line. The 256K context is shared between them.",
+  "This is the uncensored version of the other Mac recipe. Its author built it by changing the model's weights so it stops refusing; the speed measurements above are for the stock model.",
+  "The weights are 20.5 GB and the n-gram table another 20.5 GB (the other Mac recipe's table is 10.6 GB). The table is read from the SSD as needed, so keep the folder on the Mac's internal drive, not an external one, and expect more reading from disk on a 32 GB Mac than with the other recipe.",
+  "Not tried yet: the model's author tested it with tesserax 0.6.4 on an NVIDIA card, and this recipe runs it with 0.7.7 on a Mac. The draft model was made for the stock model, so it may guess slightly worse here.",
+  "tesserax has no API-key setting that ibd can pass it, so it relies on listening on 127.0.0.1 only.",
+  "More speed: Kindling's 24 GB recipe also sets the activations to bf16 (about 4 to 7 percent faster). That setting is a recipe-file field with no command-line form I could confirm, so it's left out.",
+]
+
+[needs]
+os = "macos"
+vram_gib = 20      # Metal lets one program use about two thirds of a 32 GB Mac or more
+ram_gib = 32
+disk_gib = 44
+
+[[tested]]
+gpu = "Apple M4 GPU (10-core)"
+cpu = "Apple M4"
+ram_gib = 32
+note = "Not measured yet. Sized from Kindling's numbers: 3-bit weights, 256K FP8 KV, DFlash2 come to about 22 GB, under the ~26.8 GB Metal allows on a 32 GB Mac."
+
+# One program, no archive. Kindling certified its Mac recipes on v0.7.7.
+[engine]
+name = "tesserax"
+version = "0.7.7"
+url = "https://github.com/kindlingai/tessera/releases/download/v0.7.7/tesserax-darwin-arm64"
+sha256 = "701c03bc2bfbc5577c6c71223a3f398dc0c49474dba754a4a5964b6dd47bfff6"
+
+# Downloaded into the recipe's folder, pinned to exact revisions. Hugging Face reports each
+# file's SHA-256, which the download is checked against. First the model
+# (kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE: an abliterated Qwen4 35B-A3B with
+# 3-bit experts and the n-gram table stored in FP8, 20.5 GB): the experts, dense/vision/MTP
+# weights and tokenizer. Then the same DFlash2 draft model as the other Mac recipe, into draft/.
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/LICENSE"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/chat_template.jinja"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/config.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/dense/exlr8-dense.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/dense/exlr8-extra-vision.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/dense/exlr8-mtp.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/dense/exlr8-vocab.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/encoding_qwen4.py"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-000.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-000.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-001.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-001.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-002.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-002.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-003.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-003.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-004.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-004.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-005.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-005.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-006.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-006.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-007.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-007.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-008.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-008.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-009.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-009.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-010.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-010.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-011.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-011.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-012.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-012.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-013.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-013.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-014.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-014.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-015.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-015.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-016.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-016.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-017.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-017.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-018.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-018.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-019.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-019.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-020.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-020.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-021.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-021.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-022.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-022.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-023.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-023.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-024.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-024.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-025.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-025.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-026.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-026.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-027.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-027.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-028.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-028.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-029.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-029.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-030.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-030.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-031.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-031.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-032.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-032.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-033.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-033.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-034.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-034.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-035.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-035.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-036.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-036.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-037.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-037.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-038.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-038.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-039.index.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/experts/exlr8-layer-039.k3.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/generation_config.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/manifests/exlr8-manifest-k3.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/ple-fp8-00001-of-00005.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/ple-fp8-00002-of-00005.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/ple-fp8-00003-of-00005.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/ple-fp8-00004-of-00005.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/ple-fp8-00005-of-00005.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/preprocessor_config.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/processing_qwen4.py"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/processor_config.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tiktoken.model"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenization_qwen4.py"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenizer-compat/chat_template.jinja"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenizer-compat/merges.txt"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenizer-compat/tokenizer.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenizer-compat/tokenizer_config.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenizer-compat/vocab.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenizer.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/tokenizer_config.json"
+
+[[files]]
+url = "https://huggingface.co/kethcode/Qwen4-35B-A3B-OBLITERATED-EXLR8-K3-FP8-PLE/resolve/a76d7e00ede266067388f389e184041f5176451f/video_preprocessor_config.json"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/LICENSE"
+to = "draft/LICENSE"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/config.json"
+to = "draft/config.json"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/dense/exlr8-dense-000.safetensors"
+to = "draft/dense/exlr8-dense-000.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/dense/exlr8-dense-001.safetensors"
+to = "draft/dense/exlr8-dense-001.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/dense/exlr8-dense-002.safetensors"
+to = "draft/dense/exlr8-dense-002.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/dense/exlr8-dense-003.safetensors"
+to = "draft/dense/exlr8-dense-003.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/dense/exlr8-dense-004.safetensors"
+to = "draft/dense/exlr8-dense-004.safetensors"
+
+[[files]]
+url = "https://huggingface.co/kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4/resolve/ec4c13c2345b646b92a2dcff0f6715f6da517fb8/dense/exlr8-vocab.safetensors"
+to = "draft/dense/exlr8-vocab.safetensors"
+
+[run]
+args = [
+  "--model", "{dir}", "serve",
+  "--manifest", "k3",
+  "--draft", "{dir}/draft",
+  "--spec-adaptive",
+  "--served-model-name", "Qwen4-35B-A3B-OBLITERATED",
+  "--kv-dtype", "fp8",
+  "--max-model-len", "262144", "--kv-cache-tokens", "262144",
+  "--slots", "2", "--max-batch-rows", "1024",
+  "--reuse-prefix", "--guided",
+  "--sampling-defaults", "model",
+  "--host", "127.0.0.1", "--port", "{port}",
+]
+ready_timeout_s = 600
