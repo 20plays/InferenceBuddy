@@ -1056,6 +1056,7 @@ fn main() -> Result<(), slint::PlatformError> {
             tray::Action::Open => {
                 let _ = w.upgrade_in_event_loop(|ui| {
                     let _ = ui.show();
+                    ui.window().set_minimized(false);
                 });
             }
             tray::Action::Quit => {

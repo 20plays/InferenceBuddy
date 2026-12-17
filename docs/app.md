@@ -36,7 +36,7 @@ At the bottom of the sidebar is the **address for other AI apps**: point any Ope
 
 ## The tray icon
 
-On Linux desktops with a system tray (KDE, or GNOME with the AppIndicator extension) the app puts a dot there: green when a model is loaded, amber when sharing is paused, red when something needs attention, a ring when no model is loaded or ibd isn't running. Hover for details. Closing the window then only hides it; click the dot to bring it back. **Quit (keeps sharing)** closes the app and leaves ibd running; **Stop sharing and quit** also stops ibd. Without a tray, closing the window closes the app, as before. Windows and macOS don't have the tray icon yet.
+The app puts its logo in the system tray (Linux with KDE, or GNOME with the AppIndicator extension; the Windows notification area; the macOS menu bar), with a colored banner under it: green when a model is loaded, amber when sharing is paused, red when something needs attention, grey when no model is loaded or ibd isn't running. Hover for details. Closing the window then only hides it. Click the icon to bring it back (on Windows; right-click for the menu), or use the menu: **Open InferenceBuddy**. **Quit (keeps sharing)** closes the app and leaves ibd running; **Stop sharing and quit** also stops ibd. Without a tray, closing the window closes the app, as before.
 
 ## Friends
 
