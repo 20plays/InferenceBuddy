@@ -39,8 +39,12 @@ Open decisions for the owner:
 ## Still to do
 
 - Narrow the sandbox's Mach and IOKit rules, and the two posture checks above.
-- Packaging: a `.app` bundle, ad-hoc signing at least; notarization needs an Apple developer
-  account. The installer script and `release.yml` have no macOS branch.
+- Packaging: `release.yml` builds `ibd-aarch64-macos` and `inferencebuddy-aarch64-macos` (ad-hoc
+  signed) and `scripts/install.sh` installs them and makes `~/Applications/InferenceBuddy.app`, a
+  small launcher around the program (so updates don't touch the bundle). The release workflow's Mac job
+  and the bundle have not run on a real Mac; notarization needs an Apple developer account and isn't
+  done, so the programs are installed by `curl` (which doesn't set the quarantine flag) rather than
+  downloaded in a browser.
 - Recipes: `qwen4-35b-a3b-tessera-metal-32g` serves Qwen4 on a 32 GB Mac with Tessera's Metal build. It has
   not been run on a Mac yet; `fits()` uses the Metal share of memory as the GPU size.
 - Power readings: `powermetrics` needs root, so energy figures count nothing on a Mac.

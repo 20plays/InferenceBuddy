@@ -4,7 +4,7 @@
 #   scripts/make-manifest.sh VERSION BASE_URL DIST_DIR KEY_PEM [NOTES] > latest.json
 #
 # DIST_DIR holds the release's programs named <program>-<arch>-linux or
-# <program>-<arch>-windows.exe (e.g. ibd-x86_64-linux, inferencebuddy-aarch64-linux,
+# <program>-<arch>-windows.exe or <program>-<arch>-macos (e.g. ibd-x86_64-linux, inferencebuddy-aarch64-linux,
 # ibd-x86_64-windows.exe); BASE_URL is where they'll be downloaded from. KEY_PEM is the
 # ed25519 release key (openssl genpkey -algorithm ed25519); its public half is
 # ibd/release-key.pub. Needs openssl and python3.
@@ -21,7 +21,7 @@ for name in sorted(os.listdir(dist)):
         rest = name[len(prog) + 1:]
         if rest.endswith("-windows.exe"):
             target, key = rest[:-4], prog + ".exe"
-        elif rest.endswith("-windows") or rest.endswith("-linux"):
+        elif rest.endswith("-windows") or rest.endswith("-linux") or rest.endswith("-macos"):
             target, key = rest, prog
         else:
             continue
@@ -29,7 +29,7 @@ for name in sorted(os.listdir(dist)):
         files.setdefault(target, {})[key] = {"url": f"{base.rstrip('/')}/{name}", "sha256": sha}
         break
 if not files:
-    sys.exit(f"no <program>-<arch>-linux or <program>-<arch>-windows.exe files in {dist}")
+    sys.exit(f"no <program>-<arch>-linux, -macos or -windows.exe files in {dist}")
 print(json.dumps({"version": version, "notes": notes, "files": files}, separators=(",", ":")), end="")
 EOF
 )

@@ -1,11 +1,27 @@
 # Installing
 
-InferenceBuddy runs on Linux, on x86_64 and ARM64 (for example a DGX Spark). It has two parts:
+InferenceBuddy runs on Linux (x86_64 and ARM64, for example a DGX Spark), on Windows 10 and 11, and on Apple silicon Macs. It has two parts:
 
 - **`inferencebuddy`**: the app window. This is how you use InferenceBuddy on a desktop.
 - **`ibd`**: the background service that does the sharing. The app starts and manages it for you.
 
-## On a desktop
+## On Windows
+
+Download the installer from the [website](https://inferencebuddy.us.to/) or the [latest release](https://github.com/20plays/InferenceBuddy/releases/latest) (`InferenceBuddy-<version>-x86_64-windows-setup.exe`). It installs for your user only, with one Windows prompt to allow the model's sandbox, and updates itself like the Linux version.
+
+## On a Mac
+
+Apple silicon only (M1 or newer). The same command as on Linux works in Terminal:
+
+```bash
+curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh
+```
+
+It puts the programs in `~/.local/lib/inferencebuddy` and makes `~/Applications/InferenceBuddy.app`, so you can open it from Launchpad or Spotlight. To start it at login, use Settings in the app. Updates work the same way. To remove it, run the same command with `-s -- --uninstall`.
+
+A Mac can't share with friends yet (see [the macOS port](macos-port.md)); it can run models for you and use friends' machines.
+
+## On a desktop (Linux)
 
 ```bash
 curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh
