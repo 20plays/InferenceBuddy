@@ -2785,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "ibapp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2805,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "ibd"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
