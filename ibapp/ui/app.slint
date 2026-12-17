@@ -500,6 +500,16 @@ export component AppWindow inherits Window {
     in-out property <bool> s-own-preempts;
     in-out property <int> s-prefer;
     in-out property <bool> s-sticky;
+    // Keep the computer awake.
+    // Only for screenshots (IBAPP_SNAPSHOT_SCROLL).
+    in-out property <length> settings-scroll;
+    in-out property <bool> awake-on;
+    in-out property <bool> awake-requests;
+    in-out property <int> awake-dur;
+    in property <string> awake-line;
+    in property <[WinRow]> awake-times;
+    callback set-awake(bool, int); // switch, how long (index)
+    callback set-awake-requests(bool);
     in-out property <bool> s-substitution;
     in-out property <string> s-client-max;
     in-out property <string> s-client-wait;
@@ -554,7 +564,7 @@ export component AppWindow inherits Window {
     callback make-link();
     callback remove-machine(string);
     callback save-sharing();
-    callback edit-window(int, int, int, string); // which (0 schedule, 1 hours), row, field, value
+    callback edit-window(int, int, int, string); // which (0 schedule, 1 hours, 2 keep-awake times), row, field, value
     callback add-window(int);
     callback remove-window(int, int);
     callback edit-profile(string);
@@ -2010,6 +2020,7 @@ export component AppWindow inherits Window {
 
             // ---- settings
             if conn == 1 && page == 6: ScrollView {
+                viewport-y <=> root.settings-scroll;
                 VerticalLayout {
                     padding: 32px;
                     padding-top: 28px;
@@ -2112,6 +2123,37 @@ export component AppWindow inherits Window {
                             }
                         }
                         Faint { text: "Routing changes apply when the service restarts; a restart is offered right away if nothing is running."; }
+                    }
+                    VerticalLayout {
+                        spacing: 8px;
+                        SectionTitle { text: "Keep my PC awake"; }
+                        Panel {
+                            VerticalLayout {
+                                padding-left: 20px; padding-right: 20px; padding-top: 4px; padding-bottom: 4px;
+                                FormRow {
+                                    label: "Prevent sleep";
+                                    help: awake-line;
+                                    control-width: 360px;
+                                    Toggle { checked <=> awake-on; toggled(v) => { set-awake(v, awake-dur); } }
+                                    Select {
+                                        width: 160px;
+                                        options: ["Until I turn it off", "1 hour", "2 hours", "4 hours", "8 hours", "12 hours"];
+                                        current <=> awake-dur;
+                                        changed(v) => { awake-dur = v; if awake-on { set-awake(true, v); } }
+                                    }
+                                }
+                                Divider { }
+                                FormRow { label: "While a request runs"; help: "Don't let the computer sleep in the middle of an answer."; Toggle { checked <=> awake-requests; toggled(v) => { set-awake-requests(v); } } }
+                            }
+                        }
+                        Muted { text: "Also stay awake at these times. The screen can still turn off."; }
+                        SchedEditor {
+                            rows: awake-times;
+                            empty: "No set times.";
+                            edit(r, f, v) => { edit-window(2, r, f, v); }
+                            add => { add-window(2); }
+                            remove(r) => { remove-window(2, r); }
+                        }
                     }
                     VerticalLayout {
                         spacing: 8px;

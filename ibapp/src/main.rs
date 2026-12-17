@@ -301,8 +301,47 @@ fn allow_cpu_power() -> Result<(), String> {
     if cpu_power_locked() { Err("That didn't unlock it on this computer.".into()) } else { Ok(()) }
 }
 
+/// Seconds since 1970.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// When "keep my PC awake" ends, for the duration picked (0 = until switched off).
+fn awake_until(choice: i32, now: u64) -> Option<u64> {
+    const HOURS: [u64; 6] = [0, 1, 2, 4, 8, 12];
+    match HOURS.get(choice.max(0) as usize).copied().unwrap_or(0) {
+        0 => None,
+        h => Some(now + h * 3600),
+    }
+}
+
+/// Whether the switch is really on, and the sentence under it.
+fn awake_line(s: &Value, status: &Value, now: u64) -> (bool, String) {
+    let until = s["awake_until"].as_u64();
+    let on = s["awake_on"].as_bool() == Some(true) && until.is_none_or(|u| now < u);
+    let clock = |t: u64| {
+        use chrono::TimeZone;
+        chrono::Local.timestamp_opt(t as i64, 0).single().map_or(String::new(), |d| d.format("%-I:%M %p").to_string())
+    };
+    let line = if status["failed"].as_bool() == Some(true) {
+        "This computer wouldn't allow it, so it may still go to sleep.".to_string()
+    } else if on {
+        match until {
+            Some(u) => format!("On until {}.", clock(u)),
+            None => "On until you turn it off.".into(),
+        }
+    } else {
+        match status["why"].as_str() {
+            Some("request") => "Off, but staying awake while a request runs.".into(),
+            Some("schedule") => "Off, but staying awake: this is one of your set times.".into(),
+            _ => "Off. The computer sleeps when it normally would.".into(),
+        }
+    };
+    (on, line)
+}
+
 /// Put ibd's saved settings into the forms (on load, and after saving; not while typing).
-fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecModel<WinRow>) {
+fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecModel<WinRow>, awake: &VecModel<WinRow>) {
     let s = &v["settings"];
     let opt = |k: &str| s[k].as_f64().map_or(String::new(), trim_num);
     let mins = |k: &str, d: f64| trim_num(s[k].as_f64().unwrap_or(d) / 60.0);
@@ -321,6 +360,11 @@ fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecMod
     w.set_light_unload_s(s["light_unload_s"].as_u64().unwrap_or(5).to_string().into());
     sched.set_vec(windows_from_json(&s["schedule"]));
     hours.set_vec(windows_from_json(&s["hours"]));
+    awake.set_vec(windows_from_json(&s["awake_schedule"]));
+    let (on, line) = awake_line(s, &v["awake"], now_unix());
+    w.set_awake_on(on);
+    w.set_awake_line(line.into());
+    w.set_awake_requests(s["awake_requests"].as_bool().unwrap_or(true));
     w.set_s_name(s["name"].as_str().unwrap_or("").into());
     w.set_s_price(opt("price_per_kwh").into());
     w.set_cpu_power_offer(cpu_power_locked());
@@ -357,7 +401,7 @@ fn fill_forms(w: &AppWindow, v: &Value, sched: &VecModel<WinRow>, hours: &VecMod
 }
 
 /// The whole settings object from the forms, on top of what ibd last sent.
-fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &ModelRc<WinRow>) -> Result<Value, String> {
+fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &ModelRc<WinRow>, awake: &ModelRc<WinRow>) -> Result<Value, String> {
     if !base.is_object() {
         return Err("Settings haven't loaded yet; try again in a moment.".into());
     }
@@ -384,6 +428,7 @@ fn read_forms(w: &AppWindow, base: &Value, sched: &ModelRc<WinRow>, hours: &Mode
     s["light_unload_s"] = json!(field("Unload after", w.get_light_unload_s())?.unwrap_or(5.0).max(1.0).round() as u64);
     s["schedule"] = windows_to_json(sched);
     s["hours"] = windows_to_json(hours);
+    s["awake_schedule"] = windows_to_json(awake);
     s["name"] = json!(w.get_s_name().trim());
     let price = field("Price", w.get_s_price())?;
     if price.is_some_and(|p| p < 0.0) {
@@ -528,6 +573,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let sched = Rc::new(VecModel::<WinRow>::default());
     let hours = Rc::new(VecModel::<WinRow>::default());
+    let awake_times = Rc::new(VecModel::<WinRow>::default());
+    ui.set_awake_times(awake_times.clone().into());
     ui.set_schedule(sched.clone().into());
     ui.set_hours(hours.clone().into());
     let chat = CHAT.with(Rc::clone);
@@ -542,12 +589,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let (stx, srx) = mpsc::channel::<Value>();
         let weak = ui.as_weak();
         std::thread::spawn(move || worker(api, svc, rx, weak, stx));
-        let (w2, sched, hours, base) = (ui.as_weak(), sched.clone(), hours.clone(), base.clone());
+        let (w2, sched, hours, awake_times2, base) = (ui.as_weak(), sched.clone(), hours.clone(), awake_times.clone(), base.clone());
         let timer = Box::leak(Box::new(slint::Timer::default()));
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
             while let Ok(v) = srx.try_recv() {
                 if let Some(w) = w2.upgrade() {
-                    fill_forms(&w, &v, &sched, &hours);
+                    fill_forms(&w, &v, &sched, &hours, &awake_times2);
                 }
                 *base.borrow_mut() = v["settings"].clone();
             }
@@ -636,10 +683,10 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_finish_welcome, |n, m, mode| Cmd::FinishWelcome(n.into(), m.into(), mode.into()));
     on!(on_rename_machine, |id, n| Cmd::RenameMachine(id.into(), n.into()));
     {
-        let (s, w, base, sched2, hours2) = (send.clone(), ui.as_weak(), base.clone(), sched.clone(), hours.clone());
+        let (s, w, base, sched2, hours2, awake2) = (send.clone(), ui.as_weak(), base.clone(), sched.clone(), hours.clone(), awake_times.clone());
         let save = move || {
             let Some(w) = w.upgrade() else { return };
-            match read_forms(&w, &base.borrow(), &sched2.clone().into(), &hours2.clone().into()) {
+            match read_forms(&w, &base.borrow(), &sched2.clone().into(), &hours2.clone().into(), &awake2.clone().into()) {
                 Ok(v) => s(Cmd::SaveSettings(v)),
                 Err(e) => {
                     w.set_toast(e.into());
@@ -652,9 +699,30 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_save_settings(save2);
     }
     {
-        let (sched, hours) = (sched.clone(), hours.clone());
+        // The two switches save at once, on top of what ibd last sent: other half-typed forms are left alone.
+        let (s, base) = (send.clone(), base.clone());
+        let (s2, base2) = (s.clone(), base.clone());
+        ui.on_set_awake(move |on, dur| {
+            let mut v = base.borrow().clone();
+            if !v.is_object() {
+                return;
+            }
+            v["awake_on"] = json!(on);
+            v["awake_until"] = if on { awake_until(dur, now_unix()).map_or(Value::Null, |t| json!(t)) } else { Value::Null };
+            s(Cmd::SaveSettings(v));
+        });
+        ui.on_set_awake_requests(move |on| {
+            let mut v = base2.borrow().clone();
+            if v.is_object() {
+                v["awake_requests"] = json!(on);
+                s2(Cmd::SaveSettings(v));
+            }
+        });
+    }
+    {
+        let (sched, hours, awake) = (sched.clone(), hours.clone(), awake_times.clone());
         ui.on_edit_window(move |which, row, field, value| {
-            let m = if which == 0 { &sched } else { &hours };
+            let m = match which { 0 => &sched, 1 => &hours, _ => &awake };
             if let Some(mut r) = m.row_data(row as usize) {
                 match field {
                     0 => r.days = value.parse().unwrap_or(0),
@@ -666,16 +734,16 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     {
-        let (sched, hours) = (sched.clone(), hours.clone());
+        let (sched, hours, awake) = (sched.clone(), hours.clone(), awake_times.clone());
         ui.on_add_window(move |which| {
-            let m = if which == 0 { &sched } else { &hours };
+            let m = match which { 0 => &sched, 1 => &hours, _ => &awake };
             m.push(WinRow { days: 0, from: "23:00".into(), to: "08:00".into() });
         });
     }
     {
-        let (sched, hours) = (sched.clone(), hours.clone());
+        let (sched, hours, awake) = (sched.clone(), hours.clone(), awake_times.clone());
         ui.on_remove_window(move |which, row| {
-            let m = if which == 0 { &sched } else { &hours };
+            let m = match which { 0 => &sched, 1 => &hours, _ => &awake };
             if (row as usize) < m.row_count() {
                 m.remove(row as usize);
             }
@@ -2059,6 +2127,9 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
                     ui.set_chat_input(text.into());
                     ui.invoke_chat_send();
                 }
+                if *p == 6 && let Some(y) = std::env::var("IBAPP_SNAPSHOT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    ui.set_settings_scroll(-y);
+                }
                 if *p == 1 && std::env::var("IBAPP_SNAPSHOT_HARNESS").is_ok() {
                     ui.set_harness_open(true);
                     ui.invoke_harness_opened();
@@ -2082,6 +2153,23 @@ fn snapshots(ui: &AppWindow, dir: std::path::PathBuf, tx: mpsc::Sender<Cmd>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_awake_choices_and_wording() {
+        assert_eq!(awake_until(0, 1000), None);
+        assert_eq!(awake_until(1, 1000), Some(1000 + 3600));
+        assert_eq!(awake_until(5, 0), Some(12 * 3600));
+        assert_eq!(awake_until(99, 1000), None);
+        let off = json!({"awake_on": false});
+        assert_eq!(awake_line(&off, &json!({}), 5), (false, "Off. The computer sleeps when it normally would.".into()));
+        let on = json!({"awake_on": true});
+        assert_eq!(awake_line(&on, &json!({}), 5), (true, "On until you turn it off.".into()));
+        let ended = json!({"awake_on": true, "awake_until": 100});
+        assert!(!awake_line(&ended, &json!({}), 100).0);
+        assert!(awake_line(&ended, &json!({}), 99).1.starts_with("On until "));
+        assert!(awake_line(&off, &json!({"why": "request"}), 5).1.contains("request"));
+        assert!(awake_line(&on, &json!({"failed": true}), 5).1.contains("wouldn't allow"));
+    }
 
     #[test]
     fn tables_are_cut_out_of_a_reply() {

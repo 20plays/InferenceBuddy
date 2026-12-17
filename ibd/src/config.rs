@@ -28,6 +28,28 @@ pub struct Config {
     pub energy: EnergyConfig,
     #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub awake: AwakeConfig,
+}
+
+/// Keeping the computer from sleeping (the app's "Keep my PC awake").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AwakeConfig {
+    /// Stay awake while a friend's (or your own other machine's) request is running here.
+    pub requests: bool,
+    /// The switch: stay awake until `until`, or until switched off.
+    pub on: bool,
+    /// When the switch ends itself (unix seconds). None = stays on.
+    pub until: Option<u64>,
+    /// Also stay awake at these times.
+    pub schedule: Vec<crate::schedule::Window>,
+}
+
+impl Default for AwakeConfig {
+    fn default() -> Self {
+        Self { requests: true, on: false, until: None, schedule: Vec::new() }
+    }
 }
 
 /// New releases: look for them, and install them by themselves.
@@ -640,6 +662,19 @@ pub struct Settings {
     pub client_rank: Vec<PeerRank>,
     pub client_daily_tokens: Option<u64>,
     pub client_daily_kwh: Option<f64>,
+    /// Keep the computer awake.
+    #[serde(default = "yes")]
+    pub awake_requests: bool,
+    #[serde(default)]
+    pub awake_on: bool,
+    #[serde(default)]
+    pub awake_until: Option<u64>,
+    #[serde(default)]
+    pub awake_schedule: Vec<crate::schedule::Window>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Settings {
@@ -686,6 +721,10 @@ impl Settings {
             client_rank: c.client.rank.clone(),
             client_daily_tokens: c.client.daily_tokens,
             client_daily_kwh: c.client.daily_kwh,
+            awake_requests: c.awake.requests,
+            awake_on: c.awake.on,
+            awake_until: c.awake.until,
+            awake_schedule: c.awake.schedule.clone(),
         }
     }
 
@@ -785,6 +824,7 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
     use toml_edit::value;
     crate::schedule::Schedule::new(&s.schedule).context("schedule")?;
     crate::schedule::Schedule::new(&s.hours).context("sharing hours")?;
+    crate::schedule::Schedule::new(&s.awake_schedule).context("keep-awake times")?;
     let mut doc = read_doc(home)?;
     fn opt<T: Into<toml_edit::Value>>(t: &mut toml_edit::Item, key: &str, v: Option<T>) {
         match v {
@@ -845,6 +885,14 @@ pub fn save_settings(home: &Path, s: &Settings) -> Result<Config> {
     set_array(c, "rank", &s.client_rank)?;
     opt(c, "daily_tokens", s.client_daily_tokens.map(|t| t as i64));
     opt(c, "daily_kwh", s.client_daily_kwh);
+    if doc.get("awake").is_none() {
+        doc.insert("awake", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let a = &mut doc["awake"];
+    a["requests"] = value(s.awake_requests);
+    a["on"] = value(s.awake_on);
+    opt(a, "until", s.awake_until.map(|t| t as i64));
+    set_array(a, "schedule", &s.awake_schedule)?;
     write_doc(home, &doc)
 }
 
@@ -921,5 +969,37 @@ pub fn expand_tilde(s: &str) -> String {
     match (rest, dirs::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod awake_tests {
+    use super::*;
+
+    #[test]
+    fn keep_awake_settings_are_saved_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("ib-awake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = load_config(&dir).unwrap();
+        assert!(cfg.awake.requests && !cfg.awake.on && cfg.awake.until.is_none());
+        let mut s = Settings::of(&cfg);
+        s.awake_on = true;
+        s.awake_until = Some(1_800_000_000);
+        s.awake_requests = false;
+        s.awake_schedule = vec![crate::schedule::Window { days: "weekdays".into(), from: "09:00".into(), to: "17:00".into() }];
+        save_settings(&dir, &s).unwrap();
+        let back = Settings::of(&load_config(&dir).unwrap());
+        assert_eq!((back.awake_on, back.awake_until, back.awake_requests), (true, Some(1_800_000_000), false));
+        assert_eq!(back.awake_schedule, s.awake_schedule);
+        s.awake_on = false;
+        s.awake_until = None;
+        s.awake_schedule.clear();
+        save_settings(&dir, &s).unwrap();
+        let back = Settings::of(&load_config(&dir).unwrap());
+        assert!(!back.awake_on && back.awake_until.is_none() && back.awake_schedule.is_empty());
+        let mut bad = s.clone();
+        bad.awake_schedule = vec![crate::schedule::Window { days: "someday".into(), from: "9".into(), to: "10".into() }];
+        assert!(save_settings(&dir, &bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
