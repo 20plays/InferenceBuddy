@@ -511,7 +511,11 @@ async fn runtime_test(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
                         "managed" => None, // "already running" says so itself
                         "sandboxed" => Some("it isn't fully locked down"),
                         "no_swap" => Some("prompts could be swapped to disk"),
-                        "ptrace_restricted" => Some("other programs could read its memory (kernel.yama.ptrace_scope is 0)"),
+                        "ptrace_restricted" => Some(if cfg!(target_os = "macos") {
+                            "other programs could read its memory (needs System Integrity Protection on and Developer Tools security off)"
+                        } else {
+                            "other programs could read its memory (kernel.yama.ptrace_scope is 0)"
+                        }),
                         "api_key" if rt.profile.api_key_env.is_some() => {
                             Some("other programs could use its API: the server answered without the API key, so it doesn't read that variable")
                         }

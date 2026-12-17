@@ -7,7 +7,8 @@
 #   ... | sh -s -- --uninstall   # remove the programs (keeps your data and friends)
 #
 # Programs go to ~/.local/lib/inferencebuddy (linked from ~/.local/bin). An install.json
-# there lets ibd update itself later; see docs/install.md.
+# there lets ibd update itself later; see docs/install.md. On a Mac (Apple silicon) the same
+# command also makes ~/Applications/InferenceBuddy.app, which opens the app.
 set -eu
 
 REPO_URL="https://github.com/20plays/InferenceBuddy/releases"
@@ -30,6 +31,12 @@ for a in "$@"; do
     esac
 done
 
+os=$(uname -s)
+case "$os" in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+esac
+
 say() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 has_systemd() { [ -z "${IB_NO_SYSTEMD:-}" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
@@ -42,18 +49,37 @@ if [ "$mode" = uninstall ]; then
         if [ -f "$f" ] && head -n1 "$f" | grep -q "^# Written by the InferenceBuddy"; then rm -f "$f"; fi
     done
     rm -f "$BIN/ibd" "$BIN/inferencebuddy" "$APPS/inferencebuddy.desktop" "$ICONS/inferencebuddy.svg"
+    if [ "$os" = macos ]; then
+        plist="$HOME/Library/LaunchAgents/app.inferencebuddy.ibd.plist"
+        launchctl bootout "gui/$(id -u)/app.inferencebuddy.ibd" >/dev/null 2>&1 || true
+        if [ -f "$plist" ] && grep -q "Written by the InferenceBuddy app" "$plist"; then rm -f "$plist"; fi
+        rm -rf "$HOME/Applications/InferenceBuddy.app"
+        data="~/Library/Application Support/inferencebuddy"
+    else
+        data="~/.local/share/inferencebuddy"
+    fi
     rm -rf "$DIR"
-    say "InferenceBuddy is removed. Your data (friends, settings, history) is still in ~/.local/share/inferencebuddy; delete that folder too to forget everything."
+    say "InferenceBuddy is removed. Your data (friends, settings, history) is still in $data; delete that folder too to forget everything."
     exit 0
 fi
 
-[ "$(uname -s)" = Linux ] || die "InferenceBuddy runs on Linux for now."
+case "$os" in
+    linux|macos) ;;
+    *) die "InferenceBuddy runs on Linux and macOS here (on Windows, use the installer from the website)." ;;
+esac
 case "$(uname -m)" in
     x86_64|amd64) arch=x86_64 ;;
     aarch64|arm64) arch=aarch64 ;;
     *) die "there's no build for $(uname -m) yet." ;;
 esac
-command -v sha256sum >/dev/null 2>&1 || die "sha256sum is missing (coreutils)."
+[ "$os" = macos ] && [ "$arch" != aarch64 ] && die "on a Mac, InferenceBuddy needs Apple silicon (M1 or newer); Intel Macs aren't supported."
+if command -v sha256sum >/dev/null 2>&1; then
+    sha() { sha256sum "$1" | awk '{print $1}'; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha() { shasum -a 256 "$1" | awk '{print $1}'; }
+else
+    die "sha256sum (or shasum) is missing."
+fi
 if command -v curl >/dev/null 2>&1; then
     fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
@@ -70,26 +96,64 @@ trap 'rm -rf "$tmp"' EXIT
 say "Downloading InferenceBuddy for $arch…"
 fetch "$BASE/SHA256SUMS" "$tmp/SHA256SUMS" || die "couldn't download from $BASE"
 for p in $progs; do
-    f="$p-$arch-linux"
+    f="$p-$arch-$os"
     fetch "$BASE/$f" "$tmp/$f" || die "couldn't download $f"
     want=$(awk -v f="$f" '$2 == f || $2 == "*"f {print $1}' "$tmp/SHA256SUMS")
-    got=$(sha256sum "$tmp/$f" | awk '{print $1}')
+    got=$(sha "$tmp/$f")
     [ -n "$want" ] && [ "$want" = "$got" ] || die "$f doesn't match the release's checksum; not installing it."
     chmod 755 "$tmp/$f"
 done
-version=$("$tmp/ibd-$arch-linux" --version 2>/dev/null | awk '{print $2}') || die "the downloaded ibd doesn't run here."
+version=$("$tmp/ibd-$arch-$os" --version 2>/dev/null | awk '{print $2}') || die "the downloaded ibd doesn't run here."
 
 mkdir -p "$DIR" "$BIN"
 for p in $progs; do
     # Rename over the old one, so a running copy keeps working until it restarts.
-    cp "$tmp/$p-$arch-linux" "$DIR/.$p.new"
+    cp "$tmp/$p-$arch-$os" "$DIR/.$p.new"
     mv -f "$DIR/.$p.new" "$DIR/$p"
     ln -sf "$DIR/$p" "$BIN/$p"
 done
 files=$(for p in $progs; do printf '"%s",' "$p"; done)
 printf '{\n  "files": [%s],\n  "version": "%s"\n}\n' "${files%,}" "$version" > "$DIR/install.json"
 
-if [ "$mode" = desktop ]; then
+if [ "$mode" = desktop ] && [ "$os" = macos ]; then
+    # A small app bundle that starts the real program, so InferenceBuddy shows up in
+    # Launchpad and Spotlight and has its own Dock icon. Updates replace the program it
+    # starts, not the bundle.
+    APP="$HOME/Applications/InferenceBuddy.app"
+    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+    cat > "$APP/Contents/MacOS/InferenceBuddy" <<LAUNCHEOF
+#!/bin/sh
+exec "$DIR/inferencebuddy" "\$@"
+LAUNCHEOF
+    chmod 755 "$APP/Contents/MacOS/InferenceBuddy"
+    cat > "$APP/Contents/Info.plist" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>InferenceBuddy</string>
+  <key>CFBundleDisplayName</key><string>InferenceBuddy</string>
+  <key>CFBundleIdentifier</key><string>app.inferencebuddy.app</string>
+  <key>CFBundleExecutable</key><string>InferenceBuddy</string>
+  <key>CFBundleIconFile</key><string>InferenceBuddy</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLISTEOF
+    # The icon is optional: if it can't be fetched or converted the app just has a plain one.
+    if fetch "$BASE/inferencebuddy-icon.png" "$tmp/icon.png" 2>/dev/null && command -v sips >/dev/null 2>&1; then
+        sips -s format icns "$tmp/icon.png" --out "$APP/Contents/Resources/InferenceBuddy.icns" >/dev/null 2>&1 || true
+    fi
+    say ""
+    say "InferenceBuddy $version is installed. Opening it now; later, find it in Launchpad or Spotlight."
+    say "To have it start when you log in, turn that on in the app's Settings."
+    # Opening it for them is one step less; skipped when testing the script itself.
+    [ -n "${IB_NO_OPEN:-}" ] || open "$APP" >/dev/null 2>&1 || true
+elif [ "$mode" = desktop ]; then
     mkdir -p "$APPS" "$ICONS"
     cat > "$ICONS/inferencebuddy.svg" <<'SVG'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
@@ -150,6 +214,11 @@ UNITEOF
     fi
     say ""
     say "InferenceBuddy $version is installed. Open it from your app menu (or run: $DIR/inferencebuddy)."
+elif [ "$os" = macos ]; then
+    say ""
+    say "ibd $version is installed. Start it with: $DIR/ibd run"
+    say "Make it one of your machines: in the app on your desktop, open Your machines → Add a machine,"
+    say "then run here: $BIN/ibd join <code>"
 else
     unit="$UNIT_DIR/ibd.service"
     if [ -f "$unit" ] && ! head -n1 "$unit" | grep -q "^$UNIT_MARK"; then

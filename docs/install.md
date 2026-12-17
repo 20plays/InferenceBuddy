@@ -1,11 +1,29 @@
 # Installing
 
-InferenceBuddy runs on Linux, on x86_64 and ARM64 (for example a DGX Spark). It has two parts:
+InferenceBuddy runs on Linux (x86_64 and ARM64, for example a DGX Spark), on Windows 10 and 11, and on Apple silicon Macs. It has two parts:
 
 - **`inferencebuddy`**: the app window. This is how you use InferenceBuddy on a desktop.
 - **`ibd`**: the background service that does the sharing. The app starts and manages it for you.
 
-## On a desktop
+## On Windows
+
+Download the installer from the [website](https://inferencebuddy.us.to/) or the [latest release](https://github.com/20plays/InferenceBuddy/releases/latest) (`InferenceBuddy-<version>-x86_64-windows-setup.exe`). It installs for your user only, with one Windows prompt to allow the model's sandbox, and updates itself like the Linux version.
+
+## On a Mac
+
+Apple silicon only (M1 or newer). The same command as on Linux works in Terminal:
+
+```bash
+curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh
+```
+
+It puts the programs in `~/.local/lib/inferencebuddy` and makes `~/Applications/InferenceBuddy.app`, so you can open it from Launchpad or Spotlight. To start it at login, use Settings in the app. Updates work the same way. To remove it, run the same command with `-s -- --uninstall`.
+
+A Mac shares with friends only if the system shows it is safe to: swap is encrypted, and System Integrity Protection is on with Developer Tools security off (see [the macOS port](macos-port.md)). If a check fails, the app says which, and the Mac can still run models for you and use friends' machines.
+
+**Installing for someone else:** open Terminal (Spotlight, type "Terminal"), paste the command above, press Return. The app opens by itself when it finishes. Nothing is downloaded through a browser, so macOS shows no "unidentified developer" warning. If something goes wrong, ask them to send the `.log` files in `~/Library/Application Support/inferencebuddy`.
+
+## On a desktop (Linux)
 
 ```bash
 curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/install.sh | sh

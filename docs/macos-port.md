@@ -25,8 +25,11 @@ read or write the home folder. What CI cannot check is a real model on the GPU: 
 and Mach services are allowed broadly for now, to be narrowed once denials can be watched on a Mac
 (`log stream --predicate 'eventMessage CONTAINS "deny("'`).
 
-Two of the six privacy checks still fail (`no_swap`, `ptrace_restricted`), so a Mac does not share.
-That is the existing fail-closed rule, not a macOS special case.
+The two postures a Mac can't set are now read from the system, and fail closed if unreadable:
+`no_swap` passes when swap reports "(encrypted)" and the sleep image can't be read (hibernate mode 0
+or FileVault on); `ptrace_restricted` passes with SIP on and Developer Tools security off
+(`DevToolsSecurity -status`). Both come from Apple's documented behaviour and have not been measured
+on a real Mac, so a Mac that passes should be spot-checked (e.g. `lldb -p` the model as the same user).
 
 Open decisions for the owner:
 
@@ -39,8 +42,12 @@ Open decisions for the owner:
 ## Still to do
 
 - Narrow the sandbox's Mach and IOKit rules, and the two posture checks above.
-- Packaging: a `.app` bundle, ad-hoc signing at least; notarization needs an Apple developer
-  account. The installer script and `release.yml` have no macOS branch.
+- Packaging: `release.yml` builds `ibd-aarch64-macos` and `inferencebuddy-aarch64-macos` (ad-hoc
+  signed) and `scripts/install.sh` installs them and makes `~/Applications/InferenceBuddy.app`, a
+  small launcher around the program (so updates don't touch the bundle). The release workflow's Mac job
+  and the bundle have not run on a real Mac; notarization needs an Apple developer account and isn't
+  done, so the programs are installed by `curl` (which doesn't set the quarantine flag) rather than
+  downloaded in a browser.
 - Recipes: `qwen4-35b-a3b-tessera-metal-32g` serves Qwen4 on a 32 GB Mac with Tessera's Metal build. It has
   not been run on a Mac yet; `fits()` uses the Metal share of memory as the GPU size.
 - Power readings: `powermetrics` needs root, so energy figures count nothing on a Mac.
