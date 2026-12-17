@@ -379,7 +379,12 @@ mod tests {
     fn profile_fills_placeholders_and_is_sandboxed() {
         let r = by_id("qwen4-35b-a3b-vulkan-16g");
         let p = r.profile(Path::new("/r/x"), 18080, 12, "AMD Ryzen 9 9900X");
-        assert_eq!(&p.start[..3], ["nice", "-n", "10"]);
+        // Windows has no `nice`; the recipe's priority is skipped there.
+        if cfg!(windows) {
+            assert!(p.start[0].ends_with("rustingstrata.exe"), "{:?}", p.start);
+        } else {
+            assert_eq!(&p.start[..3], ["nice", "-n", "10"]);
+        }
         assert!(p.start.contains(&"9".to_string()), "{:?}", p.start);
         assert!(p.start.iter().any(|a| a == "127.0.0.1:18080"));
         assert!(p.sandbox && p.no_swap && p.manage);
