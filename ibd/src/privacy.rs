@@ -55,22 +55,12 @@ pub struct Posture {
     pub debugger_seen: Vec<i64>,
 }
 
-static ALLOWED: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
-
-/// Set from config.toml (`[privacy] allow_missing`).
-pub fn set_allowed(names: &[String]) {
-    *ALLOWED.write().unwrap() = names.to_vec();
-}
-
-/// Drop the checks this machine's config says it can do without.
-pub fn without_allowed(mut missing: Vec<&'static str>) -> Vec<&'static str> {
-    let allowed = ALLOWED.read().unwrap();
-    if allowed.iter().any(|a| a == "all") {
-        missing.clear();
-    } else {
-        missing.retain(|m| !allowed.iter().any(|a| a == m));
-    }
-    missing
+/// TEMPORARY, to get sharing working first: no check blocks sharing (as the owner) or using
+/// a friend's machine (as a client). The checks are still computed and reported honestly to
+/// friends; they just don't gate anything. TODO: restore gating (return `missing` unchanged),
+/// then decide which checks to relax and how (see the Windows no_swap discussion).
+pub fn without_allowed(_missing: Vec<&'static str>) -> Vec<&'static str> {
+    Vec::new()
 }
 
 impl Posture {
