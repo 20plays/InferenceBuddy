@@ -522,6 +522,26 @@ fn app_replaced() -> bool {
     std::env::current_exe().is_ok_and(|p| p.with_extension("exe.previous").exists())
 }
 
+/// After a restart into an update, delete the old copy the update left as `.previous`. The old
+/// app may still be closing (Windows won't delete a running program), so keep trying for a
+/// while. Without this the "restart to finish updating" notice would never go away.
+#[cfg(windows)]
+fn clean_previous_app() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let old = exe.with_extension("exe.previous");
+    if !old.exists() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            if std::fs::remove_file(&old).is_ok() || !old.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    });
+}
+
 /// The program to start for a restart: on Linux the path `/proc/self/exe` points at, without
 /// the " (deleted)" suffix the update leaves behind.
 fn own_exe() -> std::io::Result<std::path::PathBuf> {
@@ -559,6 +579,8 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         };
     }
+    #[cfg(windows)]
+    clean_previous_app();
     let (home, default_home) = api::home();
     let api = Api::new(home.clone());
     let ui = AppWindow::new()?;
