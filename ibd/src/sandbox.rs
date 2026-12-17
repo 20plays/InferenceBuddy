@@ -288,14 +288,20 @@ mod windows {
     }
 
     pub fn restart_in_place() -> Result<()> {
-        // Windows has no exec. Start a replacement and exit; it waits for our listen
-        // socket to be released. The app supervisor also restarts on the reserved code.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        // Windows has no exec. Start a replacement and exit. We've already closed our
+        // sockets, so it can bind at once. It must outlive us: leave the job Task Scheduler
+        // put us in if the job allows it (otherwise that job ends the replacement with us).
+        // The new ibd writes its own ibd.pid, so the app keeps finding it.
         let exe = own_exe()?;
-        std::process::Command::new(exe)
-            .args(std::env::args_os().skip(1))
-            .spawn()
-            .context("starting the replacement ibd")?;
-        std::process::exit(75);
+        let start = |flags: u32| std::process::Command::new(&exe).args(std::env::args_os().skip(1)).creation_flags(flags).spawn();
+        let base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        start(base | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(base)).context("starting the replacement ibd")?;
+        // Exit 0: a nonzero code makes the logon task start a second copy a minute later.
+        std::process::exit(0);
     }
 
     pub fn disable_dumps() {

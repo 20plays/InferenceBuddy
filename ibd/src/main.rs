@@ -404,7 +404,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     // Keep prompts out of core dumps and away from same-user ptrace.
     sandbox::disable_dumps();
     #[cfg(windows)]
-    update::clean_previous();
+    {
+        update::clean_previous();
+        // The app finds ibd by this file. Written here (not only by the app that started us)
+        // so it is right after an update restart and when the logon task started ibd.
+        let _ = std::fs::write(home.join("ibd.pid"), std::process::id().to_string());
+    }
     let cfg = config::load_config(home)?;
     let key = identity::load_or_create(home)?;
     let me = identity::ensure_person(home, &key)?;
