@@ -114,7 +114,7 @@ pub fn machine_stat(m: &Value) -> MachineStat {
     } else if m["on_demand"].as_bool() == Some(true) {
         (1, "Loads the model when asked".into())
     } else {
-        (1, explain(m["status"].as_str().unwrap_or("online")).trim_end_matches('.').to_string())
+        (1, explain(m["status"].as_str().unwrap_or("online"), "").trim_end_matches('.').to_string())
     };
     let served = &m["served"];
     let models = m["models"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ");
@@ -154,11 +154,20 @@ impl Money {
     }
 }
 
+/// What a machine that is waiting to share is waiting for, by running mode.
+fn waiting_text(mode: &str) -> &'static str {
+    match mode {
+        "light" => "It starts sharing when you're only doing light things on the computer.",
+        "idle" => "It starts sharing when you step away from the computer.",
+        _ => "It starts sharing when the computer is free.",
+    }
+}
+
 /// A friendlier line for ibd's status text.
-fn explain(status: &str) -> String {
+fn explain(status: &str, mode: &str) -> String {
     let s = status.to_lowercase();
     if s.starts_with("waiting for idle") {
-        "It starts sharing when you step away from the computer.".into()
+        waiting_text(mode).into()
     } else if s.starts_with("ready (loads the model when asked)") {
         "The model loads as soon as someone asks.".into()
     } else if s.contains("loading") {
@@ -288,6 +297,12 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     let problem = status.contains("debugger") || status.contains("error") || privacy.contains("missing");
     let state = if !can_share { 0 } else if paused { 2 } else if available { 1 } else if problem { 4 } else { 3 };
     w.set_sharing_state(state);
+    w.set_waiting_hint(match s.settings["running_mode"].as_str().unwrap_or("idle") {
+        "light" => "Loads when you're only doing light things",
+        "on_demand" => "Loads when someone asks",
+        "always" => "Loads right away",
+        _ => "Loads when you step away",
+    }.into());
     // "Share now" only means something when sharing waits for you to step away.
     let share_now = o["share_now"].as_bool() == Some(true);
     w.set_share_now(share_now);
@@ -310,7 +325,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
         2 => ("The model is off".into(), "It's unloaded and nothing will load it, friends' requests or your own machines, until you turn it on.".into()),
         4 => ("Your machine needs attention".into(), if privacy.contains("missing") { format!("Privacy checks failing: {privacy}. Friends won't send prompts until it's fixed.") } else { capitalize(status) }),
         3 if share_now => ("Starting to share".into(), "Share now is on: the model is loading, then friends can use it until you turn this off.".into()),
-        _ => ("Ready to share".into(), explain(status)),
+        _ => ("Ready to share".into(), explain(status, s.settings["running_mode"].as_str().unwrap_or("idle"))),
     };
     let detail = if state == 1 && share_now { format!("{detail} Shared now, until you turn it off.") } else { detail };
     // The tray icon: loaded, idle, paused or a problem.
@@ -606,7 +621,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             if w.get_w_machine().is_empty() {
                 w.set_w_machine(n.into());
             }
-            let txt = if !can_share { "Not shared".into() } else if state == 1 { "Sharing".into() } else if state == 2 { "Paused".into() } else { explain(status).trim_end_matches('.').to_string() };
+            let txt = if !can_share { "Not shared".into() } else if state == 1 { "Sharing".into() } else if state == 2 { "Paused".into() } else { explain(status, "").trim_end_matches('.').to_string() };
             let can = behind_of(&my_version) && s.status["update"]["can_install"] == true && s.status["update"]["state"] == "idle";
             machines.insert(0, MachineRow { id: id.into(), name: n.into(), state: if state == 1 { 3 } else { 1 }, state_text: txt.into(), this_machine: true, specs: specs_line(&info["specs"]).into(), online: true, version: my_version.clone().into(), can_update: can });
         } else if let Some(r) = rows.iter().find(|r| r["own"] == true && r["id"] == id) {
