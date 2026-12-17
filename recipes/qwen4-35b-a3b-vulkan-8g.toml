@@ -8,14 +8,15 @@ author = "turndabassupblowdaspeaker"
 model = "Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS"
 
 notes = [
-  "Set the CPU power profile to performance for best CPU-offloaded expert speed.",
+  "Set the CPU power profile to performance (on Windows, the High performance power plan) for best CPU-offloaded expert speed.",
+  "Windows support is new: the Windows build of the engine hasn't been timed on this recipe yet. The speeds below are from Linux.",
   "Uses Q8_0 n-gram embeddings (~22 GB on disk) instead of BF16 (~41 GB) to save disk space with matching perplexity.",
   "Handles one request at a time; more wait in line.",
   "After a GPU hang, reboot before trying again.",
 ]
 
 [needs]
-os = "linux"
+os = ["linux", "windows"]
 vram_gib = 8       # the largest GPU's memory
 ram_gib = 32
 disk_gib = 45
@@ -31,6 +32,11 @@ name = "RustingStrata"
 version = "1.8.5"
 url = "https://github.com/RustingStudio/RustingStrata/releases/download/v1.8.5/rustingstrata-linux-x86_64"
 sha256 = "e540a2008f7f70496245c954280025b7ac8ce5f8806ccba5667960206cf91b35"
+
+# The same engine version for Windows.
+[engine.windows]
+url = "https://github.com/RustingStudio/RustingStrata/releases/download/v1.8.5/rustingstrata-windows-x86_64.exe"
+sha256 = "9988cb98f873c40720678b77f9505559ba7e0252242c64b3857cdf6f88746bd7"
 
 # Downloaded next to each other in the recipe's folder. Hugging Face reports each file's
 # SHA-256, which the download is checked against.

@@ -41,7 +41,9 @@ pub struct Recipe {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Needs {
-    pub os: String,
+    /// `"linux"`, or a list like `["linux", "windows"]` for a recipe that works on several.
+    #[serde(deserialize_with = "one_or_many")]
+    pub os: Vec<String>,
     pub vram_gib: f64,
     pub ram_gib: f64,
     pub disk_gib: f64,
@@ -72,6 +74,46 @@ pub struct Engine {
     pub version: String,
     pub url: String,
     pub sha256: String,
+    /// The same engine's Windows build, when the recipe also runs on Windows. Everything else
+    /// (files, arguments) is shared.
+    #[serde(default)]
+    pub windows: Option<EngineBuild>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineBuild {
+    pub url: String,
+    pub sha256: String,
+}
+
+impl Engine {
+    /// The download for the OS this program runs on: `(url, sha256)`.
+    pub fn build(&self) -> (&str, &str) {
+        match (&self.windows, cfg!(windows)) {
+            (Some(w), true) => (&w.url, &w.sha256),
+            _ => (&self.url, &self.sha256),
+        }
+    }
+
+    /// The file name in the recipe's `engine/` folder.
+    pub fn file_name(&self) -> String {
+        let n = self.name.to_lowercase();
+        if cfg!(windows) { format!("{n}.exe") } else { n }
+    }
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match V::deserialize(d)? {
+        V::One(s) => vec![s],
+        V::Many(v) => v,
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,11 +188,20 @@ impl Recipe {
         if self.id.is_empty() || !self.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
             bail!("id must be lowercase letters, digits and dashes");
         }
-        if !host_ok(&self.engine.url) {
-            bail!("engine url must be https from {}", HOSTS.join(" or "));
+        let builds = std::iter::once((&self.engine.url, &self.engine.sha256)).chain(self.engine.windows.iter().map(|w| (&w.url, &w.sha256)));
+        for (url, sha) in builds {
+            if !host_ok(url) {
+                bail!("engine url must be https from {}", HOSTS.join(" or "));
+            }
+            if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("engine sha256 must be 64 hex digits");
+            }
         }
-        if self.engine.sha256.len() != 64 || !self.engine.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-            bail!("engine sha256 must be 64 hex digits");
+        if self.needs.os.is_empty() || self.needs.os.iter().any(|o| !["linux", "macos", "windows"].contains(&o.as_str())) {
+            bail!("needs.os must be linux, macos or windows (or a list of them)");
+        }
+        if self.needs.os.iter().any(|o| o == "windows") && self.needs.os.len() > 1 && self.engine.windows.is_none() {
+            bail!("a recipe for windows and another OS needs an [engine.windows] download");
         }
         for f in &self.files {
             if !host_ok(&f.url) {
@@ -193,8 +244,8 @@ impl Recipe {
     /// Whether this machine can run it, or the plain reason it can't.
     pub fn fits(&self, s: &Specs) -> std::result::Result<(), String> {
         let os = if s.os.to_lowercase().contains("windows") { "windows" } else if s.os.to_lowercase().contains("mac") { "macos" } else { "linux" };
-        if os != self.needs.os {
-            return Err(format!("made for {}", self.needs.os));
+        if !self.needs.os.iter().any(|o| o == os) {
+            return Err(format!("made for {}", self.needs.os.join(" or ")));
         }
         // Drivers report a little under the card's nominal size.
         let vram = s.gpus.iter().filter_map(|g| g.vram_gib).fold(0.0, f64::max);
@@ -211,9 +262,10 @@ impl Recipe {
     pub fn profile(&self, dir: &Path, port: u16, cores: u32, cpu: &str) -> RuntimeProfile {
         let threads = self.run.threads_by_cpu.iter().find(|t| cpu.contains(&t.cpu)).map(|t| t.threads).unwrap_or_else(|| cores.saturating_sub(3).max(1));
         let sub = |a: &str| fill(a, dir, port, cores).replace("{threads}", &threads.to_string());
-        let engine = format!("{}/engine/{}", dir.display(), self.engine.name.to_lowercase());
+        let engine = format!("{}/engine/{}", dir.display(), self.engine.file_name());
         let mut start = Vec::new();
-        if let Some(n) = self.run.nice {
+        // No `nice` on Windows; the runtime just starts at normal priority there.
+        if let Some(n) = self.run.nice.filter(|_| !cfg!(windows)) {
             start.extend(["nice".to_string(), "-n".into(), n.to_string()]);
         }
         start.push(engine);
@@ -350,12 +402,27 @@ mod tests {
     }
 
     #[test]
+    fn strata_recipes_run_on_linux_and_windows() {
+        let win = |ram: f64, vram: f64| Specs { os: "Windows 11".into(), cpu: "x".into(), threads: 24, ram_gib: ram, gpus: vec![Gpu { name: "g".into(), vram_gib: Some(vram) }] };
+        for id in ["qwen4-35b-a3b-vulkan-16g", "qwen4-35b-a3b-vulkan-8g"] {
+            let r = by_id(id);
+            assert!(r.fits(&machine(r.needs.vram_gib, 32.0)).is_ok(), "{id} linux");
+            assert!(r.fits(&win(32.0, r.needs.vram_gib)).is_ok(), "{id} windows");
+            let w = r.engine.windows.as_ref().unwrap();
+            assert!(w.url.ends_with("-windows-x86_64.exe") && w.url != r.engine.url && w.sha256 != r.engine.sha256);
+        }
+        assert!(by_id("qwen4-35b-a3b-vulkan-16g").fits(&Specs { os: "macOS 15".into(), ..win(32.0, 16.0) }).unwrap_err().contains("linux or windows"));
+    }
+
+    #[test]
     fn refuses_bad_recipes() {
         let good = EMBEDDED.iter().find(|(n, _)| n.contains("16g")).unwrap().1;
         for (from, to) in [
             ("https://github.com/RustingStudio", "https://evil.example/RustingStudio"),
             ("id = \"qwen4-35b-a3b-vulkan-16g\"", "id = \"../x\""),
             ("52ada220", "zzzzzzzz"),
+            ("936f99ac", "zzzzzzzz"),
+            ("os = [\"linux\", \"windows\"]", "os = [\"linux\", \"beos\"]"),
         ] {
             assert!(Recipe::parse(&good.replacen(from, to, 1)).is_err(), "{from}");
         }

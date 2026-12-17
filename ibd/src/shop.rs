@@ -264,10 +264,10 @@ async fn download(recipe: &Recipe, dir: &Path, job: &Job) -> Result<()> {
     job.set("checking", "", "Asking the download servers how big each file is");
     std::fs::create_dir_all(dir.join("engine"))?;
     let mut items = vec![Item {
-        url: recipe.engine.url.clone(),
-        dest: dir.join("engine").join(recipe.engine.name.to_lowercase()),
+        url: recipe.engine.build().0.to_string(),
+        dest: dir.join("engine").join(recipe.engine.file_name()),
         size: 0,
-        sha256: Some(recipe.engine.sha256.clone()),
+        sha256: Some(recipe.engine.build().1.to_string()),
         exec: true,
     }];
     for f in &recipe.files {
