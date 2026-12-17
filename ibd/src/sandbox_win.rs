@@ -169,7 +169,14 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
             "the model's outbound connections aren't blocked yet. Run `ibd sandbox-setup` once as \
              administrator (or let the app do it), then try again"
         ),
-        Err(r) => bail!("couldn't read the network filters ({r:#x}), so the model's network isolation can't be confirmed"),
+        Err(r) => bail!(
+            "couldn't read the network filters ({r:#x}), so the model's network isolation can't be confirmed{}",
+            if r == 5 {
+                ". Run `ibd sandbox-setup` once as administrator (or press Allow required permissions in the app) to let this account read them"
+            } else {
+                ""
+            }
+        ),
     }
     trace("grants");
     grant_paths(spec, sid)?;
@@ -609,7 +616,8 @@ mod wfp {
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
                 FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0,
-                FwpmFilterGetByKey0, FwpmFreeMemory0, FwpmSubLayerAdd0, FwpmSubLayerGetByKey0,
+                FwpmFilterGetByKey0, FwpmFilterSetSecurityInfoByKey0, FwpmFreeMemory0, FwpmSubLayerAdd0,
+                FwpmSubLayerGetByKey0,
                 FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
             },
             Security::PSID,
@@ -774,7 +782,45 @@ mod wfp {
             }
         }
         let r = unsafe { FwpmTransactionCommit0(engine.0) };
-        if r != 0 { Err(r) } else { Ok(()) }
+        if r != 0 {
+            return Err(r);
+        }
+        // Filters, new or from an earlier setup, must be readable by ordinary users: ibd runs
+        // unelevated and checks them before every start.
+        for (key, ..) in FILTERS {
+            make_readable(&engine, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Administrators and SYSTEM keep full control; everyone else may only read the filter.
+    /// By default a standard user gets "access denied" (0x5) when reading filters.
+    fn make_readable(engine: &Engine, key: &GUID) -> Result<(), u32> {
+        use windows::Win32::Security::{
+            Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+            GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+        // FWPM_ACTRL_ALL = 0x7FF; FWPM_ACTRL_OPEN | ENUM | READ = 0x40 | 0x20 | 0x80.
+        let sddl = wide("D:(A;;0x7ff;;;BA)(A;;0x7ff;;;SY)(A;;0xe0;;;WD)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)
+        }
+        .map_err(|e| e.code().0 as u32)?;
+        let mut present = windows::core::BOOL(0);
+        let mut defaulted = windows::core::BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let got = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+        let r = match got {
+            Ok(()) if present.as_bool() && !dacl.is_null() => unsafe {
+                FwpmFilterSetSecurityInfoByKey0(engine.0, Some(key), DACL_SECURITY_INFORMATION.0, None, None, Some(dacl), None)
+            },
+            _ => 1338, // ERROR_INVALID_SECURITY_DESCR
+        };
+        unsafe {
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
+        }
+        if r == 0 { Ok(()) } else { Err(r) }
     }
 }
 

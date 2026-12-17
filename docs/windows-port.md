@@ -345,8 +345,11 @@ the policy is settled.
   starts, can listen, cannot connect out (even to loopback), cannot read the user's profile,
   and the model cannot be opened with `PROCESS_VM_READ` or `WRITE_DAC` by another program of
   the same user (an elevated administrator holding SeDebugPrivilege still can). Still
-  unverified: a non-administrator reading the filters (the runner is an administrator), a
-  GPU, and the pagefile/hibernation checks.
+  unverified: a GPU and the pagefile/hibernation checks.
+- A real machine showed that a non-administrator gets `0x5` (access denied) reading the
+  filters, which stopped the model from starting. `sandbox-setup` now sets each filter's
+  DACL (administrators/SYSTEM full, everyone else read), also on filters from an older
+  setup, so it has to be run once more after updating.
 - What the runner taught us, now in the code: the AppContainer profile must be *created*
   (deriving its SID does not create it, and a process cannot start in a container that does
   not exist); the container needs `privateNetworkClientServer` and a WFP permit filter in a
