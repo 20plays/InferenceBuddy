@@ -382,6 +382,84 @@ pub fn hibernation_off() -> bool {
 }
 
 
+const FS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\FileSystem";
+
+/// Does Windows encrypt the pagefile with a key that is new at every boot? Then what lands on
+/// disk can't be read after a restart. The setting is only read at boot, so it counts only if
+/// it was in place before this boot (the key hasn't been written since). Fails closed.
+pub fn pagefile_encrypted() -> bool {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::{Registry::RegQueryInfoKeyW, SystemInformation::GetSystemTimeAsFileTime},
+    };
+    if reg_dword(FS_KEY, "NtfsEncryptPagingFile") != Some(1) {
+        return false;
+    }
+    let sub = wide(FS_KEY);
+    let mut key = Default::default();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), None, KEY_READ, &mut key) }.0 != ERROR_SUCCESS.0 {
+        return false;
+    }
+    let mut written = FILETIME::default();
+    let r = unsafe { RegQueryInfoKeyW(key, None, None, None, None, None, None, None, None, None, None, Some(&mut written)) };
+    let _ = unsafe { RegCloseKey(key) };
+    if r.0 != ERROR_SUCCESS.0 {
+        return false;
+    }
+    let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    let now = ticks(unsafe { GetSystemTimeAsFileTime() });
+    let boot = now.saturating_sub(unsafe { GetTickCount64() } * 10_000);
+    ticks(written) < boot
+}
+
+/// Is the system drive protected by BitLocker (or Device Encryption)? Then the pagefile and
+/// hibernation file are encrypted at rest too. Fails closed when Windows doesn't say.
+pub fn system_drive_encrypted() -> bool {
+    reg_dword(r"SYSTEM\CurrentControlSet\Control\BitLockerStatus", "BootStatus") == Some(1)
+}
+
+/// Is nothing readable left on disk from the model's memory? Either the pagefile is off or
+/// encrypted, and hibernation is off or the drive is encrypted.
+pub fn swap_unreadable() -> bool {
+    (pagefile_off() || pagefile_encrypted() || system_drive_encrypted())
+        && (hibernation_off() || system_drive_encrypted())
+}
+
+/// Elevated, once: encrypt the pagefile (takes effect after a restart) and, when the drive
+/// isn't encrypted, turn hibernation off. Returns what it did, for the setup log.
+pub fn secure_swap(log: &dyn Fn(&str)) -> Result<(), String> {
+    use windows::Win32::System::Registry::{RegSetKeyValueW, REG_DWORD};
+    if pagefile_off() || pagefile_encrypted() || system_drive_encrypted() {
+        log("the pagefile is already off, encrypted or on an encrypted drive");
+    } else {
+        let sub = wide(FS_KEY);
+        let name = wide("NtfsEncryptPagingFile");
+        let one = 1u32.to_le_bytes();
+        let r = unsafe {
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), PCWSTR(name.as_ptr()), REG_DWORD.0, Some(one.as_ptr().cast()), 4)
+        };
+        if r.0 != ERROR_SUCCESS.0 {
+            return Err(format!("encrypting the pagefile failed ({})", r.0));
+        }
+        log("pagefile encryption turned on; restart Windows (Restart, not Shut down) to apply it");
+    }
+    if hibernation_off() || system_drive_encrypted() {
+        log("hibernation is already off or the drive is encrypted");
+    } else {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("powercfg")
+            .args(["/h", "off"])
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|e| format!("turning hibernation off failed: {e}"))?;
+        if !out.success() {
+            return Err(format!("turning hibernation off failed ({out})"));
+        }
+        log("hibernation turned off");
+    }
+    Ok(())
+}
+
 /// (model pid, other pid) for debuggers or processes holding a memory-read handle.
 pub fn traced_processes(pid: u32) -> Vec<(i32, i32)> {
     let mut out = Vec::new();

@@ -19,7 +19,7 @@ pub const CHECKS: &[(&str, &str)] = &[
         "sandboxed",
         "the model can't create files or use the network (Landlock on Linux, an AppContainer on Windows); it may only update the files listed",
     ),
-    ("no_swap", "prompts can't be swapped to disk (no pagefile or hibernate file on Windows; encrypted swap and a FileVault disk on macOS)"),
+    ("no_swap", "prompts can't be swapped to disk readably (on Windows: pagefile off or encrypted, hibernation off or an encrypted drive; encrypted swap and a FileVault disk on macOS)"),
     ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1, a per-process DACL on Windows, SIP on with Developer Tools security off on macOS)"),
     ("api_key", "other programs on the machine can't use the model's API"),
     ("no_debugger", "no debugger has attached to the model in the last 30 days"),
@@ -179,11 +179,12 @@ pub fn disk_swap() -> bool {
     !(swap_ok && sleep_ok)
 }
 
-/// Windows: conservative until the pagefile/hibernation check is wired in. A stock machine
-/// has both, so `no_swap` fails closed.
+/// Windows can't turn swap off for one process, so (as on macOS) the question is whether what
+/// lands on disk is unreadable: pagefile off or encrypted, hibernation off or the drive
+/// encrypted. A stock machine with BitLocker/Device Encryption already passes.
 #[cfg(windows)]
 pub fn disk_swap() -> bool {
-    !(crate::platform_win::pagefile_off() && crate::platform_win::hibernation_off())
+    !crate::platform_win::swap_unreadable()
 }
 
 /// Processes in the process group `pgid` that have a tracer (debugger, strace) attached:

@@ -269,10 +269,11 @@ mod windows {
     /// setting rather than a per-process scope: off means no pagefile and no hibernation
     /// file, for the model and for ibd alike.
     pub fn swap_off_for(_pid: u32) -> bool {
-        crate::platform_win::pagefile_off() && crate::platform_win::hibernation_off()
+        crate::platform_win::swap_unreadable()
     }
 
-    /// ibd cannot turn swap off by itself on Windows; the owner does it once in Settings.
+    /// ibd cannot turn swap off by itself on Windows; the one-time elevated setup encrypts the
+    /// pagefile instead.
     #[allow(dead_code)] // main.rs only re-runs itself inside a scope on Linux.
     pub fn swap_scope_works() -> bool {
         false
@@ -280,7 +281,7 @@ mod windows {
 
     /// What the owner can do about `no_swap`.
     pub fn swap_hint() -> &'static str {
-        " (turn the pagefile and hibernation off in Windows settings, then restart Windows)"
+        " (restart Windows once, after pressing Allow required permissions: that encrypts the pagefile)"
     }
 
     pub fn own_exe() -> Result<PathBuf> {

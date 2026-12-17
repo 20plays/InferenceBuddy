@@ -356,3 +356,11 @@ the policy is settled.
   high-priority sublayer before ibd can connect to its listener (the loopback exemption alone
   lets the container connect out, not ibd connect in); folder DACLs must be edited through a
   handle (SetNamedSecurityInfo re-propagates through whole trees and took minutes).
+
+- **Swap on Windows (no_swap).** Turning the pagefile off for the whole machine is too much to
+  ask, so the check follows macOS: what lands on disk must be unreadable. Pagefile off, or
+  encrypted (`NtfsEncryptPagingFile`, in place before this boot), or the system drive under
+  BitLocker/Device Encryption (`BitLockerStatus\BootStatus`); and hibernation off or the
+  drive encrypted. The one-time elevated setup turns on pagefile encryption and, only when
+  the drive isn't encrypted, turns hibernation off; a restart applies the pagefile setting.
+  Unverified on a real machine: the BitLocker registry value and the boot-time comparison.
