@@ -536,7 +536,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         } else {
             (Duration::from_secs(cfg.owner.keep_serving_s), Duration::from_secs(cfg.owner.finish_running_s))
         };
-        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, models_file, keep_serving, finish_running,
+        let ctl = owner::Controller { shared: shared.clone(), runtime: rt, models_file, keep_serving, finish_running, share_now: share_now.clone(),
             // Light mode measures the GPU itself, without the model's own use.
             gpu_busy_max: if force_idle || light { None } else { cfg.owner.gpu_busy_max },
             owner_max: cfg.owner.max_concurrent,

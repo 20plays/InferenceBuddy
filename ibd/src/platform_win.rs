@@ -213,13 +213,29 @@ pub fn gpu_busy_percent() -> Option<u8> {
     if r != 0 {
         return None;
     }
-    let mut total = 0.0;
+    // Instances are one per process and engine, e.g.
+    // "pid_1234_luid_0x00000000_0x0000AB12_phys_0_eng_0_engtype_3D". Adding them all up counts
+    // the desktop compositor, browsers and video playback on top of each other and reads
+    // "busy" on a GPU that is mostly idle. Task Manager adds up the processes of one engine
+    // and shows the busiest engine; do the same. Copy and video engines are left out: they
+    // don't slow the model down much.
+    let mut engines: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     for i in 0..count as usize {
         let item = unsafe { &*items.add(i) };
-        if item.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA {
-            total += unsafe { item.FmtValue.Anonymous.doubleValue };
+        if item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA {
+            continue;
         }
+        let name = unsafe { item.szName.to_string() }.unwrap_or_default();
+        let Some(engine) = name.split_once("_luid_").map(|(_, rest)| rest.to_string()) else { continue };
+        let kind = engine.rsplit("_engtype_").next().unwrap_or("").to_ascii_lowercase();
+        if kind.starts_with("copy") || kind.starts_with("videodecode") || kind.starts_with("videoencode")
+            || kind.starts_with("videoprocessing")
+        {
+            continue;
+        }
+        *engines.entry(engine).or_insert(0.0) += unsafe { item.FmtValue.Anonymous.doubleValue };
     }
+    let total = engines.values().cloned().fold(0.0, f64::max);
     Some(total.clamp(0.0, 100.0).round() as u8)
 }
 

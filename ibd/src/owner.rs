@@ -515,6 +515,8 @@ pub struct Controller {
     pub keep_serving: Duration,
     pub finish_running: Duration,
     pub gpu_busy_max: Option<u8>,
+    /// The owner pressed "load now": don't wait for the GPU to be quiet.
+    pub share_now: Arc<tokio::sync::watch::Sender<bool>>,
     /// The owner's explicit concurrency setting, or None to follow the runtime's slots.
     pub owner_max: Option<u32>,
     /// Where the runtime's model ids are remembered between runs.
@@ -595,6 +597,7 @@ impl Controller {
                         .unwrap_or_default();
                     self.shared.set_status(format!("not sharing until {until}: a debugger attached to the model"));
                 } else if let Some(max) = self.gpu_busy_max
+                    && !*self.share_now.borrow()
                     && let Some(busy) = crate::idle::gpu_busy_percent()
                     && busy > max
                 {
