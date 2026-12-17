@@ -2,19 +2,20 @@
 # See recipes/README.md for what each field means and how to add yours.
 
 id = "qwen4-35b-a3b-vulkan-16g"
-name = "Qwen4 35B-A3B, vision, 262K context"
+name = "Qwen4 35B-A3B uncensored, vision, 262K context (16 GB GPU)"
 summary = "A large mixture-of-experts model (uncensored fine-tune, IQ3_XXS) that runs on one 16 GB GPU with 32 GB of RAM. About 85 tokens per second."
 author = "20plays"
 model = "Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS"
 
 notes = [
-  "Set the CPU power profile to performance: it was worth about 75 to 88 tokens per second.",
+  "Set the CPU power profile to performance (on Windows, the High performance power plan): it was worth about 75 to 88 tokens per second.",
+  "Windows support is new: the Windows build of the engine hasn't been timed on this recipe yet. The speeds below are from Linux.",
   "Handles one request at a time; more wait in line.",
   "After a GPU hang, reboot before trying again.",
 ]
 
 [needs]
-os = "linux"
+os = ["linux", "windows"]
 vram_gib = 16      # the largest GPU's memory
 ram_gib = 32
 disk_gib = 60
@@ -35,6 +36,11 @@ name = "RustingStrata"
 version = "1.8.2"
 url = "https://github.com/RustingStudio/RustingStrata/releases/download/v1.8.2/rustingstrata-linux-x86_64"
 sha256 = "52ada220b4dcef5f6aff731ed013ce2900cd9c7e159bdd3b17dae1e32fcac3e4"
+
+# The same engine version for Windows.
+[engine.windows]
+url = "https://github.com/RustingStudio/RustingStrata/releases/download/v1.8.2/rustingstrata-windows-x86_64.exe"
+sha256 = "936f99ac0a8bb0dfaa409909789e60f84eec350db93e9d78d9e7430de6249588"
 
 # Downloaded next to each other in the recipe's folder. Hugging Face reports each file's
 # SHA-256, which the download is checked against.
