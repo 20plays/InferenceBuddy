@@ -25,8 +25,11 @@ read or write the home folder. What CI cannot check is a real model on the GPU: 
 and Mach services are allowed broadly for now, to be narrowed once denials can be watched on a Mac
 (`log stream --predicate 'eventMessage CONTAINS "deny("'`).
 
-Two of the six privacy checks still fail (`no_swap`, `ptrace_restricted`), so a Mac does not share.
-That is the existing fail-closed rule, not a macOS special case.
+The two postures a Mac can't set are now read from the system, and fail closed if unreadable:
+`no_swap` passes when swap reports "(encrypted)" and the sleep image can't be read (hibernate mode 0
+or FileVault on); `ptrace_restricted` passes with SIP on and Developer Tools security off
+(`DevToolsSecurity -status`). Both come from Apple's documented behaviour and have not been measured
+on a real Mac, so a Mac that passes should be spot-checked (e.g. `lldb -p` the model as the same user).
 
 Open decisions for the owner:
 

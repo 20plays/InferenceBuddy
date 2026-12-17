@@ -19,8 +19,8 @@ pub const CHECKS: &[(&str, &str)] = &[
         "sandboxed",
         "the model can't create files or use the network (Landlock on Linux, an AppContainer on Windows); it may only update the files listed",
     ),
-    ("no_swap", "prompts can't be swapped to disk (no pagefile or hibernate file on Windows)"),
-    ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1, or a per-process DACL on Windows)"),
+    ("no_swap", "prompts can't be swapped to disk (no pagefile or hibernate file on Windows; encrypted swap and a FileVault disk on macOS)"),
+    ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1, a per-process DACL on Windows, SIP on with Developer Tools security off on macOS)"),
     ("api_key", "other programs on the machine can't use the model's API"),
     ("no_debugger", "no debugger has attached to the model in the last 30 days"),
 ];
@@ -93,12 +93,57 @@ pub fn ptrace_scope() -> u8 {
         .unwrap_or(0)
 }
 
-/// macOS has no Yama. Whether another program of the owner can read the model's memory
-/// (task_for_pid) hasn't been verified on a real Mac, so this reports 0: the check fails
-/// and the machine doesn't share, rather than claim a protection nobody has measured.
+/// macOS has no Yama. What it has: with System Integrity Protection on and Developer Tools
+/// security off, a program of the owner can't get another process's task port
+/// (`task_for_pid`) without an admin password prompt. Anything we can't read counts as "no"
+/// (0), so the check fails closed. (Reasoned from Apple's documented behaviour; not yet
+/// measured on a real Mac.)
 #[cfg(target_os = "macos")]
 pub fn ptrace_scope() -> u8 {
-    0
+    let run = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    let sip = run("/usr/bin/csrutil", &["status"]).is_some_and(|t| mac_sip_enabled(&t));
+    let dev = run("/usr/sbin/DevToolsSecurity", &["-status"]).is_some_and(|t| mac_devtools_off(&t));
+    u8::from(sip && dev)
+}
+
+/// `csrutil status`: "System Integrity Protection status: enabled."
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_sip_enabled(out: &str) -> bool {
+    let o = out.to_lowercase();
+    o.contains("status: enabled") && !o.contains("custom configuration")
+}
+
+/// `DevToolsSecurity -status`: "Developer mode is currently disabled."
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_devtools_off(out: &str) -> bool {
+    out.to_lowercase().contains("currently disabled")
+}
+
+/// `sysctl vm.swapusage`: "total = 2048.00M  used = 1.00M  free = 2047.00M  (encrypted)".
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_swap_encrypted(out: &str) -> bool {
+    out.contains("(encrypted)")
+}
+
+/// `fdesetup status`: "FileVault is On."
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_filevault_on(out: &str) -> bool {
+    out.contains("FileVault is On")
+}
+
+/// `pmset -g`: " hibernatemode  3". Mode 0 never writes memory to disk.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_hibernate_off(out: &str) -> bool {
+    out.lines().any(|l| {
+        let mut w = l.split_whitespace();
+        w.next() == Some("hibernatemode") && w.next() == Some("0")
+    })
 }
 
 /// Windows has no Yama. The equivalent is the per-process DACL set by the sandbox, so this
@@ -116,11 +161,22 @@ pub fn disk_swap() -> bool {
         .unwrap_or(false)
 }
 
-/// macOS always swaps (to an encrypted volume) and offers no way to turn that off for one
-/// process, so `no_swap` fails closed here.
+/// macOS can't turn swap off for one process, so the question is whether what lands on
+/// disk is unreadable: swap must report "(encrypted)" and a sleep image (hibernate mode
+/// other than 0) must sit on a FileVault disk. Anything unreadable counts as swapping.
 #[cfg(target_os = "macos")]
 pub fn disk_swap() -> bool {
-    true
+    let run = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let swap_ok = run("/usr/sbin/sysctl", &["vm.swapusage"]).is_some_and(|t| mac_swap_encrypted(&t));
+    let sleep_ok = run("/usr/bin/pmset", &["-g"]).is_some_and(|t| mac_hibernate_off(&t))
+        || run("/usr/bin/fdesetup", &["status"]).is_some_and(|t| mac_filevault_on(&t));
+    !(swap_ok && sleep_ok)
 }
 
 /// Windows: conservative until the pagefile/hibernation check is wired in. A stock machine
@@ -159,8 +215,8 @@ pub fn traced_in_group(pgid: i32) -> Vec<(i32, i32)> {
     found
 }
 
-/// macOS: no way to list tracers without a debugger entitlement, so none are reported.
-/// `ptrace_restricted` fails closed on macOS anyway.
+/// macOS: no way to list tracers without a debugger entitlement, so none are reported;
+/// `ptrace_restricted` (SIP on, Developer Tools security off) stands in for it.
 #[cfg(target_os = "macos")]
 pub fn traced_in_group(_pgid: i32) -> Vec<(i32, i32)> {
     Vec::new()
@@ -230,5 +286,21 @@ mod tests {
         assert!(p.check("sandboxed"));
         p.writes.push("~/.cache/x/".into());
         assert_eq!(p.missing(), vec!["sandboxed", "api_key"]);
+    }
+
+    #[test]
+    fn mac_command_output_is_read_strictly() {
+        assert!(mac_sip_enabled("System Integrity Protection status: enabled.\n"));
+        assert!(!mac_sip_enabled("System Integrity Protection status: disabled.\n"));
+        assert!(!mac_sip_enabled("unknown (Custom Configuration).\nstatus: enabled"));
+        assert!(!mac_sip_enabled(""));
+        assert!(mac_devtools_off("Developer mode is currently disabled."));
+        assert!(!mac_devtools_off("Developer mode is currently enabled."));
+        assert!(mac_swap_encrypted("total = 2048.00M  used = 1.00M  free = 2047.00M  (encrypted)"));
+        assert!(!mac_swap_encrypted("total = 2048.00M  used = 1.00M  free = 2047.00M"));
+        assert!(mac_filevault_on("FileVault is On.\n"));
+        assert!(!mac_filevault_on("FileVault is Off.\n"));
+        assert!(mac_hibernate_off(" standby 1\n hibernatemode  0\n"));
+        assert!(!mac_hibernate_off(" hibernatemode  3\n"));
     }
 }
