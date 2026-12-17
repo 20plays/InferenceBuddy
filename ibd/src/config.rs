@@ -221,6 +221,16 @@ pub struct OwnerConfig {
     pub idle_mode: IdleMode,
     /// Don't load the model while the GPU is busier than this (percent). None = no check.
     pub gpu_busy_max: Option<u8>,
+    /// mode = "light": the model may load while everything else on this machine uses at
+    /// most this much GPU (percent, not counting the model itself)...
+    pub light_gpu_max: u8,
+    /// ...and this much CPU (percent).
+    pub light_cpu_max: u8,
+    /// ...for this long. Then the model loads.
+    pub light_load_s: u64,
+    /// mode = "light": once other programs use more than twice those limits (or memory runs
+    /// short) for this long, the model unloads.
+    pub light_unload_s: u64,
     /// When the owner expects the machine to be free (shown to friends next to the
     /// real history).
     pub schedule: Vec<crate::schedule::Window>,
@@ -244,6 +254,9 @@ pub enum ShareMode {
     Idle,
     Always,
     OnDemand,
+    /// A desktop in use but not working hard: load while the rest of the machine is light
+    /// (a video, a call), unload when something heavy (a game, a render) starts.
+    Light,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -268,6 +281,10 @@ impl Default for OwnerConfig {
             runtime: None,
             idle_mode: IdleMode::Input,
             gpu_busy_max: Some(30),
+            light_gpu_max: 25,
+            light_cpu_max: 50,
+            light_load_s: 60,
+            light_unload_s: 5,
             schedule: Vec::new(),
             max_concurrent: None,
             max_queue: 8,
@@ -348,6 +365,9 @@ pub struct RuntimeProfile {
     pub refuse_if_running: Vec<String>,
     /// Managed profiles only: don't start unless this much VRAM is free (amdgpu).
     pub vram_needed_mib: Option<u64>,
+    /// Free RAM the model needs to load. Only mode = "light" checks it, before loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_needed_mib: Option<u64>,
     /// Managed profiles only: lock the runtime down with Landlock (no writing files, no
     /// network except listening on its own port). Default true.
     #[serde(default = "default_true")]
@@ -446,9 +466,16 @@ enabled = true
 #                       # "always": a server that shares all the time, model kept loaded
 #                       # "on_demand": a server that loads the model when a request comes
 #                       #   in and unloads it after unload_after_s without requests
+#                       # "light": a desktop in use but not working hard (a video, a call):
+#                       #   loads the model while everything else uses little, unloads it
+#                       #   as soon as a game or render needs the machine (see light_*)
 # unload_after_s = 600
 idle_after_s = 300     # desktop idle this long -> load the model (mode = "idle")
 session_max_s = 600    # one request may run at most this long
+# light_gpu_max = 25     # mode = "light": load while other programs use at most this much GPU (%)
+# light_cpu_max = 50     #   ... and CPU (%), for light_load_s seconds
+# light_load_s = 60     # at least 60
+# light_unload_s = 5     # unload when they use over twice that (or memory runs short) this long
 gpu_busy_max = 30      # don't load the model while the GPU is busier than this (%)
 
 # What counts as idle:
@@ -583,6 +610,10 @@ pub struct Settings {
     pub finish_running_s: u64,
     pub session_max_s: u64,
     pub gpu_busy_max: Option<u8>,
+    pub light_gpu_max: u8,
+    pub light_cpu_max: u8,
+    pub light_load_s: u64,
+    pub light_unload_s: u64,
     pub schedule: Vec<crate::schedule::Window>,
     pub price_per_kwh: Option<f64>,
     pub currency: String,
@@ -627,6 +658,10 @@ impl Settings {
             finish_running_s: o.finish_running_s,
             session_max_s: o.session_max_s,
             gpu_busy_max: o.gpu_busy_max,
+            light_gpu_max: o.light_gpu_max,
+            light_cpu_max: o.light_cpu_max,
+            light_load_s: o.light_load_s,
+            light_unload_s: o.light_unload_s,
             schedule: o.schedule.clone(),
             price_per_kwh: e.price_per_kwh,
             currency: e.currency.clone(),
@@ -663,8 +698,10 @@ impl Settings {
         if self.mode != running.mode {
             v.push("mode");
         }
-        if (self.idle_after_s, self.idle_mode, self.keep_serving_s, self.finish_running_s, self.session_max_s, self.gpu_busy_max)
-            != (running.idle_after_s, running.idle_mode, running.keep_serving_s, running.finish_running_s, running.session_max_s, running.gpu_busy_max)
+        if (self.idle_after_s, self.idle_mode, self.keep_serving_s, self.finish_running_s, self.session_max_s, self.gpu_busy_max,
+            self.light_gpu_max, self.light_cpu_max, self.light_load_s, self.light_unload_s)
+            != (running.idle_after_s, running.idle_mode, running.keep_serving_s, running.finish_running_s, running.session_max_s, running.gpu_busy_max,
+            running.light_gpu_max, running.light_cpu_max, running.light_load_s, running.light_unload_s)
         {
             v.push("idle rules");
         }

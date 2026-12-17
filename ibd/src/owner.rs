@@ -30,6 +30,8 @@ use crate::{
 pub struct OwnerShared {
     available: AtomicBool,
     inflight: AtomicUsize,
+    /// The model's process group while it is loaded (light mode leaves it out of its measurements).
+    pub model_pgid: std::sync::atomic::AtomicI32,
     /// Running requests per person (key), for each friend's live power draw.
     inflight_by: Mutex<std::collections::HashMap<String, usize>>,
     cancel: Mutex<CancellationToken>,
@@ -108,6 +110,7 @@ impl OwnerShared {
         Ok(Arc::new(Self {
             available: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
+            model_pgid: std::sync::atomic::AtomicI32::new(0),
             inflight_by: Mutex::new(Default::default()),
             cancel: Mutex::new(CancellationToken::new()),
             status: Mutex::new("waiting for idle".into()),
@@ -302,6 +305,7 @@ impl OwnerShared {
             crate::config::ShareMode::Idle => "idle",
             crate::config::ShareMode::Always => "always",
             crate::config::ShareMode::OnDemand => "on_demand",
+            crate::config::ShareMode::Light => "light",
         }
         .into()
     }
@@ -638,6 +642,7 @@ impl Controller {
                             }
                             *self.shared.models.lock().unwrap() = models;
                             *self.shared.cancel.lock().unwrap() = CancellationToken::new();
+                            self.shared.model_pgid.store(self.runtime.pgid().unwrap_or(0), Ordering::SeqCst);
                             self.shared.loaded.store(true, Ordering::SeqCst);
                             self.shared.note_load_time(
                                 load_started.elapsed().as_secs().min(u32::MAX as u64) as u32,

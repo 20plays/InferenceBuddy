@@ -45,6 +45,14 @@ pub struct Needs {
     pub vram_gib: f64,
     pub ram_gib: f64,
     pub disk_gib: f64,
+    /// Free video memory the model takes when loaded. Optional: when set, the model isn't
+    /// started without it.
+    #[serde(default)]
+    pub load_vram_gib: Option<f64>,
+    /// Free RAM the model takes when loaded; light mode waits until that much is free.
+    /// Default: 60% of `ram_gib`.
+    #[serde(default)]
+    pub load_ram_gib: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -224,7 +232,8 @@ impl Recipe {
             stop_timeout_s: 15,
             manage: true,
             refuse_if_running: Vec::new(),
-            vram_needed_mib: None,
+            vram_needed_mib: self.needs.load_vram_gib.map(|g| (g * 1024.0) as u64),
+            ram_needed_mib: Some((self.needs.load_ram_gib.unwrap_or(self.needs.ram_gib * 0.6) * 1024.0) as u64),
             sandbox: true,
             read: vec![dir.display().to_string()],
             write: Vec::new(),

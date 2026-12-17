@@ -447,6 +447,10 @@ export component AppWindow inherits Window {
     in-out property <string> finish-s;
     in-out property <string> session-min;
     in-out property <string> gpu-max;
+    in-out property <string> light-gpu;
+    in-out property <string> light-cpu;
+    in-out property <string> light-load-s;
+    in-out property <string> light-unload-s;
     in property <[WinRow]> schedule;
     in-out property <bool> editor-open;
     in-out property <int> ed-kind; // 0 llama.cpp, 1 own command, 2 already running
@@ -1950,14 +1954,22 @@ export component AppWindow inherits Window {
                                 padding-bottom: 12px;
                                 FormRow {
                                     label: "Share";
-                                    help: mode-index == 0 ? "Loads the model when you step away from this computer and stops when you come back." : mode-index == 1 ? "Keeps the model loaded all the time. For a server." : "Loads the model when someone asks and unloads it when it's quiet. For a server.";
+                                    help: mode-index == 0 ? "Loads the model when you step away from this computer and stops when you come back." : mode-index == 1 ? "Loads the model while you're using the computer for light things (a video, a call) and unloads it the moment a game or something heavy needs it." : mode-index == 2 ? "Keeps the model loaded all the time. For a server." : "Loads the model when someone asks and unloads it when it's quiet. For a server.";
                                     control-width: 440px;
-                                    Segmented { options: ["While I'm away", "Always", "When asked"]; current <=> mode-index; }
+                                    Segmented { options: ["While I'm away", "When I'm not busy", "Always", "When asked"]; current <=> mode-index; }
                                 }
                                 if mode-index == 0: Divider { }
                                 if mode-index == 0: FormRow { label: "I'm away after"; help: "No keyboard or mouse for this long."; Field { text <=> idle-min; input-type: decimal; suffix: "minutes"; } }
-                                if mode-index == 2: Divider { }
-                                if mode-index == 2: FormRow { label: "Unload after"; help: "With no requests for this long."; Field { text <=> unload-min; input-type: decimal; suffix: "minutes"; } }
+                                if mode-index == 3: Divider { }
+                                if mode-index == 3: FormRow { label: "Unload after"; help: "With no requests for this long."; Field { text <=> unload-min; input-type: decimal; suffix: "minutes"; } }
+                                if sh-more && mode-index == 1: Divider { }
+                                if sh-more && mode-index == 1: FormRow { label: "Load when other programs use under"; help: "GPU use, not counting the model itself."; Field { text <=> light-gpu; input-type: number; suffix: "%"; } }
+                                if sh-more && mode-index == 1: Divider { }
+                                if sh-more && mode-index == 1: FormRow { label: "...and under"; help: "Processor use, not counting the model itself."; Field { text <=> light-cpu; input-type: number; suffix: "%"; } }
+                                if sh-more && mode-index == 1: Divider { }
+                                if sh-more && mode-index == 1: FormRow { label: "...for"; help: "Then the model loads."; Field { text <=> light-load-s; input-type: number; suffix: "seconds"; } }
+                                if sh-more && mode-index == 1: Divider { }
+                                if sh-more && mode-index == 1: FormRow { label: "Unload when others use over twice that for"; help: "Or when free memory runs short. Friends' running requests are cut."; Field { text <=> light-unload-s; input-type: number; suffix: "seconds"; } }
                                 if sh-more && mode-index == 0: Divider { }
                                 if sh-more && mode-index == 0: FormRow { label: "Also wait for games and videos"; help: "Don't count as away while an app keeps the screen awake. Some background apps do this too, so sharing may rarely start."; Toggle { checked <=> strict-idle; } }
                                 if sh-more && mode-index == 0: Divider { }
@@ -1967,7 +1979,7 @@ export component AppWindow inherits Window {
                                 if sh-more: Divider { }
                                 if sh-more: FormRow { label: "Longest single request"; Field { text <=> session-min; input-type: decimal; suffix: "minutes"; } }
                                 if sh-more: Divider { }
-                                if sh-more: FormRow { label: "Wait while the GPU is busier than"; help: "Something else is using it (a game, your own model). Leave empty to skip this check."; Field { text <=> gpu-max; input-type: number; suffix: "%"; placeholder: "no check"; } }
+                                if sh-more && mode-index != 1: FormRow { label: "Wait while the GPU is busier than"; help: "Something else is using it (a game, your own model). Leave empty to skip this check."; Field { text <=> gpu-max; input-type: number; suffix: "%"; placeholder: "no check"; } }
                                 if sh-more: Divider { }
                                 if sh-more: VerticalLayout {
                                     padding-top: 10px;
