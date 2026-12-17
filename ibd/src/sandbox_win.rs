@@ -826,12 +826,12 @@ mod wfp {
 
 /// One-time, elevated setup: create the profile and allow loopback for it.
 pub fn setup(log: &dyn Fn(&str)) -> Result<String> {
-    log("step 1/4: creating the model's AppContainer");
+    log("step 1/3: creating the model's AppContainer");
     let sid = ensure_container()?;
     let name = sid_string(sid)?;
     let mut count = 0u32;
     let mut list: *mut SID_AND_ATTRIBUTES = null_mut();
-    log("step 2/4: allowing the AppContainer to use loopback");
+    log("step 2/3: allowing the AppContainer to use loopback");
     let r = firewall::get(&mut count, &mut list);
     if r != 0 {
         return Err(anyhow::anyhow!("reading the loopback exemption list failed ({r})"));
@@ -853,7 +853,7 @@ pub fn setup(log: &dyn Fn(&str)) -> Result<String> {
     }
     // Experiments only (acceptance test): leave the connect filter out.
     log(if already { "loopback was already allowed" } else { "loopback allowed" });
-    log("step 3/4: blocking the model's outbound connections");
+    log("step 3/3: blocking the model's outbound connections");
     let filtered = if debug_flag("IBD_SANDBOX_NO_FILTERS") { Ok(()) } else { wfp::install(sid) };
     unsafe {
         let _ = LocalFree(Some(HLOCAL(list.cast())));
@@ -862,9 +862,6 @@ pub fn setup(log: &dyn Fn(&str)) -> Result<String> {
     filtered.map_err(|r| {
         anyhow::anyhow!("blocking the model's outbound connections failed ({r:#x}); run this as administrator")
     })?;
-    log("step 4/4: keeping swap unreadable (pagefile encryption, hibernation)");
-    // Swap: encrypt the pagefile and turn hibernation off, unless the drive is encrypted.
-    crate::platform_win::secure_swap(log).map_err(|e| anyhow::anyhow!("{e}; run this as administrator"))?;
     Ok(if already {
         format!("hosting setup is already in place (AppContainer {CONTAINER}, loopback allowed)")
     } else {

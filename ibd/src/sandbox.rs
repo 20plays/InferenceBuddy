@@ -272,8 +272,7 @@ mod windows {
         crate::platform_win::swap_unreadable()
     }
 
-    /// ibd cannot turn swap off by itself on Windows; the one-time elevated setup encrypts the
-    /// pagefile instead.
+    /// ibd doesn't change the owner's swap settings on Windows; it only checks them.
     #[allow(dead_code)] // main.rs only re-runs itself inside a scope on Linux.
     pub fn swap_scope_works() -> bool {
         false
@@ -281,7 +280,7 @@ mod windows {
 
     /// What the owner can do about `no_swap`.
     pub fn swap_hint() -> &'static str {
-        " (restart Windows once, after pressing Allow required permissions: that encrypts the pagefile)"
+        " (turn on Device Encryption or BitLocker for the system drive, or turn the pagefile and hibernation off, then restart Windows)"
     }
 
     pub fn own_exe() -> Result<PathBuf> {

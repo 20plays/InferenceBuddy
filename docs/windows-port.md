@@ -357,10 +357,9 @@ the policy is settled.
   lets the container connect out, not ibd connect in); folder DACLs must be edited through a
   handle (SetNamedSecurityInfo re-propagates through whole trees and took minutes).
 
-- **Swap on Windows (no_swap).** Turning the pagefile off for the whole machine is too much to
-  ask, so the check follows macOS: what lands on disk must be unreadable. Pagefile off, or
-  encrypted (`NtfsEncryptPagingFile`, in place before this boot), or the system drive under
+- **Swap on Windows (no_swap).** ibd never changes the owner's swap settings (turning the
+  pagefile off or encrypting it is too invasive, and encryption may be unsupported). The check
+  follows macOS: what lands on disk must be unreadable. Pagefile off or encrypted
+  (`NtfsEncryptPagingFile`, in place before this boot) or the system drive under
   BitLocker/Device Encryption (`BitLockerStatus\BootStatus`); and hibernation off or the
-  drive encrypted. The one-time elevated setup turns on pagefile encryption and, only when
-  the drive isn't encrypted, turns hibernation off; a restart applies the pagefile setting.
-  Unverified on a real machine: the BitLocker registry value and the boot-time comparison.
+  drive encrypted. Unverified on a real machine: the BitLocker registry value.

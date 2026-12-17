@@ -425,41 +425,6 @@ pub fn swap_unreadable() -> bool {
         && (hibernation_off() || system_drive_encrypted())
 }
 
-/// Elevated, once: encrypt the pagefile (takes effect after a restart) and, when the drive
-/// isn't encrypted, turn hibernation off. Returns what it did, for the setup log.
-pub fn secure_swap(log: &dyn Fn(&str)) -> Result<(), String> {
-    use windows::Win32::System::Registry::{RegSetKeyValueW, REG_DWORD};
-    if pagefile_off() || pagefile_encrypted() || system_drive_encrypted() {
-        log("the pagefile is already off, encrypted or on an encrypted drive");
-    } else {
-        let sub = wide(FS_KEY);
-        let name = wide("NtfsEncryptPagingFile");
-        let one = 1u32.to_le_bytes();
-        let r = unsafe {
-            RegSetKeyValueW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), PCWSTR(name.as_ptr()), REG_DWORD.0, Some(one.as_ptr().cast()), 4)
-        };
-        if r.0 != ERROR_SUCCESS.0 {
-            return Err(format!("encrypting the pagefile failed ({})", r.0));
-        }
-        log("pagefile encryption turned on; restart Windows (Restart, not Shut down) to apply it");
-    }
-    if hibernation_off() || system_drive_encrypted() {
-        log("hibernation is already off or the drive is encrypted");
-    } else {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new("powercfg")
-            .args(["/h", "off"])
-            .creation_flags(0x0800_0000)
-            .status()
-            .map_err(|e| format!("turning hibernation off failed: {e}"))?;
-        if !out.success() {
-            return Err(format!("turning hibernation off failed ({out})"));
-        }
-        log("hibernation turned off");
-    }
-    Ok(())
-}
-
 /// (model pid, other pid) for debuggers or processes holding a memory-read handle.
 pub fn traced_processes(pid: u32) -> Vec<(i32, i32)> {
     let mut out = Vec::new();
