@@ -149,8 +149,10 @@ PLISTEOF
         sips -s format icns "$tmp/icon.png" --out "$APP/Contents/Resources/InferenceBuddy.icns" >/dev/null 2>&1 || true
     fi
     say ""
-    say "InferenceBuddy $version is installed. Open it from Launchpad or Spotlight, or: open ~/Applications/InferenceBuddy.app"
+    say "InferenceBuddy $version is installed. Opening it now; later, find it in Launchpad or Spotlight."
     say "To have it start when you log in, turn that on in the app's Settings."
+    # Opening it for them is one step less; skipped when testing the script itself.
+    [ -n "${IB_NO_OPEN:-}" ] || open "$APP" >/dev/null 2>&1 || true
 elif [ "$mode" = desktop ]; then
     mkdir -p "$APPS" "$ICONS"
     cat > "$ICONS/inferencebuddy.svg" <<'SVG'

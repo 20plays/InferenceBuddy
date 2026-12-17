@@ -19,7 +19,9 @@ curl -fsSL https://github.com/20plays/InferenceBuddy/releases/latest/download/in
 
 It puts the programs in `~/.local/lib/inferencebuddy` and makes `~/Applications/InferenceBuddy.app`, so you can open it from Launchpad or Spotlight. To start it at login, use Settings in the app. Updates work the same way. To remove it, run the same command with `-s -- --uninstall`.
 
-A Mac can't share with friends yet (see [the macOS port](macos-port.md)); it can run models for you and use friends' machines.
+A Mac shares with friends only if the system shows it is safe to: swap is encrypted, and System Integrity Protection is on with Developer Tools security off (see [the macOS port](macos-port.md)). If a check fails, the app says which, and the Mac can still run models for you and use friends' machines.
+
+**Installing for someone else:** open Terminal (Spotlight, type "Terminal"), paste the command above, press Return. The app opens by itself when it finishes. Nothing is downloaded through a browser, so macOS shows no "unidentified developer" warning. If something goes wrong, ask them to send the `.log` files in `~/Library/Application Support/inferencebuddy`.
 
 ## On a desktop (Linux)
 
