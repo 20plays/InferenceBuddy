@@ -6,5 +6,5 @@ default-members = ["ibd"]
 
 [workspace.package]
 # One version for ibd and the app; release tags (v0.2.0) must match it.
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
