@@ -55,6 +55,24 @@ pub struct Posture {
     pub debugger_seen: Vec<i64>,
 }
 
+static ALLOWED: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Set from config.toml (`[privacy] allow_missing`).
+pub fn set_allowed(names: &[String]) {
+    *ALLOWED.write().unwrap() = names.to_vec();
+}
+
+/// Drop the checks this machine's config says it can do without.
+pub fn without_allowed(mut missing: Vec<&'static str>) -> Vec<&'static str> {
+    let allowed = ALLOWED.read().unwrap();
+    if allowed.iter().any(|a| a == "all") {
+        missing.clear();
+    } else {
+        missing.retain(|m| !allowed.iter().any(|a| a == m));
+    }
+    missing
+}
+
 impl Posture {
     pub fn check(&self, name: &str) -> bool {
         match name {

@@ -1389,7 +1389,7 @@ fn privacy_missing(s: &ClientState, peer: &Peer, info: &Info) -> Vec<&'static st
     if !missing.contains(&"no_debugger") && !s.presence.snoops().about_person(&peer.key).is_empty() {
         missing.push("no_debugger");
     }
-    missing
+    crate::privacy::without_allowed(missing)
 }
 
 /// Fields that identify the requester or ask the server to keep the request. The owner

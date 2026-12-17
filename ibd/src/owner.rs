@@ -608,7 +608,7 @@ impl Controller {
                     match self.runtime.start().await {
                         Ok(()) => {
                             self.update_privacy();
-                            let missing = self.shared.privacy.lock().unwrap().as_ref().map(|p| p.missing()).unwrap_or_default();
+                            let missing = crate::privacy::without_allowed(self.shared.privacy.lock().unwrap().as_ref().map(|p| p.missing()).unwrap_or_default());
                             if !missing.is_empty() {
                                 // Friends wouldn't send prompts anyway; say why instead.
                                 self.runtime.stop().await;

@@ -30,6 +30,18 @@ pub struct Config {
     pub update: UpdateConfig,
     #[serde(default)]
     pub awake: AwakeConfig,
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
+}
+
+/// Privacy checks this machine is willing to do without (for getting started, or among
+/// people who trust each other). The checks are still reported honestly; this only stops
+/// them from blocking sharing here (as the owner) or using a friend's machine (as a client).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Names from the checks list, e.g. ["no_swap", "ptrace_restricted"]; "all" skips every one.
+    pub allow_missing: Vec<String>,
 }
 
 /// Keeping the computer from sleeping (the app's "Keep my PC awake").
@@ -481,6 +493,10 @@ impl Friend {
 
 pub const DEFAULT_CONFIG: &str = r#"# InferenceBuddy daemon config
 
+# [privacy]
+# allow_missing = ["no_swap"]   # privacy checks to do without; "all" skips every one. They are
+#                               # still reported to friends; this only stops them blocking.
+
 [owner]
 enabled = true
 # paused = false      # pause sharing with friends (the app's Pause button sets this)
@@ -614,6 +630,7 @@ pub fn load_config(home: &Path) -> Result<Config> {
     }
     let text = std::fs::read_to_string(&path)?;
     let cfg: Config = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    crate::privacy::set_allowed(&cfg.privacy.allow_missing);
     Ok(cfg)
 }
 
