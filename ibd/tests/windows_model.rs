@@ -103,17 +103,17 @@ fn a_model_loads_in_the_sandbox_and_stops_cleanly() {
     let mut child = EndWith(child);
     let token = || std::fs::read_to_string(home.join("control.token")).unwrap_or_default().trim().to_string();
 
-    // There's no privacy report before the first load, then one with every check. Two depend on
-    // how the machine is set up, not on ibd: a readable page file fails no_swap, and full crash
-    // dumps fail managed (CI's servers have both). ibd then rightly unloads the model again.
+    // There's no privacy report before the first load, then one with every check. A page
+    // file (CI's servers have one) is only noted. Full crash dumps (they have those too) are the
+    // machine's own setting and fail managed; ibd then rightly unloads the model again.
     let status = wait(90, "the privacy report", &log, || {
         http(11_500, "GET", "/ib/status", &token(), "").filter(|s| s.contains("\"privacy\":\""))
     });
     let report = status.split("\"privacy\":\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     println!("privacy: {report}");
     let missing = report.split("missing: ").nth(1).unwrap_or("");
-    let machine = ["managed", "no swap"];
-    assert!(missing.split(", ").all(|m| m.is_empty() || machine.contains(&m)), "missing: {missing}\n{}", std::fs::read_to_string(&log).unwrap());
+    let missing = missing.split(';').next().unwrap();
+    assert!(missing.is_empty() || missing == "managed", "missing: {missing}\n{}", std::fs::read_to_string(&log).unwrap());
     assert!(status.contains("\"hosting_setup_needed\":false"), "{status}");
     if missing.is_empty() {
         let reply = http(PORT, "GET", "/selftest", "", "").unwrap_or_default();

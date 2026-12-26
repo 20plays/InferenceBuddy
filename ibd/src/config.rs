@@ -564,7 +564,7 @@ listen = "127.0.0.1:11500"   # point OpenAI clients at http://127.0.0.1:11500/v1
 # can't be turned off (`ibd friends` shows each friend's results):
 #   managed            ibd starts the model: its output is discarded, core dumps off
 #   sandboxed          the model can't create files or use the network
-#   no_swap            prompts can't be swapped to disk
+#   no_swap            prompts can't be swapped to disk (on Windows only reported)
 #   ptrace_restricted  other programs can't read the model's memory
 #   api_key            other programs can't use the model's API
 #   no_debugger        no debugger attached to the model in the last 30 days

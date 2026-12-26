@@ -11,7 +11,7 @@ Download the installer from the [website](https://inferencebuddy.us.to/) or the 
 
 To share a model, open **Model shop**, or **Model & schedule** for a model file you already have: the app finds `.gguf` files in your user folder, **Browse** picks one from any drive, and **Install llama.cpp** gets the program that runs it.
 
-Windows shares with friends only if what it writes to disk can't be read later. That means **Device encryption** (or BitLocker) is on for the system drive, or the page file and hibernation are both off. If it isn't so, Home says what to turn on. You can still use friends' machines, and run models for yourself with other programs.
+You don't need drive encryption to share. Without it, Windows may leave parts of a prompt in its page file on your disk, as it can with any program; `ibd friends` shows your friends that. If you'd rather avoid it, turn on **Device encryption** or BitLocker.
 
 ## On a Mac
 

@@ -11,15 +11,16 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// The privacy checks. Every machine must pass all of them: prompts only go to friends
-/// that do, and a machine that doesn't won't share.
+/// The privacy checks. Every machine must pass them: prompts only go to friends that do, and
+/// a machine that doesn't won't share. The exception is `no_swap` on Windows, which is only
+/// reported (see `Posture::required`).
 pub const CHECKS: &[(&str, &str)] = &[
     ("managed", "ibd starts the model itself: its output is discarded and core dumps are off"),
     (
         "sandboxed",
         "the model can't create files or use the network (Landlock on Linux, an AppContainer on Windows); it may only update the files listed",
     ),
-    ("no_swap", "prompts can't be swapped to disk readably (on Windows: pagefile off or encrypted, hibernation off or an encrypted drive; encrypted swap and a FileVault disk on macOS)"),
+    ("no_swap", "prompts can't be swapped to disk readably (on Windows this is reported but not required: pagefile off or encrypted, hibernation off or an encrypted drive; encrypted swap and a FileVault disk on macOS)"),
     ("ptrace_restricted", "other programs can't read the model's memory (Yama ptrace_scope >= 1, a per-process DACL on Windows, SIP on with Developer Tools security off on macOS)"),
     ("api_key", "other programs on the machine can't use the model's API"),
     ("no_debugger", "no debugger has attached to the model in the last 30 days"),
@@ -68,20 +69,33 @@ impl Posture {
         }
     }
 
-    /// Checks this posture doesn't pass.
+    /// Must this check pass? On Windows a program can't keep its memory out of the page file,
+    /// and hardly any home PC has an encrypted drive, so there `no_swap` is only reported.
+    /// (`model_dacl` is only ever set by the Windows sandbox, so it says which system this is,
+    /// for a friend's machine too.)
+    fn required(&self, name: &str) -> bool {
+        name != "no_swap" || !self.model_dacl
+    }
+
+    /// Required checks this posture doesn't pass: it doesn't share, and friends don't send.
     pub fn missing(&self) -> Vec<&'static str> {
-        CHECKS.iter().map(|(n, _)| *n).filter(|n| !self.check(n)).collect()
+        CHECKS.iter().map(|(n, _)| *n).filter(|n| self.required(n) && !self.check(n)).collect()
     }
 
     /// One line, e.g. "sandboxed, no swap, ptrace restricted; missing: api key".
     pub fn summary(&self) -> String {
-        let (ok, no): (Vec<_>, Vec<_>) = CHECKS.iter().map(|(n, _)| *n).partition(|n| self.check(n));
+        let ok: Vec<_> = CHECKS.iter().map(|(n, _)| *n).filter(|n| self.check(n)).collect();
+        let no = self.missing();
         let fmt = |v: Vec<&str>| v.iter().map(|n| n.replace('_', " ")).collect::<Vec<_>>().join(", ");
-        match (ok.is_empty(), no.is_empty()) {
+        let mut s = match (ok.is_empty(), no.is_empty()) {
             (_, true) => fmt(ok),
             (true, _) => format!("missing: {}", fmt(no)),
             _ => format!("{}; missing: {}", fmt(ok), fmt(no)),
+        };
+        if !self.required("no_swap") && !self.check("no_swap") {
+            s.push_str("; may use the page file");
         }
+        s
     }
 }
 
@@ -287,6 +301,20 @@ mod tests {
         assert!(p.check("sandboxed"));
         p.writes.push("~/.cache/x/".into());
         assert_eq!(p.missing(), vec!["sandboxed", "api_key"]);
+    }
+
+    #[test]
+    fn the_page_file_doesnt_stop_a_windows_machine() {
+        // As a Windows machine reports itself, here or on a friend's computer.
+        let mut p = Posture { managed: true, sandbox: Some("full".into()), model_dacl: true, api_key: true, disk_swap: true, ..Default::default() };
+        assert!(p.missing().is_empty());
+        assert!(!p.check("no_swap"), "still reported as it is");
+        assert_eq!(p.summary(), "managed, sandboxed, ptrace restricted, api key, no debugger; may use the page file");
+        p.api_key = false;
+        assert_eq!(p.missing(), vec!["api_key"], "the other checks still count");
+        // Linux can keep the model out of swap, so there it stays required.
+        let p = Posture { managed: true, sandbox: Some("full".into()), ptrace_scope: 1, api_key: true, disk_swap: true, ..Default::default() };
+        assert_eq!(p.missing(), vec!["no_swap"]);
     }
 
     #[test]

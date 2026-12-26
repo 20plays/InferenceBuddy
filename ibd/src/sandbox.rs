@@ -315,7 +315,7 @@ mod windows {
 
     /// What the owner can do about `no_swap`.
     pub fn swap_hint() -> &'static str {
-        " (turn on Device Encryption or BitLocker for the system drive, or turn the pagefile and hibernation off, then restart Windows)"
+        "" // Not required on Windows; see privacy.rs.
     }
 
     pub fn own_exe() -> Result<PathBuf> {

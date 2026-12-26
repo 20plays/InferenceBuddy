@@ -3,11 +3,11 @@
 ibd keeps prompts as private as software on someone else's computer can.
 
 **On the machine running the model:**
-- **ibd never writes prompts or replies anywhere.** It logs only who sent a request and how many tokens it used, it discards the model's own output, its memory is never swapped to disk, and other programs can't read it.
+- **ibd never writes prompts or replies anywhere.** It logs only who sent a request and how many tokens it used, it discards the model's own output, its memory is never swapped to disk (except on Windows, see below), and other programs can't read it.
 - **The model is locked down** (Landlock) when ibd starts it:
   - It can't create files on disk. It may write to a private folder in RAM that's deleted at unload, to the GPU driver's shader caches, and to existing files the owner lists (friends see that list). So no logs, saved chats, prompt caches or crash dumps reach the disk.
   - It can't open network connections, send UDP (DNS included), or talk to other programs, apart from listening on its own port.
-  - Its memory is never swapped to disk.
+  - Its memory is never swapped to disk. Windows is the exception: a program there can't keep itself out of the page file, so parts of a prompt may end up on that machine's disk unless its drive is encrypted.
   - With `api_key_env` set, its API needs a fresh random key every time it starts, so web pages and other users can't use it.
 - **ibd checks every 2 seconds that no debugger (gdb, strace) is attached to the model.** If one is, it cuts all requests, unloads the model and stops sharing until it's restarted. It also tells every friend right away:
   - Each friend gets a desktop notification and keeps its own copy of the report for 30 days, so deleting the owner's record or restarting ibd doesn't clear it.
@@ -16,10 +16,10 @@ ibd keeps prompts as private as software on someone else's computer can.
 
 **On the machine sending the prompt:** before a request leaves, ibd strips fields that identify you (`user`, `metadata`, `safety_identifier`, `prompt_cache_key`, `store`).
 
-**Everyone gets the same setup.** There are six checks: `managed`, `sandboxed`, `no_swap`, `ptrace_restricted`, `api_key` and `no_debugger`. Every machine must pass all of them. That can't be turned off:
-- Prompts only go to friends whose machines pass every check.
+**Everyone gets the same setup.** There are six checks: `managed`, `sandboxed`, `no_swap`, `ptrace_restricted`, `api_key` and `no_debugger`. Every machine must pass all of them, except that `no_swap` is only reported on Windows, where hardly any PC would pass it. That can't be changed:
+- Prompts only go to friends whose machines pass every required check.
 - A machine that doesn't pass them all won't share. Its status says what's missing, e.g. `not sharing: lacks api_key`.
-- `ibd friends` shows each friend's report, e.g. `managed, sandboxed, no swap, ptrace restricted, api key, no debugger`, and the files their model may update.
+- `ibd friends` shows each friend's report, e.g. `managed, sandboxed, no swap, ptrace restricted, api key, no debugger`, and the files their model may update. A Windows machine that could write prompts to its page file says `may use the page file`.
 
 **Update checks:** about once a day, ibd fetches `latest.json` from GitHub, which sees your IP address and InferenceBuddy version, as with any download. Nothing about you, your friends or your prompts is sent. Turn it off in **Settings → Updates**, or with `check = false` under `[update]`. Updates must be signed with the release key built into ibd (see [Updates](install.md#updates)).
 

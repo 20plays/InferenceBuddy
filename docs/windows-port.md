@@ -21,7 +21,7 @@ the `| |` macro in `ibapp/src/main.rs`).
 
 A full Windows port: the app and daemon install and run per-user, use friends' models,
 manage friends/devices/settings, show usage, update themselves, **and host a model when the
-machine honestly passes all six privacy checks**.
+machine honestly passes the privacy checks**.
 
 Hosting is not forced on. The existing fail-closed rule stays: a machine that fails any
 check does not share. On Windows the checks are backed by:
@@ -32,9 +32,8 @@ check does not share. On Windows the checks are backed by:
   explicit ACEs) plus a job object and a restricted/low-integrity token; the model may only
   write its private folder and the GPU shader caches, and may only listen on its own port.
   Requires a one-time loopback exemption for the AppContainer (section 4, Phase 3).
-- **`no_swap`** — pagefile off **and** hibernation off. This is stricter than Linux's
-  cgroup check and may require the owner to change machine settings; the app says which.
-  (Default decision; see section 8.)
+- **`no_swap`** — reported, but not required on Windows (decided 2026-12-25: hardly any home
+  PC has an encrypted drive, so requiring it kept nearly all of them from sharing).
 - **`ptrace_restricted`** — the model process gets a DACL that denies `VM_READ`,
   `VM_WRITE`, `DUP_HANDLE` and `CREATE_THREAD` to the owner; ibd verifies the DACL back.
 - **`no_debugger`** — `ProcessDebugPort` plus a system-handle scan for another process
@@ -313,8 +312,7 @@ its CUDA/loopback outcome cannot be promised from Linux.
 ## 7. Decisions taken for this plan (defaults)
 
 1. **Scope:** full hosting, with automatic use-only fallback when checks fail.
-2. **`no_swap`:** pagefile off **and** hibernation off. Encrypted pagefile on BitLocker is
-   not enough for this check (can be revisited).
+2. **`no_swap`:** first planned as pagefile off **and** hibernation off; now only reported.
 3. **`sandboxed`:** AppContainer required; job/low-IL alone is defence in depth and does
    not pass.
 4. **Private folder:** on disk, owner-only DACL, encrypted volume assumed, deleted at
@@ -362,7 +360,7 @@ the policy is settled.
   lets the container connect out, not ibd connect in); folder DACLs must be edited through a
   handle (SetNamedSecurityInfo re-propagates through whole trees and took minutes).
 
-- **Swap on Windows (no_swap).** ibd never changes the owner's swap settings (turning the
+- **Swap on Windows (no_swap).** Reported to friends, not required. ibd never changes the owner's swap settings (turning the
   pagefile off or encrypting it is too invasive, and encryption may be unsupported). The check
   follows macOS: what lands on disk must be unreadable. Pagefile off or encrypted
   (`NtfsEncryptPagingFile`, in place before this boot) or the system drive under

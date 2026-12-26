@@ -419,6 +419,8 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
         "Privacy checks run when this machine shares.".into()
     } else if privacy.contains("missing") {
         format!("Privacy: {privacy}.").into()
+    } else if privacy.contains("page file") {
+        "Private: the model runs locked down and is watched for debuggers. Like any program, Windows may move parts of it to the page file.".into()
     } else {
         "Private: the model runs locked down, stays out of swap, and is watched for debuggers.".into()
     });
@@ -932,9 +934,7 @@ pub fn hosting_setup_needed(status: &Value) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_fix(privacy: &str) -> String {
     let missing = privacy.split_once("missing: ").map_or("", |(_, m)| m);
-    let why = if missing.contains("no swap") {
-        "Windows may write prompts to its page file, where they could be read later. Turn on Device encryption (or BitLocker) in Windows Settings. No encryption on this PC? Turning off both the page file and hibernation works too. Then restart Windows."
-    } else if missing.contains("no debugger") {
+    let why = if missing.contains("no debugger") {
         "Another program looked into the model's memory. Sharing starts again 30 days after the last time."
     } else if missing.contains("managed") {
         "InferenceBuddy has to start the model itself, and Windows must not keep full crash dumps: in Startup and Recovery, pick any memory dump other than Complete, and turn LocalDumps off if a program set it."
@@ -952,9 +952,8 @@ mod tests {
 
     #[test]
     fn windows_owners_are_told_what_to_do() {
-        assert!(windows_fix("managed, sandboxed; missing: no swap").contains("Device encryption"));
         // The words before "missing" are the checks that pass.
-        assert!(!windows_fix("managed, no swap; missing: api key").contains("Device encryption"));
+        assert!(windows_fix("managed, no swap; missing: api key").contains("ask for the key"));
         assert!(windows_fix("no swap; missing: managed, api key").contains("start the model itself"));
     }
 }

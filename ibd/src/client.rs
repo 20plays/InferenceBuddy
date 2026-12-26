@@ -545,7 +545,7 @@ async fn runtime_test(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
                     .filter_map(|m| match m {
                         "managed" => None, // "already running" says so itself
                         "sandboxed" => Some("it isn't fully locked down"),
-                        "no_swap" if cfg!(windows) => Some("Windows could write prompts to its swap file (turn on Device Encryption or BitLocker, or turn off the page file and hibernation)"),
+                        "no_swap" if cfg!(windows) => None, // not required there
                         "no_swap" => Some("prompts could be swapped to disk"),
                         "ptrace_restricted" => Some(if cfg!(target_os = "macos") {
                             "other programs could read its memory (needs System Integrity Protection on and Developer Tools security off)"

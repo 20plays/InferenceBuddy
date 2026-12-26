@@ -15,6 +15,6 @@ Early development. The daemon (`ibd/`) has been tested as several instances on o
 - RustingStrata with the real model inside the sandbox: loads, answers through a friend at the same speed as without ibd, saves its expert profile, and unloads cleanly.
 - Windows 10, in a virtual machine without a GPU and with a fake model server: the app sets up a model from a file, tests it and shares it with all six privacy checks passing; the locked-down model can't read the user's folder or connect anywhere; chat through the pool; stopping takes well under a second and a killed ibd leaves no model behind; only one app window and one ibd at a time; start at login after a real restart; a program that opens the model's memory is noticed and Windows' own console host isn't. CI repeats the model part and the installer (install, upgrade while running, uninstall) on Windows Server.
 
-Not yet tested on Windows: a real GPU inside the sandbox (NVIDIA's CUDA is the uncertain one), and a drive that really is encrypted with BitLocker.
+Not yet tested on Windows: a real GPU inside the sandbox (NVIDIA's CUDA is the uncertain one), and whether ibd recognises a drive that really is encrypted with BitLocker (only the note to friends depends on it).
 
 Not yet tested: real KDE idle detection, two separate PCs, and the release workflow on GitHub. See [DESIGN.md](../DESIGN.md).

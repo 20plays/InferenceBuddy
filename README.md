@@ -29,7 +29,7 @@ A good GPU sits idle most of the day, and so do your friends' GPUs. InferenceBud
 ## What's in it
 
 **Prompts stay private.**
-The model runs locked down: it can't write files, can't reach the network, never swaps to disk, and is checked for debuggers every two seconds. If a machine is caught being watched, every friend is told and stops using it. [How privacy works →](docs/privacy.md)
+The model runs locked down: it can't write files, can't reach the network, never swaps to disk (on Windows it may use the page file), and is checked for debuggers every two seconds. If a machine is caught being watched, every friend is told and stops using it. [How privacy works →](docs/privacy.md)
 
 **You're in charge of your electricity.**
 Set a daily or weekly energy budget, sharing hours for when power is cheap, and limits for each friend. The app shows what sharing costs you.
