@@ -7,7 +7,11 @@ InferenceBuddy runs on Linux (x86_64 and ARM64, for example a DGX Spark), on Win
 
 ## On Windows
 
-Download the installer from the [website](https://inferencebuddy.us.to/) or the [latest release](https://github.com/20plays/InferenceBuddy/releases/latest) (`InferenceBuddy-<version>-x86_64-windows-setup.exe`). It installs for your user only, with one Windows prompt to allow the model's sandbox, and updates itself like the Linux version.
+Download the installer from the [website](https://inferencebuddy.us.to/) or the [latest release](https://github.com/20plays/InferenceBuddy/releases/latest) (`InferenceBuddy-<version>-x86_64-windows-setup.exe`). It installs for your user only, with one Windows prompt to allow the model's sandbox, and updates itself like the Linux version. Start at login is on by default; it runs in the background without a window, and you can turn it off in Settings or in Task Manager.
+
+To share a model, open **Model shop**, or **Model & schedule** for a model file you already have: the app finds `.gguf` files in your user folder, **Browse** picks one from any drive, and **Install llama.cpp** gets the program that runs it.
+
+Windows shares with friends only if what it writes to disk can't be read later. That means **Device encryption** (or BitLocker) is on for the system drive, or the page file and hibernation are both off. If it isn't so, Home says what to turn on. You can still use friends' machines, and run models for yourself with other programs.
 
 ## On a Mac
 

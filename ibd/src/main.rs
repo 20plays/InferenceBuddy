@@ -405,7 +405,12 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     sandbox::disable_dumps();
     #[cfg(windows)]
     {
+        // One ibd per home folder. A second one would overwrite the pid file and could start a
+        // second model before finding the port taken. After a restart the old one may still be
+        // on its way out, so wait for it a little.
+        platform_win::claim(home)?;
         update::clean_previous();
+        sandbox::clean_private_dirs();
         // The app finds ibd by this file. Written here (not only by the app that started us)
         // so it is right after an update restart and when the logon task started ibd.
         let _ = std::fs::write(home.join("ibd.pid"), std::process::id().to_string());
@@ -423,7 +428,8 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
 
     let history = Arc::new(history::History::open(home));
     let meter = Arc::new(energy::Meter::open(home, cfg.energy.extra_watts));
-    if !energy::cpu_measurable() {
+    // (Elsewhere there is nothing an owner could do about it.)
+    if cfg!(target_os = "linux") && !energy::cpu_measurable() {
         info!("the CPU's power can't be read here (RAPL is root-only), so only the GPU is counted; `extra_watts` adds your own figure. btop reads it through a capability: `sudo setcap cap_dac_read_search+ep` on ibd does the same");
     }
     {
@@ -468,6 +474,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     }
     let shutdown = CancellationToken::new();
     let restart = Arc::new(tokio::sync::Notify::new());
+    let stop = Arc::new(tokio::sync::Notify::new());
     let updater = {
         let shared = shared.clone();
         update::Updater::new(home, &cfg.update, restart.clone(), Box::new(move || shared.inflight()))
@@ -570,6 +577,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
         home: home.to_path_buf(),
         token,
         restart: restart.clone(),
+        stop: stop.clone(),
         updater,
         started: Arc::new(config::Settings::of(&cfg)),
         started_profile: Arc::new(
@@ -591,6 +599,7 @@ async fn run(home: &std::path::Path, force_idle: bool) -> Result<()> {
     let mut again = false;
     tokio::select! {
         _ = shutdown_signal() => {}
+        _ = stop.notified() => {}
         _ = restart.notified() => { again = true; }
         r = client_task => { r??; }
     }

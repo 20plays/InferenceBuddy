@@ -38,8 +38,9 @@ UninstallDisplayIcon={app}\inferencebuddy.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; The app and ibd may be running. PrepareToInstall (below) stops them itself, because
+; Windows' own way of closing programs can't reach ibd, which has no window.
 CloseApplications=no
-; The app and daemon may be running during an upgrade; their updater handles the swap.
 RestartApplications=no
 
 [Languages]
@@ -60,14 +61,35 @@ Name: "{group}\Uninstall InferenceBuddy"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\InferenceBuddy"; Filename: "{app}\inferencebuddy.exe"; Tasks: desktopicon
 
 [Run]
-; Hidden logon task (no console window, no admin). The app knows how to make it.
+; An entry in the user's own startup list (no console window, no admin). The app makes it.
 Filename: "{app}\inferencebuddy.exe"; Parameters: "--autostart on"; Flags: runhidden; Tasks: autostart
 Filename: "{app}\inferencebuddy.exe"; Description: "Open InferenceBuddy"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{app}\inferencebuddy.exe"; Parameters: "--autostart off"; Flags: runhidden
+Filename: "{app}\inferencebuddy.exe"; Parameters: "--autostart off"; Flags: runhidden; RunOnceId: "autostart"
+Filename: "{app}\inferencebuddy.exe"; Parameters: "--quit-all"; Flags: runhidden; RunOnceId: "quit"
+
+[UninstallDelete]
+; What updates and the installer leave next to the programs.
+Type: files; Name: "{app}\install.json"
+Type: files; Name: "{app}\*.previous"
 
 [Code]
+// Windows can't replace a program that is running. The new app knows how to end the old ones
+// (asking ibd first, so its model stops cleanly), and the old version may not, so run the new.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  if FileExists(ExpandConstant('{app}\ibd.exe')) then
+  begin
+    ExtractTemporaryFile('inferencebuddy-x86_64-windows.exe');
+    Exec(ExpandConstant('{tmp}\inferencebuddy-x86_64-windows.exe'),
+         '--quit-all "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
 // ibd only replaces itself when the installer wrote this receipt next to it.
 procedure CurStepChanged(CurStep: TSetupStep);
 var

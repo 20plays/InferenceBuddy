@@ -149,34 +149,41 @@ fn trace(step: &str) {
     }
 }
 
+/// What owners see when the administrator step is still to do.
+pub const SETUP_NEEDED: &str = "sharing needs one permission from Windows: press Allow required permissions (or run `ibd sandbox-setup` as administrator)";
+
+/// Why the one-time administrator step has to be done (again), or None when it is in place.
+/// Only looks; ibd asks before loading a model and for the app's status.
+pub fn setup_missing() -> Option<String> {
+    let sid = match ensure_container() {
+        Ok(s) => s,
+        Err(e) => return Some(format!("{e:#}")),
+    };
+    let exempt = loopback_exempt(sid);
+    unsafe {
+        let _ = FreeSid(sid);
+    }
+    match exempt {
+        Ok(true) => {}
+        Ok(false) => return Some("the model's container may not use local connections yet".into()),
+        Err(e) => return Some(format!("{e:#}")),
+    }
+    match if debug_flag("IBD_SANDBOX_NO_FILTERS") { Ok(true) } else { wfp::installed() } {
+        Ok(true) => None,
+        Ok(false) => Some("the model's outbound connections aren't blocked yet".into()),
+        // Filters from a setup before 0.2.7 can only be read by administrators.
+        Err(5) => Some("this account can't read the model's network filters yet".into()),
+        Err(r) => Some(format!("the model's network filters can't be read ({r:#x})")),
+    }
+}
+
 fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
     trace("container");
     let sid = ensure_container()?;
-    // The exemption is machine-wide and needs admin once; check before doing any work.
-    trace("loopback");
-    let exempt = loopback_exempt(sid)?;
-    if !exempt {
-        bail!(
-            "the model's AppContainer isn't exempt from network isolation. Run \
-             `ibd sandbox-setup` once as administrator (or let the app do it) to allow local \
-             connections, then try again"
-        );
-    }
-    trace("filters");
-    match if debug_flag("IBD_SANDBOX_NO_FILTERS") { Ok(true) } else { wfp::installed() } {
-        Ok(true) => {}
-        Ok(false) => bail!(
-            "the model's outbound connections aren't blocked yet. Run `ibd sandbox-setup` once as \
-             administrator (or let the app do it), then try again"
-        ),
-        Err(r) => bail!(
-            "couldn't read the network filters ({r:#x}), so the model's network isolation can't be confirmed{}",
-            if r == 5 {
-                ". Run `ibd sandbox-setup` once as administrator (or press Allow required permissions in the app) to let this account read them"
-            } else {
-                ""
-            }
-        ),
+    // Machine-wide settings that need an administrator once; check before doing any work.
+    trace("setup");
+    if let Some(why) = setup_missing() {
+        bail!("{SETUP_NEEDED} ({why})");
     }
     trace("grants");
     grant_paths(spec, sid)?;
@@ -237,9 +244,7 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    if let Ok(h) = unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
-        si.StartupInfo.hStdInput = h;
-    }
+    si.StartupInfo.hStdInput = null_stdin();
     if let Ok(h) = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) } {
         si.StartupInfo.hStdOutput = h;
     }
@@ -266,8 +271,9 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
             None,
             None,
             true,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-                | EXTENDED_STARTUPINFO_PRESENT,
+            // The helper's own (hidden) console, not a new one: a Ctrl-Break only reaches
+            // programs on the same console.
+            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT,
             None,
             PCWSTR(cwd_w.as_ptr()),
             &si.StartupInfo,
@@ -325,11 +331,20 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
         return Err(anyhow::anyhow!("starting the model: {e}"));
     }
 
+    // CreateProcess returns a handle that can do anything to the model, reading its memory
+    // included. Keep one that can only wait for it, ask about it and end it: the helper lives
+    // as long as the model, and a memory-read handle in another process is exactly what the
+    // debugger check looks for.
+    let full = pi.hProcess;
+
     // From here on, any failure must kill the child.
     trace("configure");
-    let result = configure(pi.hProcess, job, sid);
+    let result = configure(full, job, sid).and_then(|()| weak_handle(full));
     match result {
-        Ok(()) => {}
+        Ok(weak) => {
+            pi.hProcess = weak;
+            let _ = unsafe { CloseHandle(full) };
+        }
         Err(e) => {
             let _ = unsafe { TerminateJobObject(job, 1) };
             let _ = unsafe { CloseHandle(pi.hThread) };
@@ -356,6 +371,7 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
         return Err(anyhow::anyhow!("recording the sandbox status: {e}"));
     }
 
+    stop_when_asked(pi.dwProcessId, job);
     let code = unsafe { WaitForSingleObject(pi.hProcess, INFINITE) };
     let mut exit = 1u32;
     let got = unsafe { GetExitCodeProcess(pi.hProcess, &mut exit) }.is_ok();
@@ -369,6 +385,59 @@ fn run(spec: &Spec, command: &[String], cwd: &Path) -> Result<i32> {
         bail!("waiting for the model failed (error {})", unsafe { GetLastError().0 });
     }
     Ok(if got { exit as i32 } else { 1 })
+}
+
+/// A handle to the model that can't touch its memory: wait, query, terminate.
+fn weak_handle(full: HANDLE) -> Result<HANDLE> {
+    use windows::Win32::{
+        Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle},
+        System::Threading::GetCurrentProcess,
+    };
+    let mut weak = HANDLE::default();
+    let rights = 0x0010_0000 /* SYNCHRONIZE */ | PROCESS_QUERY_LIMITED_INFORMATION.0 | PROCESS_TERMINATE.0;
+    unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, full, me, &mut weak, rights, false, DUPLICATE_HANDLE_OPTIONS(0))
+    }
+    .map_err(|e| anyhow::anyhow!("limiting the handle to the model: {e}"))?;
+    Ok(weak)
+}
+
+/// ibd holds the other end of the helper's stdin. When it closes (ibd asks the model to stop,
+/// or ibd itself is gone), pass a Ctrl-Break on to the model, so a server that saves something
+/// on the way out can, and end whatever is left a while later. ibd normally loses patience
+/// first (the profile's stop timeout) and ends this helper, which ends the job.
+fn stop_when_asked(model: u32, job: HANDLE) {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+    let job = job.0 as usize;
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let asked = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, model) };
+        if let Err(e) = &asked {
+            trace(&format!("ctrl-break: {e}"));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(if asked.is_ok() { 60 } else { 0 }));
+        let _ = unsafe { TerminateJobObject(HANDLE(job as *mut std::ffi::c_void), 1) };
+    });
+}
+
+/// The model's stdin: the null device. It must not get the helper's own, which is the pipe
+/// ibd uses to ask for a stop.
+fn null_stdin() -> HANDLE {
+    use windows::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation},
+        Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+    };
+    let name = wide("NUL");
+    unsafe {
+        if let Ok(own) = GetStdHandle(STD_INPUT_HANDLE) {
+            let _ = SetHandleInformation(own, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+        }
+        let h = CreateFileW(PCWSTR(name.as_ptr()), FILE_GENERIC_READ.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None)
+            .unwrap_or_default();
+        let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
+        h
+    }
 }
 
 /// Assign the job, harden the process DACL, verify the token, and stop WER.
@@ -407,6 +476,41 @@ fn token_is_appcontainer(process: HANDLE) -> bool {
     };
     let _ = unsafe { CloseHandle(token) };
     r.is_ok() && value != 0
+}
+
+/// A job object that ends every process in it when it is dropped, or when ibd dies.
+#[derive(Debug)]
+pub struct Job(HANDLE);
+// SAFETY: a job handle can be used from any thread.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Tie a process ibd just started, and everything it starts, to ibd's own life.
+pub fn kill_with_us(process: std::os::windows::io::RawHandle) -> Option<Job> {
+    let job = Job(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.ok()?);
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let r = unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .and_then(|()| AssignProcessToJobObject(job.0, HANDLE(process)))
+    };
+    match r {
+        Ok(()) => Some(job),
+        Err(e) => {
+            tracing::warn!("couldn't tie the model to ibd: {e}");
+            None
+        }
+    }
 }
 
 fn create_job() -> Result<HANDLE> {
@@ -991,7 +1095,11 @@ fn grant_tree(
     seen: &mut HashSet<PathBuf>,
 ) -> Result<()> {
     let path = if path.is_symlink() {
-        std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?
+        // The real file is somewhere else (winget's Links folder, the Hugging Face cache): the
+        // container has to be able to walk down to it there too.
+        let real = std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
+        grant_ancestors(&real, sid, &mut HashSet::new());
+        real
     } else {
         path.to_path_buf()
     };
@@ -1010,7 +1118,62 @@ fn grant_tree(
     Ok(())
 }
 
-/// Add an ACE for the AppContainer SID to one object's DACL.
+/// Does this DACL already give the container `mask`, by its own SID or as one of "ALL
+/// APPLICATION PACKAGES" (what Program Files and Windows itself carry)? For a folder, the
+/// entry must also reach what is made inside it later.
+fn already_granted(acl: *const ACL, sid: PSID, mask: u32, inherit: bool) -> bool {
+    use windows::Win32::Security::{
+        ACE_HEADER, CONTAINER_INHERIT_ACE, CreateWellKnownSid, EqualSid, GetAce, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE,
+        SECURITY_MAX_SID_SIZE, WinBuiltinAnyPackageSid,
+    };
+    if acl.is_null() {
+        return false;
+    }
+    let mut any_buf = [0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
+    let any = PSID(any_buf.as_mut_ptr().cast());
+    let mut len = SECURITY_MAX_SID_SIZE;
+    let have_any = unsafe { CreateWellKnownSid(WinBuiltinAnyPackageSid, None, Some(any), &mut len) }.is_ok();
+    let both = (OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0) as u8;
+    // Generic rights (GENERIC_READ and so on) stand for the specific ones on files.
+    const GENERIC: [(u32, u32); 4] = [
+        (0x8000_0000, FILE_GENERIC_READ.0),
+        (0x4000_0000, FILE_GENERIC_WRITE.0),
+        (0x2000_0000, FILE_GENERIC_EXECUTE.0),
+        (0x1000_0000, 0x001F_01FF),
+    ];
+    let (mut here, mut below) = (0u32, 0u32);
+    unsafe {
+        for i in 0..(*acl).AceCount as u32 {
+            let mut ace: *mut std::ffi::c_void = null_mut();
+            if GetAce(acl, i, &mut ace).is_err() || ace.is_null() {
+                continue;
+            }
+            let head = *(ace as *const ACE_HEADER);
+            if head.AceType != 0 {
+                continue; // only plain "allow" entries
+            }
+            let who = PSID(ace.cast::<u8>().add(8).cast());
+            if EqualSid(who, sid).is_err() && !(have_any && EqualSid(who, any).is_ok()) {
+                continue;
+            }
+            let mut m = *(ace.cast::<u8>().add(4) as *const u32);
+            for (g, specific) in GENERIC {
+                if m & g != 0 {
+                    m |= specific;
+                }
+            }
+            if head.AceFlags & INHERIT_ONLY_ACE.0 as u8 == 0 {
+                here |= m;
+            }
+            if head.AceFlags & both == both {
+                below |= m;
+            }
+        }
+    }
+    here & mask == mask && (!inherit || below & mask == mask)
+}
+
+/// Add an ACE for the AppContainer SID to one object's DACL, unless it has the rights already.
 fn grant_one(path: &Path, sid: PSID, mask: u32, inherit: bool) -> Result<()> {
     let wide_path = wide(&path.to_string_lossy());
     let mut old_sd = PSECURITY_DESCRIPTOR::default();
@@ -1029,6 +1192,12 @@ fn grant_one(path: &Path, sid: PSID, mask: u32, inherit: bool) -> Result<()> {
     };
     if r.0 != 0 {
         bail!("reading the permissions of {} failed (error {})", path.display(), r.0);
+    }
+    if already_granted(old_acl, sid, mask, inherit) {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(old_sd.0)));
+        }
+        return Ok(());
     }
     let inherit: ACE_FLAGS = if inherit { SUB_CONTAINERS_AND_OBJECTS_INHERIT } else { NO_INHERITANCE };
     let entry = EXPLICIT_ACCESS_W {
@@ -1064,6 +1233,13 @@ fn grant_one(path: &Path, sid: PSID, mask: u32, inherit: bool) -> Result<()> {
     unsafe {
         let _ = LocalFree(Some(HLOCAL(new_acl.cast())));
         let _ = LocalFree(Some(HLOCAL(old_sd.0)));
+    }
+    if r.0 == 5 {
+        bail!(
+            "the locked-down model may not read {}, and Windows doesn't let you change that (it belongs to an \
+             administrator). Move it to a folder of your own, such as one in your user folder",
+            path.display()
+        );
     }
     if r.0 != 0 {
         bail!("setting the permissions of {} failed (error {})", path.display(), r.0);

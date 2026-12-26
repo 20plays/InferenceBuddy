@@ -89,8 +89,12 @@ fn set_windows_dacl(path: &Path) -> io::Result<()> {
 
     // The owner's own SID, not the OWNER RIGHTS placeholder: the ACE names exactly one user.
     let sid = user_sid_string()?;
-    // D: DACL, P: protected (no inherited entries), A: allow, FA: full access.
-    let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})\0").encode_utf16().collect();
+    // D: DACL, P: protected (no inherited entries), A: allow, FA: full access. On a folder the
+    // entry is inherited by what is made inside it (OI: files, CI: folders). Without that, a
+    // file there gets only the entries that do inherit, which for the model's private folder
+    // is the container's alone: ibd itself couldn't read the files the model leaves.
+    let inherit = if path.is_dir() { "OICI" } else { "" };
+    let sddl: Vec<u16> = format!("D:P(A;{inherit};FA;;;{sid})\0").encode_utf16().collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(

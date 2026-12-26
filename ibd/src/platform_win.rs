@@ -32,7 +32,7 @@ use windows::{
             SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::{
                 ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess,
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                OpenProcess, PROCESS_QUERY_INFORMATION,
             },
         },
         UI::{
@@ -441,13 +441,86 @@ pub fn swap_unreadable() -> bool {
         && (hibernation_off() || system_drive_encrypted())
 }
 
+/// Make this the only ibd for `home`, for as long as it runs. Waits a little for one that is
+/// just stopping.
+pub fn claim(home: &std::path::Path) -> anyhow::Result<()> {
+    use windows::Win32::{
+        Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{CreateMutexW, WaitForSingleObject},
+    };
+    let id = blake3::hash(home.to_string_lossy().to_lowercase().as_bytes()).to_hex();
+    let name = wide(&format!(r"Local\InferenceBuddy-ibd-{}", &id[..16]));
+    let m = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }?;
+    // A mutex belongs to the thread that took it, so a thread of its own holds it for good.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = m.0 as usize;
+    std::thread::Builder::new().name("only-ibd".into()).spawn(move || {
+        let r = unsafe { WaitForSingleObject(HANDLE(handle as *mut c_void), 20_000) };
+        let ok = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
+        let _ = tx.send(ok);
+        while ok {
+            std::thread::park();
+        }
+    })?;
+    anyhow::ensure!(rx.recv().unwrap_or(false), "ibd is already running for {}", home.display());
+    Ok(())
+}
+
+/// The file name of a running process's program ("ibd.exe"), if we may ask.
+pub fn program_name(pid: u32) -> Option<String> {
+    let path = program_path(pid)?;
+    Some(path.rsplit('\\').next().unwrap_or(&path).to_string())
+}
+
+fn program_path(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    let r = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) };
+    let _ = unsafe { CloseHandle(h) };
+    r.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Is this pid a running copy of the program `name`? (Pids are reused.)
+pub fn is_running(pid: u32, name: &str) -> bool {
+    program_name(pid).is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Physical cores (not hyper-threads).
+pub fn physical_cores() -> Option<u32> {
+    use windows::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX};
+    let mut len = 0u32;
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut len) };
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, Some(buf.as_mut_ptr().cast()), &mut len) }.ok()?;
+    // One variable-size record per core; each says its own size.
+    let (base, mut at, mut n) = (buf.as_ptr().cast::<u8>(), 0usize, 0u32);
+    while at + 8 <= len as usize {
+        let size = unsafe { (*base.add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()).Size } as usize;
+        if size == 0 {
+            break;
+        }
+        n += 1;
+        at += size;
+    }
+    (n > 0).then_some(n)
+}
+
 /// (model pid, other pid) for debuggers or processes holding a memory-read handle.
 pub fn traced_processes(pid: u32) -> Vec<(i32, i32)> {
     let mut out = Vec::new();
     if has_debugger(pid) {
         out.push((pid as i32, 0));
     }
+    let console = console_host(pid);
     for holder in memory_read_holders(pid) {
+        // Windows' own console host always holds its programs. (An ibd run as administrator
+        // can see that; otherwise the model's access rules keep even the console host out.)
+        if Some(holder) == console {
+            continue;
+        }
         let entry = (pid as i32, holder as i32);
         if !out.contains(&entry) {
             out.push(entry);
@@ -456,12 +529,42 @@ pub fn traced_processes(pid: u32) -> Vec<(i32, i32)> {
     out
 }
 
+/// The program that hosts this process's console, if it is Windows' own `conhost.exe`. Only
+/// administrators can put another program at that path.
+fn console_host(pid: u32) -> Option<u32> {
+    use windows::{
+        Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS},
+        Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const PROCESS_CONSOLE_HOST: PROCESSINFOCLASS = PROCESSINFOCLASS(49);
+    let mut host = 0usize;
+    let mut ret = 0u32;
+    let status = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let s = NtQueryInformationProcess(handle, PROCESS_CONSOLE_HOST, (&mut host as *mut usize).cast(), std::mem::size_of::<usize>() as u32, &mut ret);
+        let _ = CloseHandle(handle);
+        s
+    };
+    // The low bits are flags; process ids are multiples of 4.
+    let host = (host & !3) as u32;
+    if status.0 < 0 || host == 0 {
+        return None;
+    }
+    // Asked of Windows, not read from a variable that whoever starts ibd could set.
+    let mut dir = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut dir)) } as usize;
+    let real = format!("{}\\conhost.exe", String::from_utf16_lossy(dir.get(..n).filter(|d| !d.is_empty())?));
+    program_path(host)?.eq_ignore_ascii_case(&real).then_some(host)
+}
+
 /// Does the process have a debug port (a debugger is attached)?
 fn has_debugger(pid: u32) -> bool {
     use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
     // ProcessDebugPort = 7.
     const PROCESS_DEBUG_PORT: PROCESSINFOCLASS = PROCESSINFOCLASS(7);
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+    // The limited right isn't enough for this question: Windows refuses it, which would read
+    // as "no debugger". The model's DACL lets ibd ask.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }) else {
         return false;
     };
     let mut port = 0usize;
@@ -483,8 +586,8 @@ fn has_debugger(pid: u32) -> bool {
 fn memory_read_holders(target: u32) -> Vec<u32> {
     use windows::{
         Win32::{
-            Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS},
-            System::Threading::{GetProcessId, PROCESS_DUP_HANDLE},
+            Foundation::{CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS},
+            System::Threading::{PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS},
     };
@@ -504,10 +607,13 @@ fn memory_read_holders(target: u32) -> Vec<u32> {
     const PROCESS_VM_READ: u32 = 0x0010;
     const SYSTEM_EXTENDED_HANDLE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(64);
 
+    let Ok(model) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target) }) else { return Vec::new() };
+    let own = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }.unwrap_or_default();
     let mut size = 1u32 << 20;
-    let mut buf: Vec<u8> = Vec::new();
+    // u64s, so the entries in it are aligned.
+    let mut buf: Vec<u64> = Vec::new();
     loop {
-        buf.resize(size as usize, 0);
+        buf.resize((size as usize).div_ceil(8), 0);
         let mut needed = 0u32;
         let status = unsafe {
             NtQuerySystemInformation(
@@ -523,17 +629,26 @@ fn memory_read_holders(target: u32) -> Vec<u32> {
             continue;
         }
         if status.0 < 0 {
+            let _ = unsafe { CloseHandle(own) };
+            let _ = unsafe { CloseHandle(model) };
             return Vec::new();
         }
         break;
     }
     let count = unsafe { *(buf.as_ptr() as *const usize) };
-    let entries = unsafe { buf.as_ptr().add(2 * std::mem::size_of::<usize>()) as *const HandleEntry };
+    let entries = unsafe { buf.as_ptr().cast::<u8>().add(2 * std::mem::size_of::<usize>()) as *const HandleEntry };
     let me = unsafe { GetCurrentProcess() };
+    // Handles of every kind are listed, and the same bit means something else on a file or a
+    // thread. Our own handle to ourselves shows which type number means "process".
+    let process_type = (0..count)
+        .map(|i| unsafe { &*entries.add(i) })
+        .find(|e| e.process_id as u32 == std::process::id() && e.handle_value == own.0 as usize)
+        .map(|e| e.object_type_index);
+    let _ = unsafe { CloseHandle(own) };
     let mut holders = Vec::new();
     for i in 0..count {
         let entry = unsafe { &*entries.add(i) };
-        if entry.granted_access & PROCESS_VM_READ == 0 {
+        if entry.granted_access & PROCESS_VM_READ == 0 || process_type.is_some_and(|t| t != entry.object_type_index) {
             continue;
         }
         let holder = entry.process_id as u32;
@@ -554,14 +669,16 @@ fn memory_read_holders(target: u32) -> Vec<u32> {
             )
         };
         if ok.is_ok() {
-            let pid = unsafe { GetProcessId(dup) };
-            if pid == target {
+            // Asking the copy for its process id would need a right that a program which only
+            // reads memory doesn't have; comparing it with our own handle needs none.
+            if unsafe { CompareObjectHandles(dup, model) }.as_bool() {
                 holders.push(holder);
             }
             let _ = unsafe { CloseHandle(dup) };
         }
         let _ = unsafe { CloseHandle(from) };
     }
+    let _ = unsafe { CloseHandle(model) };
     holders
 }
 

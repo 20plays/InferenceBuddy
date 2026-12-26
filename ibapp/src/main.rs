@@ -12,6 +12,8 @@ mod harness;
 mod service;
 mod tray;
 mod view;
+#[cfg(windows)]
+mod window_win;
 
 use std::{
     cell::RefCell,
@@ -220,6 +222,9 @@ enum Cmd {
     TestProfile(editor::Form),
     SetAutostart(bool),
     SetupHosting,
+    /// Windows: winget finished; look for llama-server again.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    LlamaInstalled,
     Restart,
     UpdateNow,
     UpdateMachine(String),
@@ -579,6 +584,32 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         };
     }
+    // What the `Run` entry starts at login: only ibd, without a window.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--start-ibd") {
+        let (home, default_home) = api::home();
+        if let Err(e) = (service::Service { home, default_home }).start() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    // The installer, before it replaces or removes the files in this folder.
+    #[cfg(windows)]
+    if let Some(i) = args.iter().position(|a| a == "--quit-all") {
+        let (home, default_home) = api::home();
+        let dir = args.get(i + 1).map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok()?.parent().map(Into::into));
+        if let Some(d) = dir {
+            (service::Service { home, default_home }).quit_all(&d);
+        }
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let open_again = match window_win::only_one(&api::home().0) {
+        Some(e) => e,
+        // Already open (perhaps only in the tray): that one comes to the front.
+        None => return Ok(()),
+    };
     #[cfg(windows)]
     clean_previous_app();
     let (home, default_home) = api::home();
@@ -692,6 +723,55 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_use_profile, |k| Cmd::UseProfile(k.into()));
     on!(on_set_autostart, |v| Cmd::SetAutostart(v));
     on!(on_setup_hosting, | | Cmd::SetupHosting);
+    #[cfg(windows)]
+    {
+        // Windows: models and llama.cpp are often on another drive, so let people browse.
+        let w = ui.as_weak();
+        ui.on_browse_model(move || {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let Some(f) = rfd::FileDialog::new().set_title("Pick a model").add_filter("Models (.gguf)", &["gguf"]).pick_file() else { return };
+                let _ = w.upgrade_in_event_loop(move |w| {
+                    w.set_gguf_index(-1);
+                    w.set_ed_model_file(f.to_string_lossy().as_ref().into());
+                    if w.get_ed_name().is_empty()
+                        && let Some(stem) = f.file_stem()
+                    {
+                        w.set_ed_name(stem.to_string_lossy().replace(['-', '_'], " ").into());
+                    }
+                });
+            });
+        });
+        let w = ui.as_weak();
+        ui.on_browse_server(move || {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let Some(f) = rfd::FileDialog::new().set_title("Where is llama-server?").add_filter("llama-server", &["exe"]).pick_file() else { return };
+                let _ = w.upgrade_in_event_loop(move |w| w.set_ed_server(f.to_string_lossy().as_ref().into()));
+            });
+        });
+        let (w, s) = (ui.as_weak(), send.clone());
+        ui.on_install_llama(move || {
+            let (w, s) = (w.clone(), s.clone());
+            std::thread::spawn(move || {
+                let r = window_win::install_llama();
+                let done = matches!(r, Ok(true));
+                let _ = w.upgrade_in_event_loop(move |w| {
+                    if let Some((text, tone)) = match r {
+                        Ok(true) => None,
+                        Ok(false) => Some(("The llama.cpp download page is open in your browser.".to_string(), 1)),
+                        Err(e) => Some((e, 4)),
+                    } {
+                        w.set_toast(text.into());
+                        w.set_toast_tone(tone);
+                    }
+                });
+                if done {
+                    s(Cmd::LlamaInstalled);
+                }
+            });
+        });
+    }
     on!(on_restart_ibd, | | Cmd::Restart);
     on!(on_update_now, | | Cmd::UpdateNow);
     on!(on_update_machine, |id| Cmd::UpdateMachine(id.to_string()));
@@ -1012,7 +1092,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.on_harness_install(move || {
                 let Some(ui) = w.upgrade() else { return };
                 match harness::install(&home2.join("harness")) {
-                    Ok(()) => ui.set_toast("OpenCode's installer is open in a terminal.".into()),
+                    Ok(()) => ui.set_toast(if cfg!(windows) { "OpenCode's download page is open in your browser." } else { "OpenCode's installer is open in a terminal." }.into()),
                     Err(e) => {
                         ui.set_toast(e.into());
                         ui.set_toast_tone(4);
@@ -1075,12 +1155,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let tray_on = {
         let (w, tx) = (ui.as_weak(), std::sync::Mutex::new(tx.clone()));
         tray::start(move |a| match a {
-            tray::Action::Open => {
-                let _ = w.upgrade_in_event_loop(|ui| {
-                    let _ = ui.show();
-                    ui.window().set_minimized(false);
-                });
-            }
+            tray::Action::Open => bring_up(&w),
             tray::Action::Quit => {
                 let _ = slint::quit_event_loop();
             }
@@ -1091,12 +1166,32 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         })
     };
+    #[cfg(windows)]
+    {
+        let w = ui.as_weak();
+        std::thread::spawn(move || {
+            while open_again.wait() {
+                bring_up(&w);
+            }
+        });
+        window_win::fit_when_shown();
+    }
     if tray_on {
         ui.show()?;
         slint::run_event_loop_until_quit()
     } else {
         ui.run()
     }
+}
+
+/// Show the window (again) and put it in front.
+fn bring_up(w: &slint::Weak<AppWindow>) {
+    let _ = w.upgrade_in_event_loop(|ui| {
+        let _ = ui.show();
+        ui.window().set_minimized(false);
+        #[cfg(windows)]
+        window_win::to_front();
+    });
 }
 
 struct Worker {
@@ -1288,7 +1383,7 @@ impl Worker {
                     .collect(),
             ));
             // File names first; long paths all looked the same when cut short.
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
             let split = |g: &String| {
                 let p = std::path::Path::new(g);
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1458,8 +1553,7 @@ impl Worker {
         let snap = view::Snapshot { status, friends: get("/ib/friends"), usage: get("/ib/usage"), groups: get("/ib/groups"), settings: get("/ib/settings"), models, person, update, app_replaced: app_replaced() };
         // Windows hosting needs one administrator step. Ask for it ourselves, once, as soon as
         // it's known to be missing; the button stays for anyone who refused.
-        let needs_setup = cfg!(windows)
-            && snap.status["owner"]["privacy"].as_str().is_some_and(|p| p.contains("sandboxed"));
+        let needs_setup = view::hosting_setup_needed(&snap.status);
         let welcome = snap.settings["settings"]["name"].as_str().is_some_and(|n| n.trim().is_empty());
         let test = if self.page == 5 && self.test_mine { self.tget("/ib/runtime/test").ok() } else { None };
         // A finished test fills in the model id the server reported, once, if it's empty.
@@ -1831,6 +1925,16 @@ impl Worker {
                 Ok(()) => self.toast(if on { "InferenceBuddy starts when you log in." } else { "It won't start at login any more." }, 2),
                 Err(e) => self.toast(e, 4),
             },
+            Cmd::LlamaInstalled => {
+                self.load_runtimes();
+                match self.profiles["llama_server"].as_str().map(String::from) {
+                    Some(p) => {
+                        self.ui(move |w| w.set_ed_server(p.into()));
+                        self.toast("llama.cpp is installed.", 2);
+                    }
+                    None => self.toast("llama.cpp wasn't installed.", 4),
+                }
+            }
             Cmd::SetupHosting => match self.svc.setup_hosting() {
                 Ok(m) => self.toast(format!("{m} Sharing starts on its own within half a minute."), 2),
                 Err(e) => self.toast(e, 4),
@@ -1889,7 +1993,7 @@ impl Worker {
             Cmd::RestartApp => {
                 // The program on disk is the new one: start it, then leave.
                 let exe = own_exe();
-                match exe.map(|p| std::process::Command::new(p).args(std::env::args_os().skip(1)).spawn()) {
+                match exe.map(|p| std::process::Command::new(p).args(std::env::args_os().skip(1)).env("IBAPP_RESTARTED", "1").spawn()) {
                     Ok(Ok(_)) => std::process::exit(0),
                     Ok(Err(e)) => self.toast(format!("Couldn't restart the app: {e}"), 4),
                     Err(e) => self.toast(format!("Couldn't restart the app: {e}"), 4),

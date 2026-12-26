@@ -343,6 +343,10 @@ pub fn physical_cores(s: &Specs) -> u32 {
     if let Some(n) = crate::platform_mac::sysctl("hw.physicalcpu").and_then(|v| v.parse::<u32>().ok()) {
         return n.max(1);
     }
+    #[cfg(windows)]
+    if let Some(n) = crate::platform_win::physical_cores() {
+        return n;
+    }
     (s.threads / 2).max(1)
 }
 

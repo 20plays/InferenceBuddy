@@ -129,6 +129,9 @@ pub struct Runtime {
     cache_home: Option<PathBuf>,
     /// Windows: where the sandbox helper records the model's pid.
     pid_file: Option<PathBuf>,
+    /// Windows: a job that ends the runtime (and all it started) when ibd lets go of it.
+    #[cfg(windows)]
+    job: Option<crate::sandbox_win::Job>,
     pub privacy: RunPrivacy,
 }
 
@@ -139,7 +142,7 @@ impl Runtime {
             http: reqwest::Client::new(),
             key: Arc::new(RwLock::new(None)),
         };
-        Self { key, profile, link, child: None, private: None, strata: None, cache_home: None, pid_file: None, privacy: RunPrivacy::default() }
+        Self { key, profile, link, child: None, private: None, strata: None, cache_home: None, pid_file: None, #[cfg(windows)] job: None, privacy: RunPrivacy::default() }
     }
 
     pub fn link(&self) -> Link {
@@ -307,7 +310,8 @@ impl Runtime {
         let mut cmd = Command::new(&prog);
         cmd.args(&args)
             .envs(&self.profile.env)
-            .stdin(Stdio::null())
+            // Windows: the sandbox helper reads its stdin, and stops the model when we close it.
+            .stdin(if cfg!(windows) && self.profile.sandbox { Stdio::piped() } else { Stdio::null() })
             // Runtime output is discarded: it could contain request text.
             .stdout(Stdio::null())
             .stderr(debug_stderr())
@@ -359,6 +363,11 @@ impl Runtime {
             }
         };
         info!(runtime = %self.key, pid = child.id(), "runtime started, waiting until ready");
+        #[cfg(windows)]
+        {
+            // Whatever happens to ibd, the model must not stay behind holding the GPU.
+            self.job = child.raw_handle().and_then(crate::sandbox_win::kill_with_us);
+        }
         self.child = Some(child);
 
         let deadline = Instant::now() + Duration::from_secs(self.profile.ready_timeout_s);
@@ -389,8 +398,17 @@ impl Runtime {
                     Some(127) => " (a program it runs wasn't found: check the paths in the command or script)",
                     _ => "",
                 };
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                {
+                    // The sandbox's own reason says it all; the helper's exit code adds nothing.
+                    if let Some(why) = reason.trim().strip_prefix("none: ") {
+                        bail!("{why}");
+                    }
+                    bail!("the model server stopped while starting: {}{reason}", exit_hint(status.code().unwrap_or(1), &start[0]));
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 let hint = "";
+                #[cfg(not(windows))]
                 bail!("runtime exited during startup: {status}{hint}{reason}");
             }
             if self.probe().await {
@@ -449,13 +467,18 @@ impl Runtime {
     /// Stop the runtime's whole process group: SIGTERM, then SIGKILL after the timeout.
     pub async fn stop(&mut self) {
         let Some(mut child) = self.child.take() else { return self.cleanup() };
+        #[cfg(unix)]
         let Some(pid) = child.id() else { return self.cleanup() };
         #[cfg(unix)]
         let pgid = Pid::from_raw(pid as i32);
         #[cfg(unix)]
         let _ = killpg(pgid, Signal::SIGTERM);
+        // Closing its stdin asks the sandbox helper to stop the model (a Ctrl-Break). A runtime
+        // without the helper can't be asked: no console is shared with it.
         #[cfg(windows)]
-        stop_tree(pid, false);
+        if child.stdin.take().is_none() {
+            self.job = None;
+        }
         // Strata saves what it learned while stopping: don't cut that short.
         let stop_s = if self.strata.is_some() { self.profile.stop_timeout_s.max(40) } else { self.profile.stop_timeout_s };
         let timeout = Duration::from_secs(stop_s);
@@ -466,7 +489,10 @@ impl Runtime {
                 #[cfg(unix)]
                 let _ = killpg(pgid, Signal::SIGKILL);
                 #[cfg(windows)]
-                stop_tree(pid, true);
+                {
+                    let _ = child.start_kill();
+                    self.job = None;
+                }
                 let _ = child.wait().await;
             }
         }
@@ -474,7 +500,9 @@ impl Runtime {
         #[cfg(unix)]
         let _ = killpg(pgid, Signal::SIGKILL);
         #[cfg(windows)]
-        stop_tree(pid, true);
+        {
+            self.job = None;
+        }
         self.cleanup();
     }
 
@@ -486,7 +514,7 @@ impl Runtime {
             sync.finish();
         }
         if let Some(dir) = self.private.take()
-            && let Err(e) = std::fs::remove_dir_all(&dir)
+            && let Err(e) = crate::sandbox::remove_private_dir(&dir)
         {
             warn!("removing {}: {e}", dir.display());
         }
@@ -514,7 +542,86 @@ impl Runtime {
             }
             write.push(path);
         }
+        if cfg!(windows) {
+            read = narrow(read, start);
+        }
         Ok(crate::sandbox::Spec { read, write, port, status_file: private.join(".sandbox") })
+    }
+}
+
+/// Windows gives the model access by changing each file's permissions, so a folder that holds
+/// much more than the model (the user folder, Downloads, a whole drive) would both open all of
+/// it to the model and take minutes. For those, allow only the files the command names, the
+/// other parts of a split model, and the programs and DLLs next to the server.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn narrow(read: Vec<PathBuf>, start: &[String]) -> Vec<PathBuf> {
+    let broad: Vec<PathBuf> = [dirs::home_dir(), dirs::download_dir(), dirs::desktop_dir(), dirs::document_dir(), dirs::data_local_dir(), dirs::data_dir()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let is_broad = |d: &Path| d.is_dir() && (d.parent().is_none() || broad.iter().any(|b| b == d || b.starts_with(d)));
+    let mut out = Vec::new();
+    for dir in read {
+        if !is_broad(&dir) {
+            out.push(dir);
+            continue;
+        }
+        let named: Vec<&Path> = start.iter().map(Path::new).filter(|p| p.is_file() && p.starts_with(&dir)).collect();
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let (p, name) = (e.path(), e.file_name().to_string_lossy().to_lowercase());
+            let beside_server = Path::new(&start[0]).parent() == Some(&dir) && (name.ends_with(".dll") || name.ends_with(".exe"));
+            let part = named.iter().filter_map(|n| n.file_name()?.to_str()?.to_lowercase().split_once("-00001-of-").map(|(a, _)| a.to_string())).any(|stem| name.starts_with(&format!("{stem}-")) && name.contains("-of-"));
+            if beside_server || part {
+                out.push(p);
+            }
+        }
+        // Named files further down count too, unless another listed folder has them already.
+        out.extend(named.into_iter().map(Path::to_path_buf));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broad_folder_becomes_just_the_files_needed() {
+        let home = dirs::home_dir().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().last().unwrap().to_path_buf();
+        let me = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = me.join("Cargo.toml");
+        let start = vec!["server".to_string(), "-m".into(), file.to_string_lossy().into_owned()];
+        assert_eq!(narrow(vec![root], &start), vec![file.clone()]);
+        assert_eq!(narrow(vec![me.join("src")], &start), vec![me.join("src")]);
+        assert!(!narrow(vec![home.clone()], &start).contains(&home));
+    }
+
+    #[test]
+    fn exit_codes_say_what_to_do() {
+        assert!(exit_hint(0xC000_0135u32 as i32, r"C:\llama\llama-server.exe").contains("DLL llama-server.exe needs"));
+        assert!(exit_hint(1, "x").contains("code 1"));
+    }
+}
+
+/// What a Windows exit code means, for the ones people run into when a server won't start.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn exit_hint(code: i32, program: &str) -> String {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    match code as u32 {
+        0xC000_0135 => format!(
+            "a DLL {name} needs wasn't found. Keep the DLLs it came with in its own folder (unzip the whole \
+             download, not just the .exe), and install the Visual C++ runtime if you haven't"
+        ),
+        0xC000_0139 => format!("{name} found a DLL of the wrong version. Unzip its download again into an empty folder"),
+        0xC000_007B => format!("{name} or one of its DLLs isn't a 64-bit Windows program"),
+        0xC000_001D => format!("this processor can't run this build of {name} (it needs newer instructions, such as AVX2)"),
+        0xC000_0005 => format!("{name} crashed (access violation). This is often a graphics driver that needs an update, or too little GPU memory"),
+        0xC000_0409 | 0x8000_0003 | 3 => format!("{name} gave up (code {:#x}). This is often a model file it can't read, or too little memory", code as u32),
+        c if c > 0xFFFF => format!("{name} crashed (code {c:#x})"),
+        c => format!("{name} exited with code {c}. Check the model file and the options"),
     }
 }
 
@@ -605,17 +712,6 @@ pub(crate) fn vram_free_mib() -> Option<u64> {
 #[cfg(windows)]
 pub(crate) fn vram_free_mib() -> Option<u64> {
     crate::platform_win::vram_free_mib()
-}
-
-/// Stop a Windows process tree. `force` uses TerminateProcess; otherwise ask nicely first.
-#[cfg(windows)]
-fn stop_tree(pid: u32, force: bool) {
-    let mut cmd = std::process::Command::new("taskkill");
-    cmd.args(["/PID", &pid.to_string(), "/T"]);
-    if force {
-        cmd.arg("/F");
-    }
-    let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
 /// Debug builds only: IBD_DEBUG_RUNTIME_STDERR=<file> keeps the runtime's stderr there.

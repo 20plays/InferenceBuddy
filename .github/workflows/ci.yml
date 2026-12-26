@@ -43,7 +43,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Native MSVC is the source of truth for Windows; the local cross-check is GNU.
       - run: cargo test --locked -p ibd
+      - run: cargo test --locked -p ibapp
       - run: cargo build --locked --workspace
+      # The installer: install, upgrade while ibd runs, uninstall.
+      - name: Installer
+        shell: pwsh
+        run: |
+          mkdir dist | Out-Null
+          copy target\debug\inferencebuddy.exe dist\inferencebuddy-x86_64-windows.exe
+          copy target\debug\ibd.exe dist\ibd-x86_64-windows.exe
+          iscc /Q /DMyAppVersion=0.0.1 "/DSourceDir=$pwd\dist" "/DOutputDir=$pwd\dist" contrib\windows\inferencebuddy.iss
+          if ($LASTEXITCODE) { exit 1 }
+          ./contrib/windows/test-installer.ps1 "$pwd\dist\InferenceBuddy-0.0.1-x86_64-windows-setup.exe"
 
   # Runs the model sandbox for real: the runner is Windows with administrator rights, so the
   # one-time setup (AppContainer, loopback exemption, firewall filters) works. Asserts that a
@@ -57,5 +68,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p ibd --example sandbox_probe
       - run: cargo test --locked -p ibd --test windows_sandbox -- --nocapture
+        env:
+          IBD_WINDOWS_ACCEPTANCE: "1"
+      # A fake model through the real ibd: loads in the sandbox, passes the checks, stops cleanly.
+      - run: cargo build --locked -p ibd --example mock_model
+      - run: cargo test --locked -p ibd --test windows_model -- --nocapture
         env:
           IBD_WINDOWS_ACCEPTANCE: "1"

@@ -39,6 +39,8 @@ pub type Conns = Arc<Mutex<HashMap<EndpointId, Arc<Mutex<Option<Connection>>>>>>
 pub struct ClientState {
     /// Ask ibd to restart itself in place.
     pub restart: Arc<tokio::sync::Notify>,
+    /// Ask ibd to stop, as a signal would.
+    pub stop: Arc<tokio::sync::Notify>,
     pub updater: Arc<crate::update::Updater>,
     pub endpoint: Endpoint,
     pub friends: crate::friends::FriendBook,
@@ -93,6 +95,7 @@ pub async fn serve(listen: SocketAddr, state: ClientState) -> Result<()> {
         .route("/ib/groups", get(groups_view))
         .route("/ib/remote", axum::routing::post(remote))
         .route("/ib/restart", axum::routing::post(restart))
+        .route("/ib/stop", axum::routing::post(stop))
         .route("/ib/update", get(update_get).post(update_prefs))
         .route("/ib/update/check", axum::routing::post(update_check))
         .route("/ib/update/apply", axum::routing::post(update_apply))
@@ -257,7 +260,11 @@ fn find_files(ext: &str, max: usize) -> Vec<String> {
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') && name != ".cache" {
+            if name.starts_with('.') && !matches!(name.as_str(), ".cache" | ".lmstudio" | ".ollama") {
+                continue;
+            }
+            // Windows: thousands of folders that hold programs' own files, not models.
+            if cfg!(windows) && depth == 0 && name.eq_ignore_ascii_case("AppData") {
                 continue;
             }
             if p.is_dir() && depth < 4 && !e.file_type().is_ok_and(|t| t.is_symlink()) {
@@ -278,10 +285,36 @@ fn find_files(ext: &str, max: usize) -> Vec<String> {
     out
 }
 
-fn which(prog: &str) -> Option<String> {
-    std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p).map(|d| d.join(prog)).find(|f| f.is_file()).map(|f| f.to_string_lossy().to_string())
-    })
+/// Where winget puts llama.cpp. Its folder is only on the PATH of programs started after the
+/// install, so ibd looks for itself.
+fn winget_llama_server() -> Option<std::path::PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let base = dirs::data_local_dir()?.join("Microsoft").join("WinGet");
+    let link = base.join("Links").join("llama-server.exe");
+    if link.is_file() {
+        return Some(link);
+    }
+    std::fs::read_dir(base.join("Packages"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("ggml.llamacpp"))
+        .map(|e| e.path().join("llama-server.exe"))
+        .find(|p| p.is_file())
+}
+
+/// llama-server: on PATH, or where people unzip it (Windows has no usual place for it).
+fn find_llama_server() -> Option<String> {
+    let found = crate::inspect::which("llama-server").or_else(winget_llama_server).or_else(|| {
+        cfg!(windows).then(|| find_files("llama-server.exe", 20)).and_then(|v| {
+            // The newest, when there are several downloads.
+            v.into_iter().map(std::path::PathBuf::from).max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        })
+    })?;
+    // winget puts a link on PATH; the program and its DLLs are where it points.
+    let real = if found.is_symlink() { crate::inspect::real_path(&found).unwrap_or(found) } else { found };
+    Some(real.to_string_lossy().into_owned())
 }
 
 /// GET /ib/shop: the recipes, which fit this machine, which are installed, and any download.
@@ -374,7 +407,7 @@ async fn runtimes_view(State(s): State<ClientState>) -> Response {
         Ok(c) => c,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
     };
-    let found = tokio::task::spawn_blocking(|| (which("llama-server"), find_files(".gguf", 60))).await.unwrap_or_default();
+    let found = tokio::task::spawn_blocking(|| (find_llama_server(), find_files(".gguf", 60))).await.unwrap_or_default();
     Json(serde_json::json!({
         "profiles": cfg.runtime,
         "active": cfg.owner.runtime,
@@ -498,6 +531,8 @@ async fn runtime_test(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
                     ibd_swap_off: crate::sandbox::swap_off_for(std::process::id()),
                     disk_swap: crate::privacy::disk_swap(),
                     ptrace_scope: crate::privacy::ptrace_scope(),
+                    #[cfg(windows)]
+                    model_dacl: rt.model_pid().is_some_and(|p| crate::platform_win::process_dacl_hardened(p as u32)),
                     api_key: run.api_key,
                     writes: run.writes,
                     ..Default::default()
@@ -510,9 +545,12 @@ async fn runtime_test(State(s): State<ClientState>, Json(b): Json<RuntimeBody>) 
                     .filter_map(|m| match m {
                         "managed" => None, // "already running" says so itself
                         "sandboxed" => Some("it isn't fully locked down"),
+                        "no_swap" if cfg!(windows) => Some("Windows could write prompts to its swap file (turn on Device Encryption or BitLocker, or turn off the page file and hibernation)"),
                         "no_swap" => Some("prompts could be swapped to disk"),
                         "ptrace_restricted" => Some(if cfg!(target_os = "macos") {
                             "other programs could read its memory (needs System Integrity Protection on and Developer Tools security off)"
+                        } else if cfg!(windows) {
+                            "other programs could read its memory"
                         } else {
                             "other programs could read its memory (kernel.yama.ptrace_scope is 0)"
                         }),
@@ -802,6 +840,17 @@ async fn update_apply(State(s): State<ClientState>) -> Response {
     Json(serde_json::json!({"message": format!("updating to {latest}")})).into_response()
 }
 
+/// POST /ib/stop: stop ibd, as SIGTERM does on Linux: unload the model, tell friends, exit.
+/// (Windows has no signal the app could send to a program without a window.)
+async fn stop(State(s): State<ClientState>) -> Response {
+    let r = s.stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        r.notify_one();
+    });
+    Json(serde_json::json!({"message": "stopping", "pid": std::process::id()})).into_response()
+}
+
 /// POST /ib/restart: restart ibd in place (applies the model and mode).
 async fn restart(State(s): State<ClientState>) -> Response {
     let r = s.restart.clone();
@@ -1033,6 +1082,9 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
             },
             "info": s.owner.info(),
             "privacy": s.owner.privacy.lock().unwrap().as_ref().map(|p| p.summary()),
+            // Windows, when this machine shares a model: is the one-time administrator step
+            // still to do? (Null elsewhere, and when it can't be told.)
+            "hosting_setup_needed": hosting_setup_needed(&s),
         },
         "machines": s.friends.me().devices.len(),
         // Only the first machine holds the key that adds and removes machines.
@@ -1041,6 +1093,14 @@ async fn status(State(s): State<ClientState>) -> impl IntoResponse {
         "person": s.friends.me().person,
         "friends": s.friends.people().into_iter().map(|(f, _)| f.display()).collect::<Vec<_>>(),
     }))
+}
+
+fn hosting_setup_needed(_s: &ClientState) -> Option<bool> {
+    #[cfg(windows)]
+    if _s.local.is_some() {
+        return Some(crate::sandbox_win::setup_missing().is_some());
+    }
+    None
 }
 
 #[derive(serde::Deserialize)]
@@ -1389,7 +1449,7 @@ fn privacy_missing(s: &ClientState, peer: &Peer, info: &Info) -> Vec<&'static st
     if !missing.contains(&"no_debugger") && !s.presence.snoops().about_person(&peer.key).is_empty() {
         missing.push("no_debugger");
     }
-    crate::privacy::without_allowed(missing)
+    missing
 }
 
 /// Fields that identify the requester or ask the server to keep the request. The owner

@@ -1,10 +1,10 @@
 # Windows port: implementation plan
 
-Status: **implemented through Phase 5 in this branch** (Phase 5: Inno Setup installer in
+Status: **implemented; running and sharing a model was checked on a real Windows 10 with a
+fake model server (see [testing](testing.md)), not yet with a GPU.** Phase 5 is the Inno Setup installer in
 `contrib/windows/`, Windows job in `release.yml`, Windows targets in `make-manifest.sh`,
-`inferencebuddy.exe --autostart on|off` for the installer). Still untested: the installer
-itself and a release run on real CI/Windows. The plan below is kept as written; where the code
-differs, the notes in each phase say so. Hosting is not claimed to work until a real
+`inferencebuddy.exe --autostart on|off` for the installer; CI installs, upgrades and uninstalls with it. The plan below is kept as written; where the code
+differs, the notes in each phase say so. Hosting on a GPU is not claimed to work until a real
 Windows box passes the acceptance test in section 4: Wine cannot exercise AppContainer,
 the job object, WER, the firewall, or the GPU.
 
@@ -235,8 +235,9 @@ GPU, firewall, or WER; this phase's acceptance test is a real Windows box.
   `Windows` (spawn detached with `CREATE_NO_WINDOW`, log to `ibd.log`, pid file,
   `OpenProcess` + `QueryFullProcessImageName`, stop via authenticated loopback control,
   `TerminateProcess` last).
-- Autostart: per-user Task Scheduler logon task (hidden, no admin, restart on failure) via
-  `schtasks /Create /XML`; fall back to `HKCU\...\Run`. No Windows Service (session 0 has
+- Autostart: `HKCU\...\Run` starts `inferencebuddy.exe --start-ibd`, which has no console, so
+  no window appears. (A Task Scheduler task was planned and shipped until 0.2.7, but Windows
+  refused its XML every time, and it would have opened a console window.) No Windows Service (session 0 has
   no idle input, no notifications, restricted GPU).
 - `ibd_binary()` looks for `ibd.exe` beside the app, on PATH, then `~/.cargo/bin`.
 - Windows setup copy: replace `mkdir -p ~/.config/systemd/user` / `loginctl enable-linger`
@@ -295,7 +296,10 @@ uninstalls cleanly.
 - **Restart without `exec`** needs a deliberate test: port bind race, duplicate instances,
   pid file, reserved exit code.
 - **Update rename semantics** differ from Linux; the current hard-link swap will not work.
-- **Task Scheduler XML** quoting/paths with spaces need testing.
+- **A model can't open its own process.** The access rules that keep other programs out of the
+  model's memory also apply to the model itself, so anything that opens its own process by id
+  (for example `WSADuplicateSocket`, Rust's `TcpStream::try_clone`) fails. llama.cpp and
+  RustingStrata don't; an engine that does would load but drop its connections.
 - **Code signing** is a distribution decision; unsigned builds get SmartScreen warnings.
 
 ## 6. Rough size

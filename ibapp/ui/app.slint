@@ -293,8 +293,9 @@ export component AppWindow inherits Window {
     icon: @image-url("assets/logo.svg");
     preferred-width: 1180px;
     preferred-height: 780px;
-    min-width: 920px;
-    min-height: 600px;
+    // Windows laptops scale up: 1366x768 at 125% leaves about 1090x570.
+    min-width: windows-os ? 760px : 920px;
+    min-height: windows-os ? 480px : 600px;
     background: Theme.bg;
     default-font-family: "Inter";
     default-font-size: 13px;
@@ -575,6 +576,10 @@ export component AppWindow inherits Window {
     callback use-profile(string);
     callback test-profile();
     callback pick-gguf(int);
+    // Windows only.
+    callback browse-model();
+    callback browse-server();
+    callback install-llama();
     callback save-settings();
     callback set-autostart(bool);
     callback restart-ibd();
@@ -1820,7 +1825,7 @@ export component AppWindow inherits Window {
                                     Label { text: "No model set up yet"; font-weight: 600; }
                                     Muted { text: "Point InferenceBuddy at a model file (it runs it with llama.cpp), or at the script you already use to start your model."; }
                                 }
-                                VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Set up a model"; kind: 1; clicked => { new-profile(); } } }
+                                VerticalLayout { alignment: center; horizontal-stretch: 0; Button { text: "Set up a model"; kind: 1; min-width: self.preferred-width; clicked => { new-profile(); } } }
                             }
                         }
                         if profiles.length > 0: Panel {
@@ -1878,20 +1883,27 @@ export component AppWindow inherits Window {
                                     help: gguf-options.length > 0 ? "Found in your home folder." : "No .gguf files found in your home folder. Type the full path.";
                                     control-width: 440px;
                                     if gguf-options.length > 0: Select { width: 440px; options: gguf-names; details: gguf-folders; current <=> gguf-index; changed(i) => { pick-gguf(i); } }
-                                    if gguf-options.length == 0: Field { text <=> ed-model-file; placeholder: "~/models/model.gguf"; mono: true; width: 440px; }
+                                    if gguf-options.length == 0: Field { text <=> ed-model-file; placeholder: windows-os ? "C:\\Users\\you\\models\\model.gguf" : "~/models/model.gguf"; mono: true; width: 440px; }
+                                }
+                                if windows-os && target-name == "" && ed-kind == 0: FormRow {
+                                    label: "Somewhere else?";
+                                    help: gguf-options.length > 0 && gguf-index < 0 && ed-model-file != "" ? "Picked: " + ed-model-file : "Any .gguf file, on any drive.";
+                                    Button { text: "Browse"; small: true; clicked => { browse-model(); } }
                                 }
                                 if ed-kind == 0 && ed-server == "": Divider { }
                                 if ed-kind == 0 && ed-server == "": FormRow {
                                     label: "llama-server program";
-                                    help: "Not found. Install llama.cpp, or type where llama-server is.";
+                                    help: windows-os && target-name == "" ? "Not found. Install gets llama.cpp with Windows' own installer (winget). If you already have it, browse to llama-server.exe." : "Not found. Install llama.cpp, or type where llama-server is.";
                                     control-width: 440px;
-                                    Field { text <=> ed-server; placeholder: "/usr/bin/llama-server"; mono: true; }
+                                    if !(windows-os && target-name == ""): Field { text <=> ed-server; placeholder: windows-os ? "C:\\llama.cpp\\llama-server.exe" : "/usr/bin/llama-server"; mono: true; }
+                                    if windows-os && target-name == "": Button { text: "Browse"; clicked => { browse-server(); } }
+                                    if windows-os && target-name == "": Button { text: "Install llama.cpp"; kind: 1; clicked => { install-llama(); } }
                                 }
                                 if ed-kind == 1: FormRow {
                                     label: "Start command";
                                     help: "The script that starts your model server, with any options. The rest is worked out from it when you press Test it.";
                                     control-width: 440px;
-                                    Field { text <=> ed-command; placeholder: "~/AI/run-model.sh --port 18080"; mono: true; width: 440px; }
+                                    Field { text <=> ed-command; placeholder: windows-os ? "C:\\Users\\you\\run-model.bat" : "~/AI/run-model.sh --port 18080"; mono: true; width: 440px; }
                                 }
                                 if ed-kind != 0: Divider { }
                                 if ed-kind != 0: FormRow {
@@ -1922,7 +1934,7 @@ export component AppWindow inherits Window {
                                     FormRow { label: "Name friends see"; help: "Optional."; control-width: 440px; Field { text <=> ed-name; placeholder: ed-model-id != "" ? ed-model-id : "Taken from the model"; } }
                                     if ed-kind == 0: FormRow { label: "Model ID"; help: "Optional. llama.cpp names the model after its file."; control-width: 440px; Field { text <=> ed-model-id; placeholder: "from the file"; mono: true; } }
                                     FormRow { label: "Other names"; help: "More model names friends may ask for, comma separated."; control-width: 440px; Field { text <=> ed-aliases; placeholder: "qwen, qwen-35b"; } }
-                                    if ed-kind == 0: FormRow { label: "llama-server program"; control-width: 440px; Field { text <=> ed-server; placeholder: "/usr/bin/llama-server"; mono: true; } }
+                                    if ed-kind == 0: FormRow { label: "llama-server program"; control-width: 440px; Field { text <=> ed-server; placeholder: windows-os ? "C:\\llama.cpp\\llama-server.exe" : "/usr/bin/llama-server"; mono: true; } }
                                     if ed-kind == 0: FormRow {
                                         label: "Context length and port"; help: "How many tokens it keeps in mind, and a free local port.";
                                         control-width: 440px;
@@ -2220,7 +2232,7 @@ export component AppWindow inherits Window {
                                 if target-name == "": Divider { }
                                 if target-name == "": FormRow {
                                     label: "Start when I log in";
-                                    help: autostart-available ? "Recommended, so friends can count on your machine." : "Needs a systemd user session.";
+                                    help: autostart-available ? "Recommended, so friends can count on your machine." : windows-os ? "Only for the normal data folder." : "Needs a systemd user session.";
                                     Toggle { checked <=> autostart; enabled: autostart-available; toggled(v) => { set-autostart(v); } }
                                 }
                                 if target-name == "": Divider { }
@@ -2282,7 +2294,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 alignment: start;
                 SectionTitle { text: "Want a real coding agent?"; }
-                if !harness-installed: Muted { text: "Chat can't use tools or files. OpenCode can. It isn't installed: Install downloads it from opencode.ai."; wrap: word-wrap; }
+                if !harness-installed: Muted { text: "Chat can't use tools or files. OpenCode can. It isn't installed: " + (windows-os ? "Get OpenCode opens its download page. Come back here once it's installed." : "Install downloads it from opencode.ai."); wrap: word-wrap; }
                 if harness-installed && harness-result == "": Muted { text: "Chat can't use tools or files. OpenCode can, and it's already installed. Add your pool to its settings (a backup is kept)."; wrap: word-wrap; }
                 if harness-result != "": Muted { text: harness-result; wrap: word-wrap; }
                 HorizontalLayout {
@@ -2290,7 +2302,7 @@ export component AppWindow inherits Window {
                     alignment: end;
                     padding-top: 6px;
                     Button { text: harness-result != "" ? "Close" : "Not now"; kind: 2; clicked => { harness-close(); } }
-                    if !harness-installed: Button { text: "Install OpenCode"; kind: 1; clicked => { harness-install(); } }
+                    if !harness-installed: Button { text: windows-os ? "Get OpenCode" : "Install OpenCode"; kind: 1; clicked => { harness-install(); } }
                     if harness-installed: Button { text: harness-result != "" ? "Update again" : "Add the pool to OpenCode"; kind: harness-result != "" ? 0 : 1; clicked => { harness-apply(); } }
                 }
             }

@@ -294,7 +294,7 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
     let available = info["available"].as_bool() == Some(true);
     let status = info["status"].as_str().unwrap_or("");
     let privacy = o["privacy"].as_str().unwrap_or("");
-    let problem = status.contains("debugger") || status.contains("error") || privacy.contains("missing");
+    let problem = status.contains("debugger") || status.contains("error") || privacy.contains("missing") || hosting_setup_needed(&s.status);
     let state = if !can_share { 0 } else if paused { 2 } else if available { 1 } else if problem { 4 } else { 3 };
     w.set_sharing_state(state);
     w.set_waiting_hint(match s.settings["running_mode"].as_str().unwrap_or("idle") {
@@ -323,6 +323,8 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             },
         ),
         2 => ("The model is off".into(), "It's unloaded and nothing will load it, friends' requests or your own machines, until you turn it on.".into()),
+        4 if hosting_setup_needed(&s.status) => ("One step left".into(), "Windows has to allow sharing once. Press the button and approve the prompt; nothing to type.".into()),
+        4 if cfg!(windows) && privacy.contains("missing") => ("Your machine needs attention".into(), windows_fix(privacy)),
         4 => ("Your machine needs attention".into(), if privacy.contains("missing") { format!("Privacy checks failing: {privacy}. Friends won't send prompts until it's fixed.") } else { capitalize(status) }),
         3 if share_now => ("Starting to share".into(), "Share now is on: the model is loading, then friends can use it until you turn this off.".into()),
         _ => ("Ready to share".into(), explain(status, s.settings["running_mode"].as_str().unwrap_or("idle"))),
@@ -410,9 +412,9 @@ pub fn show(w: &AppWindow, s: &Snapshot) {
             .collect(),
     ));
     w.set_privacy_ok(!privacy.is_empty() && !privacy.contains("missing"));
-    // On Windows, a missing sandboxed check usually means the one-time loopback setup
-    // hasn't run (or was refused), and that is something the app can do for the owner.
-    w.set_hosting_setup_needed(cfg!(windows) && privacy.contains("sandboxed"));
+    // On Windows ibd says when the one-time administrator step hasn't run (or was refused);
+    // that is something the app can do for the owner.
+    w.set_hosting_setup_needed(hosting_setup_needed(&s.status));
     w.set_privacy_text(if privacy.is_empty() {
         "Privacy checks run when this machine shares.".into()
     } else if privacy.contains("missing") {
@@ -919,4 +921,40 @@ fn chrono_label(date: &str, today: bool) -> String {
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Windows: ibd says the one-time administrator step for sharing is still to do.
+pub fn hosting_setup_needed(status: &Value) -> bool {
+    cfg!(windows) && status["owner"]["hosting_setup_needed"] == true
+}
+
+/// What to do about the first privacy check a Windows machine doesn't pass.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_fix(privacy: &str) -> String {
+    let missing = privacy.split_once("missing: ").map_or("", |(_, m)| m);
+    let why = if missing.contains("no swap") {
+        "Windows may write prompts to its page file, where they could be read later. Turn on Device encryption (or BitLocker) in Windows Settings, then restart the service in Settings here."
+    } else if missing.contains("no debugger") {
+        "Another program looked into the model's memory. Sharing starts again 30 days after the last time."
+    } else if missing.contains("managed") {
+        "InferenceBuddy has to start the model itself, and Windows must not keep crash dumps (LocalDumps) of it."
+    } else if missing.contains("api key") {
+        "Other programs could use the model: its server doesn't ask for the key. Check the API key variable under Edit, More options."
+    } else {
+        "The model isn't fully locked down. Restart the service in Settings; if it stays like this, look at the log there."
+    };
+    format!("Not sharing yet. {why}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_owners_are_told_what_to_do() {
+        assert!(windows_fix("managed, sandboxed; missing: no swap").contains("Device encryption"));
+        // The words before "missing" are the checks that pass.
+        assert!(!windows_fix("managed, no swap; missing: api key").contains("Device encryption"));
+        assert!(windows_fix("no swap; missing: managed, api key").contains("start the model itself"));
+    }
 }

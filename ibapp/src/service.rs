@@ -3,8 +3,9 @@
 //!
 //! Linux uses the `ibd` systemd user service when the normal data folder is in use and a
 //! systemd session exists; otherwise it starts `ibd run` itself, detached, and remembers
-//! its pid. Windows always starts the detached `ibd.exe` and, for autostart, uses a
-//! per-user Task Scheduler logon task (no admin, hidden console).
+//! its pid. Windows always starts the detached `ibd.exe`; starting at login is the user's own
+//! `Run` entry in the registry (no admin), which runs `inferencebuddy.exe --start-ibd`: this
+//! program has no console, so no window appears.
 
 use std::{
     path::PathBuf,
@@ -36,6 +37,13 @@ impl Service {
 
     pub fn set_autostart(&self, on: bool) -> Result<(), String> {
         imp::set_autostart(self, on)
+    }
+
+    /// Windows: end every InferenceBuddy program running from `dir`, except this one, so an
+    /// installer can replace or remove the files. ibd is asked first, so its model stops cleanly.
+    #[cfg(windows)]
+    pub fn quit_all(&self, dir: &std::path::Path) {
+        imp::quit_all(self, dir)
     }
 
     pub fn how(&self) -> &'static str {
@@ -545,18 +553,27 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use windows::{
         Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
+            Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND},
+            System::{
+                Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+                Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW},
+                Threading::{
+                    GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+                    QueryFullProcessImageNameW, TerminateProcess,
+                },
             },
         },
-        core::PWSTR,
+        core::{PCWSTR, PWSTR},
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const TASK: &str = "InferenceBuddy";
+    const STILL_ACTIVE: u32 = 259;
+    /// The name of the `Run` entry, and of the logon task versions before 0.2.8 tried to make.
+    const NAME: &str = "InferenceBuddy";
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Task Manager's "Startup apps" switch: an odd first byte means turned off there.
+    const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
     /// The ibd program: next to this app, then on PATH, then ~/.cargo/bin.
     pub fn ibd_binary() -> Option<PathBuf> {
@@ -571,34 +588,44 @@ mod imp {
         s.home.join("ibd.pid")
     }
 
-    fn process_is_ibd(pid: u32) -> bool {
+    /// The program a process runs, or None when it's gone (or isn't ours to look at).
+    fn program_of(pid: u32) -> Option<PathBuf> {
         unsafe {
-            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut code = 0u32;
+            let running = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE;
             let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
             let _ = CloseHandle(handle);
-            if !ok {
-                return false;
-            }
-            let path = String::from_utf16_lossy(&buf[..len as usize]);
-            path.rsplit(['\\', '/']).next().is_some_and(|n| n.eq_ignore_ascii_case("ibd.exe"))
+            (ok && running).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
         }
+    }
+
+    fn process_is_ibd(pid: u32) -> bool {
+        program_of(pid).and_then(|p| p.file_name().map(|n| n.eq_ignore_ascii_case("ibd.exe"))).unwrap_or(false)
+    }
+
+    /// End a process. ibd's model is in a job that ends with it, so nothing is left behind.
+    fn end(pid: u32) {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    /// A console program run without a console window flashing up.
+    fn quiet(program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c
     }
 
     fn own_pid(s: &Service) -> Option<u32> {
         let pid: u32 = std::fs::read_to_string(pid_file(s)).ok()?.trim().parse().ok()?;
         process_is_ibd(pid).then_some(pid)
-    }
-
-    fn task_exists() -> bool {
-        Command::new("schtasks")
-            .args(["/Query", "/TN", TASK])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
     }
 
     pub fn start(s: &Service) -> Result<(), String> {
@@ -627,115 +654,137 @@ mod imp {
         Ok(())
     }
 
-    fn kill(pid: u32, force: bool) {
-        let mut cmd = Command::new("taskkill");
-        cmd.args(["/PID", &pid.to_string(), "/T"]);
-        if force {
-            cmd.arg("/F");
-        }
-        let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
-
+    /// Ask ibd to stop. It unloads the model first (at most a minute). An ibd that can't be
+    /// asked (it hangs, or is older than 0.2.8) is ended instead.
     pub fn stop(s: &Service) -> Result<(), String> {
         if let Some(pid) = own_pid(s) {
-            kill(pid, false);
-            for _ in 0..60 {
-                if own_pid(s).is_none() {
-                    break;
+            let mut api = crate::api::Api::new(s.home.clone());
+            api.refresh();
+            if api.post("/ib/stop", serde_json::json!({})).is_ok() {
+                for _ in 0..650 {
+                    if own_pid(s) != Some(pid) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            if own_pid(s).is_some() {
-                kill(pid, true);
+            if own_pid(s) == Some(pid) {
+                end(pid);
+                for _ in 0..50 {
+                    if own_pid(s) != Some(pid) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            if own_pid(s) == Some(pid) {
+                return Err("ibd didn't stop. Restart Windows if this keeps happening.".into());
             }
         }
         let _ = std::fs::remove_file(pid_file(s));
         Ok(())
     }
 
+    fn processes() -> Vec<u32> {
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut more = Process32FirstW(snap, &mut e).is_ok();
+            while more {
+                out.push(e.th32ProcessID);
+                more = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+
+    pub fn quit_all(s: &Service, dir: &std::path::Path) {
+        let ours = |name: &str| -> Vec<u32> {
+            let want = dir.join(name).to_string_lossy().to_lowercase();
+            processes()
+                .into_iter()
+                .filter(|pid| *pid != std::process::id())
+                .filter(|pid| program_of(*pid).is_some_and(|p| p.to_string_lossy().to_lowercase() == want))
+                .collect()
+        };
+        // The app first: it starts ibd again when it finds it gone.
+        for name in ["inferencebuddy.exe", "ibd.exe"] {
+            if name == "ibd.exe" && !ours(name).is_empty() {
+                let _ = stop(s);
+            }
+            for pid in ours(name) {
+                end(pid);
+            }
+            for _ in 0..50 {
+                if ours(name).is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
     pub fn restart(s: &Service) -> Result<(), String> {
         stop(s)?;
-        for _ in 0..120 {
-            if own_pid(s).is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
         start(s)
     }
 
-    /// Task Scheduler XML: a hidden, per-user logon task, no admin.
-    fn task_xml(s: &Service, bin: &std::path::Path) -> String {
-        let exe = xml_escape(&bin.to_string_lossy());
-        let home = xml_escape(&s.home.to_string_lossy());
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>InferenceBuddy background daemon</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
-  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>true</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
-    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
-  </Settings>
-  <Actions Context="Author"><Exec><Command>"{}"</Command><Arguments>--home "{}" run</Arguments></Exec></Actions>
-</Task>
-"#,
-            exe, home
-        )
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    fn run_entry() -> Option<String> {
+        let (key, name) = (wide(RUN), wide(NAME));
+        let mut buf = [0u16; 2048];
+        let mut len = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: the buffer and its size in bytes match; RegGetValueW ends the text with a 0.
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
+        r.is_ok().then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]))
     }
 
-    pub fn autostart(_s: &Service) -> Option<bool> {
-        Some(task_exists())
+    fn turned_off_in_task_manager() -> bool {
+        let (key, name) = (wide(APPROVED), wide(NAME));
+        let mut buf = [0u8; 64];
+        let mut len = buf.len() as u32;
+        // SAFETY: as above, with plain bytes.
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
+        r.is_ok() && len > 0 && buf[0] & 1 == 1
+    }
+
+    fn delete_value(key: &str) -> Result<(), String> {
+        let (key, name) = (wide(key), wide(NAME));
+        // SAFETY: both are 0-ended.
+        let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr())) };
+        if r.is_ok() || r == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(r.to_hresult().message()) }
+    }
+
+    pub fn autostart(s: &Service) -> Option<bool> {
+        s.default_home.then(|| run_entry().is_some() && !turned_off_in_task_manager())
     }
 
     pub fn set_autostart(s: &Service, on: bool) -> Result<(), String> {
+        if !s.default_home {
+            return Err("starting at login is only for the default data folder".into());
+        }
+        // A logon task made by hand or by an old version would open a console window.
+        let _ = quiet("schtasks").args(["/Delete", "/TN", NAME, "/F"]).status();
         if !on {
-            let _ = Command::new("schtasks").args(["/Delete", "/TN", TASK, "/F"]).status();
-            return Ok(());
+            return delete_value(RUN);
         }
-        let bin = ibd_binary().ok_or("couldn't find ibd.exe")?;
-        let xml = task_xml(s, &bin);
-        let path = std::env::temp_dir().join("inferencebuddy-task.xml");
-        // schtasks wants UTF-16 for /XML.
-        let mut utf16: Vec<u8> = Vec::with_capacity(xml.len() * 2);
-        for u in xml.encode_utf16() {
-            utf16.extend_from_slice(&u.to_le_bytes());
+        let app = std::env::current_exe().map_err(|e| e.to_string())?;
+        let (key, name, data) = (wide(RUN), wide(NAME), wide(&format!("\"{}\" --start-ibd", app.display())));
+        // SAFETY: the data is 0-ended UTF-16 and its size is given in bytes.
+        let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), REG_SZ.0, Some(data.as_ptr().cast()), (data.len() * 2) as u32) };
+        if r.is_err() {
+            return Err(format!("Windows didn't save it: {}", r.to_hresult().message()));
         }
-        std::fs::write(&path, utf16).map_err(|e| e.to_string())?;
-        let out = Command::new("schtasks")
-            .args(["/Create", "/TN", TASK, "/XML"])
-            .arg(&path)
-            .args(["/F"])
-            .output()
-            .map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&path);
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
+        delete_value(APPROVED)
     }
 
     pub fn how(_s: &Service) -> &'static str {
-        "in the background (Windows)"
+        "in the background"
     }
 
     /// Run `ibd sandbox-setup` elevated and wait for it. The child can't share our console,
@@ -743,8 +792,8 @@ mod imp {
     pub fn setup_hosting(s: &Service) -> Result<String, String> {
         use windows::{
             Win32::{
-                Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0},
-                System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+                Foundation::{ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0},
+                System::Threading::WaitForSingleObject,
                 UI::{
                     Shell::{
                         SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -752,14 +801,12 @@ mod imp {
                     WindowsAndMessaging::SW_HIDE,
                 },
             },
-            core::PCWSTR,
         };
 
         let bin = ibd_binary().ok_or("couldn't find ibd.exe. Install it next to this app or on your PATH.")?;
         let report = std::env::temp_dir().join(format!("inferencebuddy-setup-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&report);
         s.note_setup("asking for administrator rights to run ibd sandbox-setup");
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         let verb = wide("runas");
         let file = wide(&bin.to_string_lossy());
         let params = wide(&format!(

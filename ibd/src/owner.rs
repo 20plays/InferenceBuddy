@@ -542,8 +542,9 @@ impl Controller {
         let mut serving = false;
         // on_demand: load once at start, to learn the models and check the privacy setup
         // (friends see both while the model is unloaded).
+        // Until a model has run there is no privacy report, rather than one that calls checks
+        // "missing" that nobody has made yet. Friends don't send prompts without a report.
         let mut probe = mode == ShareMode::OnDemand;
-        self.update_privacy();
         'outer: loop {
             if self.shared.stay_off.load(Ordering::SeqCst) {
                 // Stay off until ibd is restarted.
@@ -603,6 +604,8 @@ impl Controller {
                 {
                     // Someone else (a game, the owner's own model) is using the GPU: wait.
                     self.shared.set_status(format!("GPU busy ({busy}%), waiting"));
+                } else if let Some(why) = self.waiting_for_setup() {
+                    self.shared.set_status(why);
                 } else {
                     self.shared.set_status("loading model");
                     let (gpu_w, cpu_w) = crate::energy::baseline_watts().await;
@@ -611,7 +614,7 @@ impl Controller {
                     match self.runtime.start().await {
                         Ok(()) => {
                             self.update_privacy();
-                            let missing = crate::privacy::without_allowed(self.shared.privacy.lock().unwrap().as_ref().map(|p| p.missing()).unwrap_or_default());
+                            let missing = self.shared.privacy.lock().unwrap().as_ref().map(|p| p.missing()).unwrap_or_default();
                             if !missing.is_empty() {
                                 // Friends wouldn't send prompts anyway; say why instead.
                                 self.runtime.stop().await;
@@ -681,7 +684,9 @@ impl Controller {
             // and end, on_demand unloads. While the model is loaded, check every 2 s that
             // no debugger is attached to it. A request wanting the model wakes us at once.
             let wait = if serving { Duration::from_secs(2) } else { Duration::from_secs(30) };
-            let deadline = Instant::now() + Duration::from_secs(30);
+            // The owner is probably looking at the permission prompt: notice soon.
+            let wait = if self.waiting_for_setup().is_some() { Duration::from_secs(3) } else { wait };
+            let deadline = Instant::now() + wait.max(Duration::from_secs(if serving { 30 } else { 0 }));
             loop {
                 tokio::select! {
                     r = idle.changed() => { if r.is_err() { break 'outer } break }
@@ -718,11 +723,24 @@ impl Controller {
         }
     }
 
+    /// Windows: the one-time administrator step is still to do, so loading would only fail.
+    fn waiting_for_setup(&self) -> Option<String> {
+        #[cfg(windows)]
+        if self.runtime.profile.sandbox && self.runtime.profile.manage && crate::sandbox_win::setup_missing().is_some() {
+            return Some(crate::sandbox_win::SETUP_NEEDED.into());
+        }
+        None
+    }
+
     fn debugger_attached(&self) -> bool {
         let Some(pgid) = self.runtime.model_pid() else { return false };
         let traced = crate::privacy::traced_in_group(pgid);
         for (pid, tracer) in &traced {
-            warn!(pid, tracer, "a debugger is attached to the model; stopping");
+            #[cfg(windows)]
+            let program = crate::platform_win::program_name(*tracer as u32).unwrap_or_default();
+            #[cfg(not(windows))]
+            let program = "";
+            warn!(pid, tracer, program, "a debugger is attached to the model; stopping");
         }
         !traced.is_empty()
     }

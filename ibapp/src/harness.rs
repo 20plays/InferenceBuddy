@@ -28,6 +28,24 @@ pub fn find_opencode() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    #[cfg(windows)]
+    {
+        // Scoop, Chocolatey, npm and the desktop app. npm's is a script, not a program.
+        if let Some(h) = dirs::home_dir() {
+            dirs.push(h.join("scoop").join("shims"));
+        }
+        dirs.push(r"C:\ProgramData\chocolatey\bin".into());
+        if let Some(l) = dirs::data_local_dir() {
+            dirs.push(l.join("OpenCode"));
+            dirs.push(l.join("Programs").join("OpenCode"));
+        }
+        if let Some(r) = dirs::config_dir() {
+            dirs.push(r.join("npm"));
+        }
+        if let Some(p) = dirs.iter().map(|d| d.join("opencode.cmd")).find(|p| p.is_file()) {
+            return Some(p);
+        }
+    }
     dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
@@ -338,7 +356,7 @@ fn terminal_command(script: &Path) -> Result<std::process::Command, String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn which(bin: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|f| f.is_file()))
 }
@@ -366,7 +384,10 @@ pub fn install(scratch: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 pub fn install(_scratch: &Path) -> Result<(), String> {
-    Err("Install OpenCode from opencode.ai, then come back.".into())
+    use std::os::windows::process::CommandExt;
+    // Its install script needs bash; the page has the Windows downloads. `explorer <address>`
+    // opens the person's own browser.
+    std::process::Command::new("explorer").arg("https://opencode.ai/download").creation_flags(0x0800_0000).spawn().map(drop).map_err(|e| format!("Couldn't open opencode.ai/download: {e}"))
 }
 
 #[cfg(test)]

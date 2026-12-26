@@ -47,6 +47,12 @@ pub fn pid_file(status_file: &std::path::Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Delete a run's private folder.
+#[cfg(not(windows))]
+pub fn remove_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(dir)
+}
+
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("reading the OS random source");
@@ -259,10 +265,39 @@ mod windows {
             .join("inferencebuddy")
             .join("run");
         crate::fs_private::create_dir_all(&base)?;
-        let dir = base.join(format!("{tag}-{}", random_hex(6)));
+        let dir = base.join(format!("{tag}-{}-{}", std::process::id(), random_hex(6)));
         std::fs::create_dir(&dir)?;
         crate::fs_private::set_dir(&dir)?;
         Ok(dir)
+    }
+
+    /// Delete a run's private folder. A program that has just ended can still hold its files
+    /// for a moment, so try a few times.
+    pub fn remove_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+        let mut last = Ok(());
+        for _ in 0..20 {
+            last = std::fs::remove_dir_all(dir);
+            if last.is_ok() || !dir.exists() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        last
+    }
+
+    /// Delete private folders left by an ibd that was killed or lost power (they are on disk
+    /// here, and hold what the model wrote). Each carries the pid of the ibd that made it.
+    pub fn clean_private_dirs() {
+        let Some(base) = dirs::data_local_dir().map(|d| d.join("inferencebuddy").join("run")) else { return };
+        for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let parts: Vec<&str> = name.split('-').collect();
+            // Older versions named them without a pid; those can't be in use by this one.
+            let pid = (parts.len() == 3).then(|| parts[1].parse::<u32>().ok()).flatten();
+            if pid.is_none_or(|p| p == std::process::id() || !crate::platform_win::is_running(p, "ibd.exe")) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
     }
 
     /// Windows keeps swap in one pagefile for the whole machine, so this is a machine

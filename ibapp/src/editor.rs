@@ -34,6 +34,11 @@ fn split_list(s: &str) -> Vec<String> {
 
 /// Split a command line like a shell would (quotes, no expansion).
 pub fn shell_split(s: &str) -> Vec<String> {
+    split_words(s, cfg!(windows))
+}
+
+/// On Windows an apostrophe inside a word is part of it (`C:\Users\O'Brien`).
+fn split_words(s: &str, windows: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -42,7 +47,7 @@ pub fn shell_split(s: &str) -> Vec<String> {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (Some(_), c) => cur.push(c),
-            (None, '"' | '\'') => {
+            (None, '"' | '\'') if c == '"' || !windows || (cur.is_empty() && !any) => {
                 quote = Some(c);
                 any = true;
             }
@@ -62,14 +67,21 @@ pub fn shell_split(s: &str) -> Vec<String> {
 }
 
 fn shell_join(v: &[String]) -> String {
+    // Windows paths can't hold a double quote, and people there expect one around spaces.
+    let q = if cfg!(windows) { '"' } else { '\'' };
     v.iter()
-        .map(|a| if a.is_empty() || a.contains(char::is_whitespace) { format!("'{a}'") } else { a.clone() })
+        .map(|a| if a.is_empty() || a.contains(char::is_whitespace) { format!("{q}{a}{q}") } else { a.clone() })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 fn port_of(endpoint: &str) -> String {
     endpoint.rsplit(':').next().unwrap_or("").trim_end_matches('/').to_string()
+}
+
+fn is_llama_server(program: &str) -> bool {
+    let p = program.to_lowercase();
+    program.ends_with("llama-server") || p.rsplit(['/', '\\']).next() == Some("llama-server.exe")
 }
 
 /// Flags of llama-server we show in the form; any others are kept as they are.
@@ -99,7 +111,7 @@ pub fn from_profile(key: &str, p: &Value) -> (Form, Vec<String>) {
     let mut extra = Vec::new();
     if p["manage"].as_bool() == Some(false) {
         f.kind = 2;
-    } else if start.first().is_some_and(|s| s.ends_with("llama-server")) {
+    } else if start.first().is_some_and(|s| is_llama_server(s)) {
         f.kind = 0;
         f.server = start[0].clone();
         f.port = port_of(&f.endpoint);
@@ -268,6 +280,10 @@ mod tests {
         let back = to_profile(&f, &l, &extra).unwrap();
         assert!(back["start"].as_array().unwrap().iter().any(|a| a == "--flash-attn"));
         assert_eq!(shell_split("a 'b c' \"d\""), ["a", "b c", "d"]);
+        assert_eq!(split_words(r#""C:\AI models\run.bat" C:\Users\O'Brien\m.gguf 'a b'"#, true), [r"C:\AI models\run.bat", r"C:\Users\O'Brien\m.gguf", "a b"]);
+        // A llama-server from Windows is a model file too, not a command.
+        let w = json!({"name": "W", "start": [r"C:\llama.cpp\llama-server.exe", "-m", r"C:\m\a.gguf", "--port", "18080"], "endpoint": "http://127.0.0.1:18080"});
+        assert_eq!(from_profile("w", &w).0.kind, 0);
         // The model id round-trips; without a name, the profile is named after it.
         let m = json!({"start": ["~/run.sh"], "endpoint": "http://127.0.0.1:1", "model": "qwen3-35b"});
         let (mut f, extra) = from_profile("k", &m);
