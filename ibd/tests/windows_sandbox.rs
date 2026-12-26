@@ -6,6 +6,7 @@
 #![cfg(windows)]
 
 use std::{
+    os::windows::process::CommandExt,
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -13,6 +14,8 @@ use std::{
 };
 
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn wait_for(path: &Path, what: &str, helper: &mut std::process::Child, dir: &Path) -> String {
     let end = Instant::now() + Duration::from_secs(30);
@@ -48,7 +51,9 @@ fn model_is_confined() {
         eprintln!("skipped: set IBD_WINDOWS_ACCEPTANCE=1 (this changes machine settings)");
         return;
     }
-    let ibd = env!("CARGO_BIN_EXE_ibd");
+    // IBD_EXE: for a test built on another computer.
+    let ibd = std::env::var("IBD_EXE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ibd").into());
+    let ibd = ibd.as_str();
     let probe: PathBuf = Path::new(ibd).parent().unwrap().join("examples").join("sandbox_probe.exe");
     assert!(probe.exists(), "build the example first: cargo build --example sandbox_probe");
 
@@ -88,11 +93,20 @@ fn model_is_confined() {
     });
     // First, can the container run a system program at all? (Tells apart a broken sandbox
     // from a file the container can't reach.)
-    let sys = Command::new(ibd)
+    // The helper is started as ibd starts it: no console window, and an open stdin, because
+    // closing that is how ibd asks for a stop.
+    let mut sys = Command::new(ibd)
         .args(["__sandbox-exec", &spec.to_string(), "--", r"C:\Windows\System32\whoami.exe"])
         .env("IBD_SANDBOX_TRACE", "1")
-        .output()
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let open = sys.stdin.take();
+    let sys = sys.wait_with_output().unwrap();
+    drop(open);
     println!("system program in the container: {:?} {}{}", sys.status, String::from_utf8_lossy(&sys.stdout), String::from_utf8_lossy(&sys.stderr));
     let _ = std::fs::remove_file(&status_file);
     // The container gets only the private-network capability (S-1-15-3-3): found by trying
@@ -112,7 +126,8 @@ fn model_is_confined() {
             .env("IBD_SANDBOX_TRACE", "1")
             .env("IBD_SANDBOX_CAPS", caps)
             .envs(no_filters.then_some(("IBD_SANDBOX_NO_FILTERS", "1")))
-            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
