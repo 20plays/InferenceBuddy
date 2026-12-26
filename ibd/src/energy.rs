@@ -65,6 +65,10 @@ impl CpuMeter {
         if let Some(w) = std::env::var("IBD_FAKE_CPU_WATTS").ok().and_then(|v| v.parse().ok()) {
             return Some(w);
         }
+        // With a made-up GPU figure (tests), this PC's real CPU mustn't add to it.
+        if std::env::var_os("IBD_FAKE_GPU_WATTS").is_some() {
+            return None;
+        }
         let counters = rapl_counters();
         let now: Vec<u64> = counters.iter().filter_map(|(p, _)| read_uj(p)).collect();
         if now.len() != counters.len() || now.is_empty() {
