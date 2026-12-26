@@ -298,8 +298,9 @@ uninstalls cleanly.
 - **Update rename semantics** differ from Linux; the current hard-link swap will not work.
 - **A model can't open its own process.** The access rules that keep other programs out of the
   model's memory also apply to the model itself, so anything that opens its own process by id
-  (for example `WSADuplicateSocket`, Rust's `TcpStream::try_clone`) fails. llama.cpp and
-  RustingStrata don't; an engine that does would load but drop its connections.
+  (for example `WSADuplicateSocket`, Rust's `TcpStream::try_clone`) fails. RustingStrata's
+  own code doesn't do that; llama.cpp, CUDA and the graphics drivers haven't been checked. An
+  engine that does would load but drop its connections.
 - **Code signing** is a distribution decision; unsigned builds get SmartScreen warnings.
 
 ## 6. Rough size

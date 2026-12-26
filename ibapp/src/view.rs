@@ -933,7 +933,7 @@ pub fn hosting_setup_needed(status: &Value) -> bool {
 fn windows_fix(privacy: &str) -> String {
     let missing = privacy.split_once("missing: ").map_or("", |(_, m)| m);
     let why = if missing.contains("no swap") {
-        "Windows may write prompts to its page file, where they could be read later. Turn on Device encryption (or BitLocker) in Windows Settings, then restart the service in Settings here."
+        "Windows may write prompts to its page file, where they could be read later. Turn on Device encryption (or BitLocker) in Windows Settings. No encryption on this PC? Turning off both the page file and hibernation works too. Then restart Windows."
     } else if missing.contains("no debugger") {
         "Another program looked into the model's memory. Sharing starts again 30 days after the last time."
     } else if missing.contains("managed") {

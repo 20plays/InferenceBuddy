@@ -84,8 +84,9 @@ begin
   Result := '';
   if FileExists(ExpandConstant('{app}\ibd.exe')) then
   begin
-    ExtractTemporaryFile('inferencebuddy-x86_64-windows.exe');
-    Exec(ExpandConstant('{tmp}\inferencebuddy-x86_64-windows.exe'),
+    // Named as it is installed (DestName), not as it is in the source folder.
+    ExtractTemporaryFile('inferencebuddy.exe');
+    Exec(ExpandConstant('{tmp}\inferencebuddy.exe'),
          '--quit-all "' + ExpandConstant('{app}') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;
