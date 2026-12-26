@@ -937,7 +937,7 @@ fn windows_fix(privacy: &str) -> String {
     } else if missing.contains("no debugger") {
         "Another program looked into the model's memory. Sharing starts again 30 days after the last time."
     } else if missing.contains("managed") {
-        "InferenceBuddy has to start the model itself, and Windows must not keep crash dumps (LocalDumps) of it."
+        "InferenceBuddy has to start the model itself, and Windows must not keep full crash dumps: in Startup and Recovery, pick any memory dump other than Complete, and turn LocalDumps off if a program set it."
     } else if missing.contains("api key") {
         "Other programs could use the model: its server doesn't ask for the key. Check the API key variable under Edit, More options."
     } else {

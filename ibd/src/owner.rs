@@ -636,7 +636,7 @@ impl Controller {
                                     }
                                     if missing.contains(&"managed") {
                                         hint.push_str(
-                                            " (Windows Error Reporting keeps crash dumps: turn LocalDumps off)",
+                                            " (Windows is set to keep crash dumps that could hold prompts: turn LocalDumps off, and set Startup and Recovery to a dump other than Complete)",
                                         );
                                     }
                                 }
